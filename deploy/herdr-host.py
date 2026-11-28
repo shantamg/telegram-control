@@ -96,6 +96,9 @@ def verify_checkout() -> str:
     return result.stdout.strip()
 
 
+SESSION_COMMANDS = ("herdr-show", "herdr-spawn", "herdr-tree")
+
+
 def install(home: Path) -> dict:
     config, deploy, bridge = base_paths(home)
     revision = verify_checkout()
@@ -113,7 +116,7 @@ def install(home: Path) -> dict:
     app = deploy / "app"
     if app.exists() and not app.is_symlink() and app.resolve() != ROOT:
         raise ValueError(f"{app} is a real installation. Move it to a versioned release first.")
-    for name in ("herdr-show", "herdr-spawn"):
+    for name in SESSION_COMMANDS:
         link = binary / name
         target = home / ".agents/skills/herdr-session/scripts" / name
         if (link.exists() or link.is_symlink()) and link.resolve() != target.resolve():
@@ -154,7 +157,7 @@ def install(home: Path) -> dict:
             )
         write_file(destination / "SKILL.md", content.encode(), 0o644)
         install_link(home / ".claude/skills" / name, destination)
-    for name in ("herdr-show", "herdr-spawn"):
+    for name in SESSION_COMMANDS:
         relative = Path("herdr-session/scripts") / name
         write_file(guides / relative, launcher(name).encode(), 0o755)
         install_link(binary / name, guides / relative)
@@ -184,7 +187,7 @@ def check(host: Path) -> dict:
     local_bin = host / ".local/bin"
     tools = {
         name: (local_bin / name).is_file() and os.access(local_bin / name, os.X_OK)
-        for name in ("hc", "herdr-show", "herdr-spawn", "herdr-telegram", "codex")
+        for name in ("hc", *SESSION_COMMANDS, "herdr-telegram", "codex")
     }
     app = deploy / "app"
     info = {"checkout": str(app.resolve()), "tools": tools}

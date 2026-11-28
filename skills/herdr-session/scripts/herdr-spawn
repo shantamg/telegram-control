@@ -4,9 +4,10 @@
 # Telegram topic. Prints the terminal address.
 #
 # herdr-spawn --name NAME [--agent codex|claude] [--cwd DIR] [--on MACHINE]
-#             [--telegram "Topic name"] [--no-report] [--tab NAME] -- "task text"
+#             [--telegram "Topic name"] [--no-report] [--space NAME] [--tab NAME] -- "task text"
 set -eu
-agent=codex name="" cwd="$PWD" on="" topic="" report=1 tab=""
+agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab=""
+parent=${HC_TERMINAL_ID:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) name=$2; shift 2;;
@@ -15,6 +16,7 @@ while [ $# -gt 0 ]; do
     --on) on=$2; shift 2;;
     --telegram) topic=$2; shift 2;;
     --no-report) report=0; shift;;
+    --space) space=$2; shift 2;;
     --tab) tab=$2; shift 2;;
     --) shift; break;;
     *) echo "herdr-spawn: unknown option $1" >&2; exit 2;;
@@ -27,15 +29,15 @@ if [ -n "$topic" ]; then
 
 Before starting, open a Telegram topic named $topic using the installed herdr-telegram-handoff skill. Use its voice and reply commands when appropriate."
 fi
-if [ "$report" = 1 ] && [ -n "${HC_TERMINAL_ID:-}" ]; then
+set -- run --bg --json --name "$name" --cwd "$cwd" --label "spawned-by=${parent:-cli}"
+if [ "$report" = 1 ] && [ -n "$parent" ]; then
   task="$task
 
-When done or stuck, report the result in a few lines with: hc send $HC_TERMINAL_ID \"<result>\""
-  parent_args="--outlive-parent"
+When done or stuck, report the result in a few lines with: hc send $parent \"<result>\""
+  set -- "$@" --outlive-parent
 else
-  parent_args="--no-parent"
+  set -- "$@" --no-parent
 fi
-set -- run --bg --json --name "$name" --cwd "$cwd" $parent_args --label "spawned-by=${HC_TERMINAL_ID:-cli}"
 [ -n "$on" ] && set -- "$@" --on "$on"
 out=$(hc "$@" "$agent" "$task")
 addr=$(printf '%s' "$out" | /usr/bin/python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["address"])')
@@ -43,6 +45,11 @@ sent=$(printf '%s' "$out" | /usr/bin/python3 -c 'import json,sys;d=json.load(sys
 show="$(dirname "$0")/herdr-show"
 set -- "$addr"
 [ -z "$tab" ] || set -- "$@" --tab "$tab"
+if [ -n "$space" ]; then
+  set -- "$@" --space "$space"
+elif [ -n "$parent" ]; then
+  set -- "$@" --inherit-from "$parent"
+fi
 shown=true
 "$show" "$@" >/dev/null || shown=false
 printf '{"terminal":"%s","task_sent":%s,"shown_in_app":%s}\n' "$addr" "$sent" "$shown"

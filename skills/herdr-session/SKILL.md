@@ -11,7 +11,9 @@ herdr-spawn --name review --agent codex --cwd /path/to/repo \
 ```
 
 - Use `--on <machine>` for a host listed by `hc machine ls`. Use `--no-report` to launch independently of the current Herdr terminal.
+- On the same machine, a child opens in its parent's space. Use `--space "Space Name"` to choose another space and `--tab "Tab Name"` to name the tab.
 - The launcher reports the terminal address, whether Herdr delivered the initial task, and whether the app can show the terminal. If delivery fails, inspect the pane with `hc read <terminal>` before retrying.
-- To show an existing terminal, run `herdr-show <terminal|machine/terminal>`. The helper can also place it in a named tab or space using `--tab` or `--space`.
+- Use `herdr-show <terminal|machine/terminal> --space "Space Name"` to show or move a terminal's tab. A split tab moves with all its panes.
+- Use `herdr-tree` to see the parent and child terminals, or `herdr-tree --all` to include finished terminals. A child can use `herdr-spawn` again, and reports go to the immediate parent with `hc send`. Parents can use the terminal address with `hc read`, `hc send`, `hc interrupt`, and `hc kill`, or wait for their children with `hc wait --children all`.
 - To link an existing Herdr session to Telegram, use `herdr-telegram-handoff` in that session. Use its reply command for prompts forwarded from Telegram.
 - The host's Codex wrapper uses `--no-daemon` in Herdr so Telegram Control can identify the terminal from the tool process. Keep the Codex template command as `codex` to avoid passing duplicate flags.
