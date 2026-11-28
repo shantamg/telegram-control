@@ -1,0 +1,42 @@
+#!/usr/bin/python3 -I
+"""Show the Herdr terminal hierarchy from the core's parent links."""
+import argparse
+from collections import defaultdict
+import json
+import subprocess
+
+
+def tree_lines(terminals):
+    addresses = {entry["address"] for entry in terminals}
+    children = defaultdict(list)
+    for entry in terminals:
+        machine, _, _ = entry["address"].rpartition("/")
+        parent = entry.get("parent")
+        if parent and machine and "/" not in parent:
+            parent = f"{machine}/{parent}"
+        children[parent if parent in addresses else None].append(entry)
+
+    stack = [(0, entry) for entry in reversed(children[None])]
+    while stack:
+        depth, entry = stack.pop()
+        address = entry["address"]
+        name = entry.get("where") or entry.get("name")
+        status = entry.get("status") or entry.get("state")
+        yield "  " * depth + address + (f"  {name}" if name else "") + (f"  [{status}]" if status else "")
+        stack.extend((depth + 1, child) for child in reversed(children[address]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--all", action="store_true", help="include finished terminals")
+    args = parser.parse_args()
+    command = ["hc", "ls", "--json"]
+    if args.all:
+        command.append("--all")
+    snapshot = json.loads(subprocess.check_output(command, text=True))
+    for line in tree_lines(snapshot["terminals"]):
+        print(line)
+
+
+if __name__ == "__main__":
+    main()

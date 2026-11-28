@@ -2391,3 +2391,18 @@ attempted standalone post, and a repeated final confirmation.
 Herdr voice status edits display the transcript preview as `You said: “…”`.
 The routing test verifies the quoted preview in the sending and working edits
 and the original words at the start of the agent prompt.
+
+## Herdr child placement and tab moves
+
+`herdr-spawn` passes the caller's terminal address to `herdr-show` for
+same-machine space inheritance. An explicit `--space` takes precedence.
+`herdr-show` finds the caller and the target in the Herdr layout document.
+Moving a placed terminal carries its whole tab, including the pane IDs. If
+another screen writes the layout first, the helper reads the latest version
+and resolves placement again. `herdr-tree` uses the core's parent links, so
+moving a tab preserves the hierarchy available to the parent.
+
+Tests cover space inheritance from a split pane, overrides, full-tab moves,
+version conflicts and nested reports. An isolated Herdr core confirmed
+child and grandchild placement, a tab move, and a report to the immediate
+parent through `hc send`.

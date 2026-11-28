@@ -90,9 +90,14 @@ launcher. The current release can be checked from
 The installer points the stable `app` link at the selected checkout. It installs
 the shared **herdr-session** and **herdr-telegram-handoff** skills, their
 relative Claude skill links, the Herdr Codex template, and the
-`herdr-spawn`, `herdr-show`, and `herdr-telegram` commands. The Codex wrapper
+`herdr-spawn`, `herdr-show`, `herdr-tree`, and `herdr-telegram` commands. The Codex wrapper
 uses `--no-daemon` only in a Herdr terminal. The launcher uses the existing
 desktop bridge on a Mac that has one configured.
+
+When a Herdr session starts a child on the same machine, the child opens in
+the parent's space. Use `herdr-spawn --space "Project" --tab "Task"` to choose
+the space and tab. Use `herdr-show <terminal> --space "Project"` to move an
+existing tab on that machine, and `herdr-tree` to inspect the hierarchy.
 
 Keep the receiver's bot token, controller database, SSH relay identities, and
 peer settings in place across releases. Peers need the restricted SSH relay

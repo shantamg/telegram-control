@@ -3,8 +3,8 @@
 
 The Herdr app only shows terminals placed in its layout document
 ("herdr-app" in herdr-core). Terminals started with `hc run` are not
-added there, so they stay invisible. This adds the terminal as a new tab
-in a space (default: the first space), using doc.set's version check.
+added there, so they stay invisible. This adds or moves the terminal's tab
+in a space, using doc.set's version check.
 
 Usage: herdr-show <terminal|machine/tN> [--tab NAME] [--space NAME]
 
@@ -46,11 +46,20 @@ def contains(node, address):
     return False
 
 
+def find_placement(spaces, address):
+    for space in spaces:
+        for tab in space.get("tabs", []):
+            if contains(tab.get("root"), address):
+                return space, tab
+    return None, None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("terminal")
     ap.add_argument("--tab")
     ap.add_argument("--space")
+    ap.add_argument("--inherit-from", help=argparse.SUPPRESS)
     a = ap.parse_args()
 
     machine, _, local = a.terminal.rpartition("/")
@@ -63,8 +72,14 @@ def main():
     if not address:
         sys.exit("herdr-show: could not resolve the terminal address")
 
+    # Bare addresses in another machine's document belong to that machine.
+    # A cross-machine spawn cannot inherit a space from the caller's layout.
+    parent_machine, _, parent = (a.inherit_from or "").rpartition("/")
+    if parent_machine != machine:
+        parent = ""
+
     app = shutil.which("herdr-app")
-    if app and not machine and not a.tab and not a.space:
+    if app and not machine and not a.tab and not a.space and not parent:
         shown = subprocess.run(
             [app, "do", "terminal.keep", "--terminal", address, "--place", "tab"],
             capture_output=True, text=True, timeout=10,
@@ -90,26 +105,41 @@ def main():
                 "folder": folder,
                 "tabs": [],
             }]
-        if contains(value, address):
+        spaces = value["spaces"]
+        current_space, tab = find_placement(spaces, address)
+        if a.space:
+            space = next((s for s in spaces if s.get("name") == a.space), None)
+            if space is None:
+                sys.exit(f"herdr-show: no space named {a.space!r}; have: {[s.get('name') for s in spaces]}")
+        else:
+            inherited_space, _ = find_placement(spaces, parent) if parent else (None, None)
+            space = inherited_space or current_space or spaces[0]
+
+        if tab is not None and current_space is space and (not a.tab or tab.get("name") == a.tab):
             print(json.dumps({"terminal": address, "shown": True, "changed": False}))
             return
-        spaces = value["spaces"]
-        space = next((s for s in spaces if s.get("name") == a.space), None) if a.space else spaces[0]
-        if space is None:
-            sys.exit(f"herdr-show: no space named {a.space!r}; have: {[s.get('name') for s in spaces]}")
-        tab_id = "tb" + secrets.token_hex(16)
-        space.setdefault("tabs", []).append({
-            "id": tab_id,
-            "name": a.tab or term.get("name") or address,
-            "root": {"id": tab_id, "type": "row", "children": [
-                {"id": "pb" + secrets.token_hex(16), "type": "block",
-                 "content": {"terminal": address}}]},
-        })
+        if tab is None:
+            tab_id = "tb" + secrets.token_hex(16)
+            space.setdefault("tabs", []).append({
+                "id": tab_id,
+                "name": a.tab or term.get("name") or address,
+                "root": {"id": tab_id, "type": "row", "children": [
+                    {"id": "pb" + secrets.token_hex(16), "type": "block",
+                     "content": {"terminal": address}}]},
+            })
+        else:
+            if current_space is not space:
+                current_space["tabs"].remove(tab)
+                space.setdefault("tabs", []).append(tab)
+            if a.tab:
+                tab["name"] = a.tab
         (res,) = rpc([("doc.set", {"name": DOC, "value": value, "version": version, **on})])
         if "error" not in res:
             print(json.dumps({"terminal": address, "shown": True, "changed": True,
                               "space": space.get("name")}))
             return
+        if res["error"].get("data", {}).get("kind") != "conflict":
+            sys.exit(f"herdr-show: {res['error'].get('message')}")
     sys.exit("herdr-show: the layout kept changing; try again")
 
 
