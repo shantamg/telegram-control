@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import app_config
 import provider_defaults
@@ -25,7 +25,7 @@ import telegram_help
 import voice_settings
 
 
-class HerdrVoiceStage(IntEnum):
+class HerdrReceiptStage(IntEnum):
     SENDING = 1
     WAITING = 2
     WORKING = 3
@@ -1764,7 +1764,10 @@ class DurableStore:
             return "callback_query"
         return None
 
-    def ingest_update(self, update: dict[str, Any], now: Optional[float] = None) -> bool:
+    def ingest_update(
+        self, update: dict[str, Any], now: Optional[float] = None, *,
+        on_message_queued: Optional[Callable[[int, dict], None]] = None,
+    ) -> bool:
         """Persist one update and its job, then advance the polling offset atomically."""
         try:
             update_id = int(update["update_id"])
@@ -1790,7 +1793,7 @@ class DurableStore:
             )
             inserted = cursor.rowcount == 1
             if inserted and kind:
-                self.connection.execute(
+                job = self.connection.execute(
                     """
                     INSERT INTO inbox_jobs(
                         update_id, kind, payload_json, state, attempts,
@@ -1800,6 +1803,9 @@ class DurableStore:
                     """,
                     (update_id, kind, raw_json, timestamp, timestamp, timestamp),
                 )
+
+                if kind == "message" and on_message_queued is not None:
+                    on_message_queued(job.lastrowid, update["message"])
 
             existing = self.connection.execute(
                 "SELECT value FROM controller_state WHERE key = 'telegram_offset'"
@@ -1943,8 +1949,12 @@ class DurableStore:
                 raise LeaseLostError(
                     f"Inbox lease for job {job_id} is no longer owned."
                 )
+            if new_state == "dead" and terminal_failure_text is None and self.outbox_operation_state(
+                f"herdr-turn:{job_id}:receipt"
+            ):
+                terminal_failure_text = "Processing stopped. Check the Herdr pane before sending again."
             if new_state == "dead" and terminal_failure_text is not None:
-                self._enqueue_terminal_voice_input_failure(
+                self._enqueue_terminal_input_failure(
                     int(job_id),
                     str(terminal_failure_text),
                     timestamp,
@@ -1955,13 +1965,13 @@ class DurableStore:
             raise
         return new_state
 
-    def _enqueue_terminal_voice_input_failure(
+    def _enqueue_terminal_input_failure(
         self,
         source_inbox_job_id: int,
         text: str,
         timestamp: float,
     ) -> int:
-        """Replace a voice receipt, or follow it, only after retries are dead."""
+        """Replace the input receipt, or follow it, only after retries are dead."""
 
         job = self.connection.execute(
             "SELECT payload_json FROM inbox_jobs WHERE job_id = ?",
@@ -1971,6 +1981,14 @@ class DurableStore:
             raise StoreError("Terminal inbox failure has no durable job.")
         payload = json.loads(job["payload_json"])
         message = payload.get("message") or {}
+        herdr_receipt = self.connection.execute(
+            "SELECT message_id FROM outbox_messages WHERE operation_id = ?",
+            (f"herdr-turn:{source_inbox_job_id}:receipt",),
+        ).fetchone()
+        if herdr_receipt is not None:
+            self.stage_herdr_receipt_edit(source_inbox_job_id, HerdrReceiptStage.FAILED, {"text": text})
+            return int(herdr_receipt["message_id"])
+
         if not isinstance(message.get("voice"), dict):
             raise StoreError("Terminal voice failure requires a voice inbox job.")
         chat = message.get("chat") or {}
@@ -1981,14 +1999,6 @@ class DurableStore:
         message_thread_id = message.get("message_thread_id")
         if message_thread_id is not None:
             message_thread_id = int(message_thread_id)
-
-        herdr_receipt = self.connection.execute(
-            "SELECT message_id FROM outbox_messages WHERE operation_id = ?",
-            (f"herdr-turn:{source_inbox_job_id}:receipt",),
-        ).fetchone()
-        if herdr_receipt is not None:
-            self.stage_herdr_voice_edit(source_inbox_job_id, HerdrVoiceStage.FAILED, {"text": text})
-            return int(herdr_receipt["message_id"])
 
         receipt = self.connection.execute(
             """
@@ -2883,7 +2893,7 @@ class DurableStore:
         )
         return int(updated.rowcount)
 
-    def stage_herdr_voice_edit(self, job_id: int, stage: HerdrVoiceStage, params: dict) -> None:
+    def stage_herdr_receipt_edit(self, job_id: int, stage: HerdrReceiptStage, params: dict) -> None:
         """Hold each stage until Telegram has assigned an ID to the receipt."""
         key = f"herdr-voice-pending:{int(job_id)}:{stage.value}"
         self.connection.execute(
@@ -2894,7 +2904,7 @@ class DurableStore:
             (key, json.dumps({"stage": stage, "params": params}), time.time()),
         )
 
-    def _queue_ready_herdr_voice_edits(self, timestamp: float) -> None:
+    def _queue_ready_herdr_receipt_edits(self, timestamp: float) -> None:
         pending = self.connection.execute(
             "SELECT key, value FROM controller_state WHERE key GLOB 'herdr-voice-pending:*' ORDER BY key"
         ).fetchall()
@@ -2945,7 +2955,7 @@ class DurableStore:
                 """,
                 (timestamp, timestamp),
             )
-            self._queue_ready_herdr_voice_edits(timestamp)
+            self._queue_ready_herdr_receipt_edits(timestamp)
             # Edits of the same routing receipt share a durable serialize_key
             # and are delivered strictly one at a time, so an agent-outcome
             # edit can never be claimed while its own dispatch-preview edit is

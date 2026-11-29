@@ -34,7 +34,7 @@ import voice_settings
 import workspace_catalog
 from durable_store import (
     CallbackActionError,
-    HerdrVoiceStage,
+    HerdrReceiptStage,
     DurableStore,
     StoreError,
     compose_forum_setup_input,
@@ -5891,7 +5891,8 @@ def handle_herdr_topic(message: dict) -> bool:
         )
         return True
     if herdr_telegram.outbound_topic(binding):
-        send_message("This topic receives posts from Herdr. Open the session in Herdr to continue the conversation.")
+        address = binding.target_id.split(":", 1)[0]
+        send_message(f"This topic receives posts from Herdr terminal {address}. Open the session in Herdr to continue the conversation.")
         return True
     if command in {"/status", "/agent"}:
         terminal = herdr_telegram.linked_terminal(binding)
@@ -5919,32 +5920,32 @@ def handle_herdr_topic(message: dict) -> bool:
             except bridge.BridgeError as exc:
                 if bridge.is_retryable_telegram_error(exc):
                     raise
-                store.stage_herdr_voice_edit(job_id, HerdrVoiceStage.FAILED, {"text": f"❌ {exc}"})
+                store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.FAILED, {"text": f"❌ {exc}"})
                 return True
             except subprocess.TimeoutExpired:
-                store.stage_herdr_voice_edit(job_id, HerdrVoiceStage.FAILED, {"text": "❌ Local transcription timed out."})
+                store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.FAILED, {"text": "❌ Local transcription timed out."})
                 return True
             if not text:
-                store.stage_herdr_voice_edit(job_id, HerdrVoiceStage.FAILED, {"text": "I couldn't detect speech. Try recording again."})
+                store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.FAILED, {"text": "I couldn't detect speech. Try recording again."})
                 return True
             preview = telegram_formatting.render_plain_chunks(text, limit=3400)
             transcript = preview[0].text + ("…" if len(preview) > 1 else "")
 
-            def update_receipt(stage: HerdrVoiceStage, status: str) -> None:
-                store.stage_herdr_voice_edit(job_id, stage, {"text": f"{status}\n\nYou said: “{transcript}”"})
+            def update_receipt(stage: HerdrReceiptStage, status: str) -> None:
+                store.stage_herdr_receipt_edit(job_id, stage, {"text": f"{status}\n\nYou said: “{transcript}”"})
 
-            update_receipt(HerdrVoiceStage.SENDING, "📤 Sending to Herdr…")
+            update_receipt(HerdrReceiptStage.SENDING, "📤 Sending to Herdr…")
             try:
-                herdr_telegram.forward_input(
+                status = herdr_telegram.forward_input(
                     store, binding, job_id, int(message["message_id"]), text, voice=True
                 )
             except herdr_telegram.HerdrBusy:
-                update_receipt(HerdrVoiceStage.WAITING, "⏳ Waiting for Herdr to accept your message…")
+                update_receipt(HerdrReceiptStage.WAITING, "⏳ Waiting for Herdr to accept your message…")
                 raise
             except StoreError as exc:
-                update_receipt(HerdrVoiceStage.FAILED, f"❌ {exc}")
+                update_receipt(HerdrReceiptStage.FAILED, f"❌ {exc}")
                 return True
-            update_receipt(HerdrVoiceStage.WORKING, "🧠 Herdr is working…")
+            update_receipt(HerdrReceiptStage.WORKING, status)
         return True
 
     text = str(message.get("text") or "").strip()
@@ -5952,18 +5953,21 @@ def handle_herdr_topic(message: dict) -> bool:
         send_message("Send text or a voice note to this Herdr topic.")
         return True
     with DurableStore(database) as store:
+        message_id = int(message["message_id"])
+        herdr_telegram.queue_text_receipt(store, binding, job_id, message_id)
         try:
-            herdr_telegram.forward_input(
-                store, binding, job_id, int(message["message_id"]), text, voice=False
-            )
+            status = herdr_telegram.forward_input(store, binding, job_id, message_id, text, voice=False)
         except herdr_telegram.HerdrBusy:
-            # Tell the user once; the durable inbox keeps retrying quietly.
-            if herdr_telegram.reserve_state(store, f"herdr-busy-notice:{job_id}", {"at": time.time()}):
-                send_message(
-                    "⏳ Your Herdr agent can't take input right now (it may be waiting "
-                    "on a prompt in its pane). I'll deliver this as soon as it's ready."
-                )
+            store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.WAITING, {
+                "text": "Queued. Herdr is blocked in its pane. I’ll retry delivery."
+            })
             raise
+        except (StoreError, OSError, subprocess.SubprocessError) as exc:
+            store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.FAILED, {
+                "text": str(exc) if isinstance(exc, StoreError) else "Delivery to Herdr is unconfirmed. Check its pane."
+            })
+        else:
+            store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.WORKING, {"text": status})
     return True
 
 

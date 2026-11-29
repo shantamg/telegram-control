@@ -2431,3 +2431,40 @@ forum and posts to its precise active agent binding. The sender checks
 the agent locally. Incoming Telegram messages to those topics direct the
 owner back to Herdr. Tests verify delivery scope, configured-group
 restriction, and that the receiver skips reverse SSH for these peers.
+
+### Linked Herdr receipts, navigation and explicit session teardown
+
+The collector queues an owner-authorized typed message's receipt in the same
+transaction as its inbox job and polling offset. The handler also ensures the
+receipt exists for jobs collected by an older release. The outbox operation
+ID and ordered voice-receipt edit stages are shared by both input types.
+A definite busy refusal releases the send reservation for another attempt.
+An ambiguous send retains the reservation. An acknowledged send records the
+Core send result, including whether the agent started working. Older peers
+can acknowledge delivery without reporting a start. A reply ticket can still
+complete a turn after an ambiguous result.
+
+Herdr for Mac 0.1.18 registers no external URL scheme or associated domains.
+Its local `herdr-app do pane.focus --terminal tN` command focuses an existing
+pane. The paired iPhone reported Herdr 1.0.7. Herdr's mobile guide describes
+selecting agents on already connected machines from the Inbox. We found no
+documented incoming URL for an exact session on iOS. New topic introductions
+and `/status` identify the terminal without adding an inbound Mac connection.
+See the [desktop project](https://github.com/herdrdev/herdr-app) and
+[mobile guide](https://herdr.dev/mobile/).
+
+The in-agent `end-session` command previews the exact binding. Confirmation
+revokes it, marks that terminal identity as ending and queues its existing
+binding-scoped delete operation in one transaction. After Telegram reports
+`sent`, the originating host rechecks the full terminal fingerprint and
+caller lineage before invoking Core's local kill command. A retry can finish
+an interrupted confirmation. An outbound-only peer uses the same forced SSH
+command and peer namespace. The receiver never sends a kill request to it.
+Window closes, connection loss, service restarts and raw Core kills do not
+invoke this workflow. Existing bindings require no migration.
+
+Disposable SQLite and mocked transport tests cover duplicate intake, busy
+redelivery, uncertain delivery, exhausted retries, ordered receipt edits,
+duplicate replies, exact-topic revocation and local session termination.
+A disposable sleep terminal on Core 0.1.22 also returned `finished` with the
+reason `killed` before its test record was removed.

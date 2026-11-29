@@ -146,7 +146,12 @@ the bot or delete the group in Telegram after cleanup finishes.
   conversation. Voice turns receive the answer as text and a playable reply.
   Say **Remove this Telegram topic** in that Herdr conversation, or use
   `/teardown` in Telegram. Confirm the permanent deletion of the topic and
-  its history. The agent keeps running in Herdr.
+  its history. The agent keeps running in Herdr. To end both, ask the linked
+  agent to **end this session and delete its Telegram topic**. It previews
+  the topic with `herdr-telegram end-session` and confirms deletion before
+  ending the terminal. Closing a client window leaves the topic in place.
+  Typed messages in two-way topics receive a queued receipt that updates on
+  delivery and becomes the answer. Use `/status` for the terminal address.
 - Optional detached workers use tmux for work that must outlive one turn. The
   parent starts and briefs a worker, then finishes instead of polling its tmux
   pane. After a reboot, Telegram Control resumes the exact provider session and

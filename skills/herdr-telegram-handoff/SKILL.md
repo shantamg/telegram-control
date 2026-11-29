@@ -5,7 +5,7 @@ description: Open or remove a running Herdr session's linked Telegram topic, and
 
 # Continue this Herdr conversation in Telegram
 
-Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic or send a photo or voice note.
+Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic, explicitly end the linked session, or send a photo or voice note.
 
 ## Open the linked Telegram topic
 
@@ -65,3 +65,19 @@ Name the topic and ask the user in Herdr to confirm permanent deletion of the to
 ```
 
 Report deletion when the command returns `sent`. If it returns `queued` or `leased`, say that removal is queued. The same confirmed command can check its status again. Report a `dead` result as failed Telegram delivery. If the preview or confirmation reports that the topic changed, get a fresh preview and confirmation.
+
+## End this session and delete its linked Telegram topic
+
+When the user explicitly asks to tear down the linked session, run the preview inside that agent:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" end-session
+```
+
+Show the topic name and URL. Ask for confirmation to permanently delete the topic and its history and end this running Herdr terminal. After confirmation, run:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" end-session --confirm CONFIRMATION_ID
+```
+
+If deletion is queued or leased, keep checking with the same confirmed command until it finishes. Once Telegram acknowledges deletion, the command ends this terminal and its own caller may exit before printing a result. A failed deletion leaves the terminal running. Window management, connection loss, restarts and topic-only removal have separate meanings and never authorize this command.
