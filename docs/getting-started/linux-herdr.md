@@ -105,7 +105,7 @@ launcher. The current release can be checked from
 The installer points the stable `app` link at the selected checkout. It installs
 the shared **herdr-session** and **herdr-telegram-handoff** skills, their
 relative Claude skill links, the Herdr Codex template, and the
-`herdr-spawn`, `herdr-show`, `herdr-tree`, and `herdr-telegram` commands. The Codex wrapper
+`herdr-spawn`, `herdr-show`, `herdr-tree`, `herdr-resume`, and `herdr-telegram` commands. The Codex wrapper
 uses `--no-daemon` only in a Herdr terminal. The launcher uses the existing
 desktop bridge on a Mac that has one configured.
 
@@ -120,6 +120,27 @@ described above. Keep a single active receiver for the token. On that receiver,
 verify the outbox and worker leases are clear before restarting the service
 against the new `app` link. Verify the service is active, then test one existing
 route. Re-running the installer from the previous checkout rolls the tools back.
+
+### Session history
+
+Enable the history recorder once on each host after installing the shared tools.
+On macOS, use the Python from installation and run this from the app user's login.
+Linux uses the same account's systemd user service and requires `lsof` for Codex.
+
+```sh
+python3 ~/.local/share/telegram-control/app/deploy/herdr-host.py enable-history
+herdr-tree --all
+herdr-resume <terminal>
+herdr-resume <machine>/<terminal>
+```
+
+The recorder saves exact conversation IDs from running Codex and Claude sessions,
+including app tabs and `herdr-spawn` sessions. Once Codex has opened a transcript
+or published its PID-tagged ID, the recorder can associate it with the tab.
+Closing a tab keeps the old record. `herdr-tree --all` shows closing times in UTC.
+A closed record without a verified ID can still be browsed. Resuming creates a new
+terminal on the original machine, with the saved tab, directory and conversation.
+To carry it into Telegram, link the reopened terminal from the agent.
 
 ### Updates on use
 

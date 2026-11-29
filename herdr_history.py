@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Record exact provider session IDs and layout metadata on local Herdr terminals."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+DOC = "herdr-app"
+ADDRESS = re.compile(r"t[0-9a-z]+")
+SESSION_ID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+PROVIDERS = {"codex": "codex", "claude-code": "claude", "claude": "claude"}
+PROVIDER_HOME = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}
+PLACEMENT_LABELS = ("agent.space_id", "agent.space_name", "agent.tab_id", "agent.tab_name")
+
+
+class HistoryError(RuntimeError):
+    pass
+
+
+def hc_command() -> str:
+    installed = Path.home() / ".local/bin/hc"
+    return str(installed) if os.access(installed, os.X_OK) else "hc"
+
+
+def rpc(calls):
+    request = "".join(
+        json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
+        for i, (method, params) in enumerate(calls, 1)
+    )
+    result = subprocess.run([hc_command(), "connect"], input=request, capture_output=True,
+                            text=True, timeout=20, check=True)
+    replies = {}
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        if "id" in message:
+            replies[message["id"]] = message
+    return [replies.get(i, {"error": {"message": "no reply"}}) for i in range(1, len(calls) + 1)]
+
+
+def result(reply):
+    if "error" in reply:
+        raise HistoryError(reply["error"].get("message", "Herdr Core request failed."))
+    return reply["result"]
+
+
+def contains(node, address):
+    if isinstance(node, dict):
+        content = node.get("content")
+        if isinstance(content, dict) and content.get("terminal") == address:
+            return True
+        return any(contains(v, address) for v in node.values())
+    if isinstance(node, list):
+        return any(contains(v, address) for v in node)
+    return False
+
+
+def find_placement(spaces, address):
+    for space in spaces:
+        for tab in space.get("tabs", []):
+            if contains(tab.get("root"), address):
+                return space, tab
+    return None, None
+
+
+def placement_labels(spaces, address):
+    space, tab = find_placement(spaces, address)
+    if tab is None:
+        return {}
+    return {
+        key: value for key, value in zip(
+            PLACEMENT_LABELS, (space.get("id"), space.get("name"), tab.get("id"), tab.get("name")),
+        ) if isinstance(value, str)
+    }
+
+
+def provider_home(pid, provider):
+    key = PROVIDER_HOME[provider]
+    try:
+        if sys.platform.startswith("linux"):
+            values = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            path = next((os.fsdecode(value).split("=", 1)[1] for value in values
+                         if value.startswith(key.encode() + b"=")), "")
+        elif sys.platform == "darwin":
+            # ps can read the environment of another process owned by this user.
+            # Extract only the provider directory and never log the output.
+            command = subprocess.check_output(["/bin/ps", "eww", "-p", str(pid), "-o", "command="],
+                                              text=True, errors="replace", timeout=5)
+            matches = list(re.finditer(rf"(?:^| ){key}=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|\n|$)", command))
+            path = matches[-1][1] if matches else ""
+        else:
+            return None
+        directory = Path(path)
+        if directory.is_absolute() and directory.is_dir():
+            return directory
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def live_session_id(row):
+    # The handoff already resolves Claude's PID-owned metadata and Codex's
+    # exact open rollout. A recent transcript in the same cwd is not evidence.
+    from herdr_telegram import StoreError, agent_process, provider_session_id
+
+    app = (row.get("status") or {}).get("app") or (row.get("foreground") or {}).get("name")
+    provider = PROVIDERS.get(app)
+    if provider is None or not row.get("pid"):
+        return None
+    try:
+        pid = agent_process(row["pid"], app, caller=None)
+        config_dir = provider_home(pid, provider)
+        identity = provider_session_id(pid, app, row.get("labels") or {}, config_dir=config_dir)
+    except (OSError, subprocess.SubprocessError, StoreError):
+        return None
+    if isinstance(identity, str) and SESSION_ID.fullmatch(identity):
+        return provider, identity, config_dir
+    return None
+
+
+def record_sessions():
+    entries, layout = rpc([("terminal.list", {}), ("doc.get", {"name": DOC})])
+    spaces = (result(layout).get("value") or {}).get("spaces", [])
+    changes = []
+    for row in result(entries)["terminals"]:
+        address = row["address"]
+        if row["state"] != "live" or not ADDRESS.fullmatch(address):
+            continue
+        old = row.get("labels") or {}
+        session = live_session_id(row)
+        if session is None and not old.get("agent.session"):
+            continue
+        labels = placement_labels(spaces, address)
+        if session is not None:
+            labels.update({"agent.kind": session[0], "agent.session": session[1]})
+            if session[2] or old.get("agent.config_dir"):
+                labels["agent.config_dir"] = str(session[2]) if session[2] else ""
+        changed = {key: value for key, value in labels.items() if old.get(key) != value}
+        if changed:
+            changes.append(("terminal.label", {"terminal": address, "labels": changed}))
+    if changes:
+        rpc(changes)
+
+
+def watch():
+    entry = Path(__file__)
+    release = entry.resolve()
+    # A host service starts the new release when the fleet symlink changes.
+    while entry.resolve() == release:
+        try:
+            record_sessions()
+        except (HistoryError, OSError, ValueError, subprocess.SubprocessError):
+            # Core startup or reload can briefly make the local registry unavailable.
+            time.sleep(5)
+        else:
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--watch"]:
+        watch()
+    elif sys.argv[1:]:
+        raise SystemExit("usage: herdr_history.py [--watch]")
+    else:
+        record_sessions()

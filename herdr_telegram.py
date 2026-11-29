@@ -127,7 +127,7 @@ def agent_process(root: int, app: str, *, caller: int | None) -> int:
     return pid
 
 
-def provider_session_id(pid: int, app: str, labels: dict) -> str | None:
+def provider_session_id(pid: int, app: str, labels: dict, *, config_dir: Path | None = None) -> str | None:
     """Recognize an exact provider ID when the process publishes one."""
     provider = AGENT_PROGRAMS.get(app, app)
     label = labels.get(f"{provider}.session", "")
@@ -136,7 +136,7 @@ def provider_session_id(pid: int, app: str, labels: dict) -> str | None:
     if provider == "claude":
         try:
             session = json.loads(
-                (Path.home() / ".claude" / "sessions" / f"{pid}.json").read_text()
+                ((config_dir or Path.home() / ".claude") / "sessions" / f"{pid}.json").read_text()
             )
             if isinstance(session, dict) and session.get("pid") == pid:
                 value = session.get("sessionId")

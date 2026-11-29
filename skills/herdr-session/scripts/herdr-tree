@@ -2,8 +2,14 @@
 """Show the Herdr terminal hierarchy from the core's parent links."""
 import argparse
 from collections import defaultdict
+from datetime import datetime, timezone
 import json
+from pathlib import Path
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from herdr_history import HistoryError, SESSION_ID, hc_command, result, rpc
 
 
 def tree_lines(terminals):
@@ -11,7 +17,7 @@ def tree_lines(terminals):
     children = defaultdict(list)
     for entry in terminals:
         machine, _, _ = entry["address"].rpartition("/")
-        parent = entry.get("parent")
+        parent = entry.get("parent") or (entry.get("labels") or {}).get("agent.parent")
         if parent and machine and "/" not in parent:
             parent = f"{machine}/{parent}"
         children[parent if parent in addresses else None].append(entry)
@@ -20,8 +26,24 @@ def tree_lines(terminals):
     while stack:
         depth, entry = stack.pop()
         address = entry["address"]
-        name = entry.get("where") or entry.get("name")
+        labels = entry.get("labels") or {}
+        name = entry.get("where") or labels.get("where") or entry.get("name")
         status = entry.get("status") or entry.get("state")
+        if isinstance(status, dict):
+            status = status.get("state")
+        if entry.get("state") == "finished":
+            status = "closed"
+            placement = [labels.get("agent.space_name"), labels.get("agent.tab_name")]
+            name = " / ".join(part for part in placement if part) or name
+            if entry.get("finished_ms") is not None:
+                closed = datetime.fromtimestamp(entry["finished_ms"] / 1000, timezone.utc)
+                status += closed.strftime(" %Y-%m-%d %H:%M UTC")
+            title = entry.get("title")
+            if title and title != name:
+                name = f"{name} — {title}" if name else title
+            if not (labels.get("agent.kind") in {"codex", "claude"}
+                    and SESSION_ID.fullmatch(labels.get("agent.session", ""))):
+                status += ", session ID unavailable"
         yield "  " * depth + address + (f"  {name}" if name else "") + (f"  [{status}]" if status else "")
         stack.extend((depth + 1, child) for child in reversed(children[address]))
 
@@ -30,10 +52,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="include finished terminals")
     args = parser.parse_args()
-    command = ["hc", "ls", "--json"]
-    if args.all:
-        command.append("--all")
-    snapshot = json.loads(subprocess.check_output(command, text=True))
+    try:
+        if args.all:
+            snapshot = result(rpc([("terminal.list", {"all": True})])[0])
+        else:
+            snapshot = json.loads(subprocess.check_output([hc_command(), "ls", "--json"], text=True))
+    except (HistoryError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        parser.exit(1, f"herdr-tree: {exc}\n")
     for line in tree_lines(snapshot["terminals"]):
         print(line)
 

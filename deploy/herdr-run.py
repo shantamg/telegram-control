@@ -60,7 +60,7 @@ def main():
         print(f"Herdr update check failed. Using the installed release. {exc}", file=sys.stderr)
     app = deploy / "app"
     name = sys.argv[1]
-    if name in ("herdr-show", "herdr-spawn", "herdr-tree"):
+    if name in ("herdr-show", "herdr-spawn", "herdr-tree", "herdr-resume"):
         command = [str(app / "skills/herdr-session/scripts" / name)]
     elif name == "codex":
         command = [str(app / "deploy/codex-herdr")]
