@@ -198,6 +198,8 @@ An active topic agent can create another regular conversational topic in the sam
 
 If the bot is in Herdr-only mode, other topics are paused and their authorized updates are held for later routing. To continue a running Herdr conversation here, ask the agent in Herdr to “Continue this in Telegram,” then open the link it returns. Send text or a voice note. The Telegram Control server transcribes the whole recording. The transcribing message quotes your transcript after “You said:”, shows when Herdr is working, and becomes the final answer. You receive one playable answer. You can also request a spoken answer in a typed message. You can also ask from Herdr for a voice note in its linked topic. Installed fleet tools check for updates on use. Use /status to see the linked terminal. To delete the topic, ask the agent in Herdr to “Remove this Telegram topic” or use /teardown here. Both ask for confirmation and leave the Herdr agent running.
 
+Ask a linked Herdr session to post a PNG or JPEG here. It can send images up to 10 MB from its own machine.
+
 In Herdr, child sessions open in their parent's space on the same machine. Ask the agent to move a tab to another space or use herdr-tree in a terminal to see which session started each child.
 
 The central conversational Control agent is optional and disabled by default. Direct mode does not need it: work happens in group topics, and a Claude-only installation does not need Codex.

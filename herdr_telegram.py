@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from dataclasses import dataclass
 import hashlib
 import json
@@ -18,6 +20,7 @@ import time
 
 import detached_worker
 import helper_paths
+import herdr_photos
 import telegram_bridge as bridge
 import telegram_formatting
 import voice_responses
@@ -27,7 +30,9 @@ from durable_store import DurableStore, HerdrVoiceStage, StoreError, SurfaceBind
 TARGET_TYPE = "herdr"
 RELAY_CONFIG = helper_paths.CONFIG_DIR / "herdr-relay.json"
 SSH_ALIAS = re.compile(r"[a-z][a-z0-9-]{0,60}")
-VOICE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+MESSAGE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+RELAY_TEXT_LIMIT = 150_000
+PHOTO_BASE64_LIMIT = ((herdr_photos.MAX_BYTES + 2) // 3) * 4
 SCRIPT = Path(__file__).resolve()
 HC = helper_paths.resolve_binary(
     "herdr_core_binary",
@@ -642,7 +647,7 @@ def queue_reply(store: DurableStore, ticket: str, text: str, terminal: Terminal)
 
 
 def queue_voice(store: DurableStore, terminal: Terminal, key: str, text: str) -> str:
-    if not VOICE_KEY.fullmatch(key):
+    if not MESSAGE_KEY.fullmatch(key):
         raise StoreError("Use a lowercase voice key of up to 64 letters, digits or hyphens.")
     if not text or len(text) > voice_responses.MAX_SPEECH_CHARACTERS:
         raise StoreError("Pass 1 to 3,500 characters of voice text on stdin.")
@@ -694,6 +699,76 @@ def queue_voice(store: DurableStore, terminal: Terminal, key: str, text: str) ->
     return store.outbox_operation_state(operation) or "queued"
 
 
+def photo_request(file: Path, caption: str, key: str | None) -> dict:
+    return {
+        "action": "photo",
+        "image": base64.b64encode(herdr_photos.read_photo(file)).decode("ascii"),
+        "caption": caption,
+        "key": key,
+    }
+
+
+def queue_photo(store: DurableStore, terminal: Terminal, request: dict) -> dict:
+    caption = request.get("caption", "")
+    key = request.get("key")
+    if not isinstance(caption, str) or len(caption.encode("utf-16-le")) > 2048:
+        raise StoreError("Use a photo caption of up to 1,024 characters.")
+    if key is not None and (not isinstance(key, str) or not MESSAGE_KEY.fullmatch(key)):
+        raise StoreError("Use a lowercase photo key of up to 64 letters, digits or hyphens.")
+    encoded = request.get("image")
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= PHOTO_BASE64_LIMIT:
+        raise StoreError("The image must be between 1 byte and 10 MB.")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise StoreError("The photo upload is invalid.") from None
+    if not 0 < len(data) <= herdr_photos.MAX_BYTES:
+        raise StoreError("The image must be between 1 byte and 10 MB.")
+    herdr_photos.photo_type(data)
+    if key is None:
+        key = hashlib.sha256(caption.encode() + b"\0" + data).hexdigest()
+
+    staged = None
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        binding = find_linked_topic(store, terminal)
+        if binding is None or store.resolve_forum_workspace(binding.chat_id) is None:
+            raise StoreError("Link this Herdr agent to a Telegram topic first.")
+        prefix = f"herdr-photo:{binding.binding_id}"
+        operation = f"{prefix}:{key}"
+        if store.outbox_operation_state(operation) is None:
+            staged = herdr_photos.stage_photo(
+                store.path, hashlib.sha256(operation.encode()).hexdigest(), data,
+            )
+            store.enqueue_api_call(operation, "sendPhoto", {
+                "chat_id": binding.chat_id,
+                "message_thread_id": binding.message_thread_id,
+                "__photo_file_path": str(staged),
+                **({"caption": caption} if caption else {}),
+            }, serialize_key=prefix)
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        if staged is not None:
+            herdr_photos.remove_staged_photo(store.path, str(staged))
+        raise
+
+    row = store.connection.execute(
+        """SELECT state, telegram_result_json, last_error
+        FROM outbox_messages WHERE operation_id = ?""",
+        (operation,),
+    ).fetchone()
+    url = detached_worker.telegram_topic_url(binding)
+    result = {"photo": str(row["state"]), "url": url}
+    if row["state"] == "sent" and row["telegram_result_json"]:
+        message = json.loads(row["telegram_result_json"])
+        if url and isinstance(message, dict) and isinstance(message.get("message_id"), int):
+            result["message_url"] = f"{url}/{message['message_id']}"
+    elif row["state"] == "dead" and row["last_error"]:
+        result["error"] = str(row["last_error"])
+    return result
+
+
 def handle_action(store: DurableStore, terminal: Terminal, request: dict) -> dict:
     action = request["action"]
     if action == "link":
@@ -707,6 +782,8 @@ def handle_action(store: DurableStore, terminal: Terminal, request: dict) -> dic
         return {"reply": "queued"}
     if action == "voice":
         return {"voice": queue_voice(store, terminal, request["key"], request["text"])}
+    if action == "photo":
+        return queue_photo(store, terminal, request)
     if action != "teardown":
         raise StoreError("Unsupported Herdr action.")
     confirmation = request.get("confirm")
@@ -723,8 +800,16 @@ def handle_action(store: DurableStore, terminal: Terminal, request: dict) -> dic
 def serve_relay(peer: str | None) -> dict:
     if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
         raise StoreError("The Herdr relay requires its dedicated SSH command.")
-    request = json.loads(sys.stdin.read(150_000))
+    size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT
+    raw = sys.stdin.read(size_limit + 1)
+    if len(raw) > size_limit:
+        raise StoreError("The Herdr relay request exceeds the size limit.")
+    request = json.loads(raw)
+    if not isinstance(request, dict):
+        raise StoreError("The Herdr relay request is invalid.")
     action, address = request["action"], request["address"]
+    if action != "photo" and len(raw) > RELAY_TEXT_LIMIT:
+        raise StoreError("The Herdr relay request exceeds the size limit.")
     if peer is None:
         terminal = inspect_terminal(address)
         if action == "inspect":
@@ -770,6 +855,8 @@ def main() -> int:
     reply.add_argument("ticket")
     voice = commands.add_parser("voice", help="Send a voice note to this Herdr agent's linked topic.")
     voice.add_argument("--key", required=True)
+    photo = commands.add_parser("photo", help="Send a PNG or JPEG to this Herdr agent's linked topic.")
+    add_photo_arguments(photo)
     teardown = commands.add_parser("teardown", help="Preview or confirm removal of this agent's linked Telegram topic.")
     teardown.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
@@ -784,6 +871,8 @@ def main() -> int:
         request["action"] = args.command
         if args.command in {"reply", "voice"}:
             request["text"] = sys.stdin.read(40_001).strip()
+        elif args.command == "photo":
+            request = photo_request(args.file, args.caption, args.key)
         hub = relay_configuration().get("hub")
         if hub:
             request.update(address=terminal.address, target_id=terminal.target_id)
@@ -799,6 +888,12 @@ def main() -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+def add_photo_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--caption", default="")
+    parser.add_argument("--key", help="Stable delivery key. Defaults to a hash of the image and caption.")
 
 
 if __name__ == "__main__":

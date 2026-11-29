@@ -1,4 +1,4 @@
-# Telegram voice for remote Herdr sessions
+# Telegram voice and photos for remote Herdr sessions
 
 Use one Telegram Control receiver per bot token. The receiver can run on a
 Herdr host and connect to other Herdr hosts over restricted SSH commands.
@@ -36,7 +36,7 @@ continue in Telegram or to send a voice note. The helper returns the topic link.
 ## Add a Herdr host to the same bot
 
 Install the application code and skills on the peer. It needs Herdr Core and
-its provider CLI. The receiver holds the token and performs all audio work.
+its provider CLI. The receiver holds the token and processes media uploads.
 
 Create a dedicated SSH key per direction and use authenticated, pinned host
 keys. On the peer, restrict the receiver key in `authorized_keys` with
@@ -64,6 +64,11 @@ The group is a default for links from that peer. Use an exact group name when
 the peer serves multiple projects. Start a session on the peer in Herdr and ask
 it to continue in Telegram. The receiver checks the peer's live terminal and
 agent identity before linking, forwarding a turn, or accepting a reply.
+
+From a linked session, use `herdr-telegram photo path/to/screenshot.png` with
+an optional `--caption`. The file can be a PNG or JPEG up to 10 MB. The
+relay transfers it from the peer to the receiver, which queues it for the
+linked topic. Repeating the same image and caption checks its delivery.
 
 ## Roll out the same commands across the fleet
 

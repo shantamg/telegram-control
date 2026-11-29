@@ -29,6 +29,7 @@ import app_config
 import detached_worker
 import discovery
 import helper_paths
+import herdr_photos
 import provider_adapters
 import provider_defaults
 import router_contract
@@ -1902,6 +1903,15 @@ def outbox_delivery_lock(database_path: Path):
         os.close(descriptor)
 
 
+def remove_outbox_uploads(store: DurableStore, message: OutboxMessage) -> None:
+    voice_file_path = message.params.get("__voice_file_path")
+    if voice_file_path is not None:
+        voice_responses.remove_voice_file(str(voice_file_path))
+    photo_file_path = message.params.get("__photo_file_path")
+    if message.method == "sendPhoto" and photo_file_path is not None:
+        herdr_photos.remove_staged_photo(store.path, str(photo_file_path))
+
+
 def send_outbox_message(
     store: DurableStore,
     token: str,
@@ -1922,6 +1932,19 @@ def send_outbox_message(
                 attempts=message.attempts,
             )
             return
+        if message.method == "sendPhoto" and message.operation_id.startswith("herdr-photo:"):
+            chat_id = int(message.params["chat_id"])
+            binding = store.resolve_surface_binding(chat_id, int(message.params["message_thread_id"]))
+            if (
+                binding is None
+                or binding.target_type != "herdr"
+                or not message.operation_id.startswith(f"herdr-photo:{binding.binding_id}:")
+                or store.resolve_forum_workspace(chat_id) is None
+            ):
+                handle_outbox_send_failure(
+                    store, message, worker_id, "The Herdr Telegram topic is no longer active.", permanent=True,
+                )
+                return
         if (
             store.router_final_edit_superseded(message.operation_id)
             or (
@@ -2038,9 +2061,7 @@ def send_outbox_message(
                 delivered=True,
             )
             return
-        voice_file_path = message.params.get("__voice_file_path")
-        if voice_file_path is not None:
-            voice_responses.remove_voice_file(str(voice_file_path))
+        remove_outbox_uploads(store, message)
         log_event(
             "outbox_sent",
             message_id=message.message_id,
@@ -2054,6 +2075,8 @@ def handle_outbox_send_failure(
     message: OutboxMessage,
     worker_id: str,
     error: str,
+    *,
+    permanent: bool = False,
 ) -> None:
     formatting_rejection = (
         isinstance(message.params.get("entities"), list)
@@ -2108,7 +2131,7 @@ def handle_outbox_send_failure(
             message.message_id,
             worker_id,
             error,
-            max_attempts=message.attempts if permanent_card_edit_failure else 8,
+            max_attempts=message.attempts if permanent or permanent_card_edit_failure else 8,
         )
     except LeaseLostError:
         log_event(
@@ -2133,10 +2156,8 @@ def handle_outbox_send_failure(
             pass
         else:
             store.mark_surface_card_stale(int(message.card["card_id"]))
-    if state == "dead" and message.params.get("__voice_file_path") is not None:
-        voice_responses.remove_voice_file(
-            str(message.params["__voice_file_path"])
-        )
+    if state == "dead":
+        remove_outbox_uploads(store, message)
     log_event(
         "outbox_failed",
         message_id=message.message_id,

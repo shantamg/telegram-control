@@ -301,14 +301,37 @@ class PerformApiCallTests(unittest.TestCase):
         )
         self.assertNotIn(b"__photo_file_path", request.data)
 
-    def test_chat_photo_file_is_rejected_for_other_methods(self):
+    def test_topic_photo_upload_preserves_thread_and_caption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            photo_path = Path(directory) / "tablet.jpg"
+            photo_path.write_bytes(b"\xff\xd8\xffimage-bytes")
+            with mock.patch.object(
+                telegram_bridge.urllib.request, "urlopen",
+                return_value=FakeHTTPBody(b'{"ok":true,"result":{"message_id":91}}'),
+            ) as upload:
+                result = telegram_bridge.perform_api_call("token", "sendPhoto", {
+                    "chat_id": -100123,
+                    "message_thread_id": 7,
+                    "caption": "Tablet setup",
+                    "__photo_file_path": str(photo_path),
+                })
+        self.assertEqual(result, {"message_id": 91})
+        request = upload.call_args.args[0]
+        self.assertTrue(request.full_url.endswith("/sendPhoto"))
+        self.assertIn(b'name="message_thread_id"\r\n\r\n7\r\n', request.data)
+        self.assertIn(b'name="caption"\r\n\r\nTablet setup\r\n', request.data)
+        self.assertIn(b'name="photo"; filename="photo.jpg"', request.data)
+        self.assertIn(b"Content-Type: image/jpeg\r\n\r\n\xff\xd8\xffimage-bytes", request.data)
+        self.assertNotIn(b"__photo_file_path", request.data)
+
+    def test_photo_file_is_rejected_for_other_methods(self):
         with self.assertRaisesRegex(
             telegram_bridge.BridgeError,
-            "only be used with setChatPhoto",
+            "only be used with sendPhoto or setChatPhoto",
         ):
             telegram_bridge.perform_api_call(
                 "token",
-                "sendPhoto",
+                "sendDocument",
                 {"__photo_file_path": "/tmp/not-used.png"},
             )
 

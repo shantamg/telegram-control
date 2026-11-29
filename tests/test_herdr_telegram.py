@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -320,6 +321,91 @@ class HerdrTelegramTests(unittest.TestCase):
         speech.assert_not_called()
         self.assertEqual(self.store.outbox_operation_state("herdr-turn:28:reply:text:0"), "queued")
         self.assertIsNone(self.store.outbox_operation_state("herdr-turn:28:reply:voice"))
+
+    def photo_request(self):
+        path = self.root / "kiosk.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\nimage-bytes")
+        return handoff.photo_request(path, "Kiosk setup", None)
+
+    def test_photo_uses_durable_delivery_and_retries_return_the_message_link(self):
+        binding = self.create_topic()
+        request = self.photo_request()
+        queued = handoff.handle_action(self.store, self.terminal, request)
+        self.assertEqual(queued, {"photo": "queued", "url": "https://t.me/c/12345/7"})
+        self.assertEqual(handoff.handle_action(self.store, self.terminal, request), queued)
+        intro = self.store.claim_outbox("sender")
+        self.store.complete_outbox(intro.message_id, "sender", {})
+        message = self.store.claim_outbox("sender")
+        self.assertEqual(message.method, "sendPhoto")
+        self.assertEqual(message.params["chat_id"], binding.chat_id)
+        self.assertEqual(message.params["message_thread_id"], 7)
+        self.assertEqual(message.params["caption"], "Kiosk setup")
+        staged = Path(message.params["__photo_file_path"])
+        self.assertEqual(staged.read_bytes(), (self.root / "kiosk.png").read_bytes())
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
+        with patch.object(telegram_control.bridge, "api_call", return_value={"message_id": 91}) as api:
+            telegram_control.send_outbox_message(self.store, "token", message, "sender")
+        self.assertEqual(api.call_args.args[1], "sendPhoto")
+        self.assertFalse(staged.exists())
+        self.assertEqual(handoff.handle_action(self.store, self.terminal, request), {
+            "photo": "sent", "url": "https://t.me/c/12345/7",
+            "message_url": "https://t.me/c/12345/7/91",
+        })
+        self.assertIsNone(self.store.claim_outbox("sender"))
+
+    def test_peer_photo_larger_than_a_text_request_routes_to_its_verified_topic(self):
+        terminal = handoff.Terminal("peer/t1", "peer/t1:agent-one", self.root, "idle")
+        binding = self.store.ensure_surface_binding(-10012345, "task", "Remote kiosk", "herdr", terminal.target_id, 8)
+        data = b"\x89PNG\r\n\x1a\n" + bytes(handoff.RELAY_TEXT_LIMIT)
+        request = {
+            "action": "photo", "address": "t1", "target_id": "t1:agent-one",
+            "image": base64.b64encode(data).decode("ascii"),
+            "chat_id": -10099999, "message_thread_id": 50,
+        }
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch(
+            "sys.stdin", io.StringIO(json.dumps(request))
+        ), patch.object(handoff, "peer_terminal", return_value=terminal), patch.object(
+            handoff.bridge, "CONFIG_DIR", self.root
+        ):
+            self.assertEqual(handoff.serve_relay("peer")["photo"], "queued")
+        message = self.store.claim_outbox("sender")
+        self.assertEqual(message.params["chat_id"], binding.chat_id)
+        self.assertEqual(message.params["message_thread_id"], binding.message_thread_id)
+        self.assertEqual(Path(message.params["__photo_file_path"]).read_bytes(), data)
+
+    def test_peer_photo_rejects_a_stale_terminal(self):
+        request = dict(self.photo_request(), address="t1", target_id="t1:old-agent")
+        terminal = handoff.Terminal("peer/t1", "peer/t1:agent-one", self.root, "idle")
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch(
+            "sys.stdin", io.StringIO(json.dumps(request))
+        ), patch.object(handoff, "peer_terminal", return_value=terminal):
+            with self.assertRaisesRegex(StoreError, "linked Herdr agent changed"):
+                handoff.serve_relay("peer")
+        self.assertFalse((self.root / "herdr-photos").exists())
+
+    def test_unlinked_and_invalid_photos_do_not_stage_uploads(self):
+        request = self.photo_request()
+        with self.assertRaisesRegex(StoreError, "Link this Herdr agent"):
+            handoff.handle_action(self.store, self.terminal, request)
+        self.create_topic()
+        for image in ("not-base64!", base64.b64encode(b"text data").decode("ascii")):
+            with self.subTest(image=image), self.assertRaises((StoreError, ValueError)):
+                handoff.handle_action(self.store, self.terminal, dict(request, image=image))
+        self.assertFalse((self.root / "herdr-photos").exists())
+
+    def test_revoked_topic_stops_a_queued_photo_and_removes_its_staged_file(self):
+        binding = self.create_topic()
+        handoff.handle_action(self.store, self.terminal, self.photo_request())
+        intro = self.store.claim_outbox("sender")
+        self.store.complete_outbox(intro.message_id, "sender", {})
+        message = self.store.claim_outbox("sender")
+        staged = Path(message.params["__photo_file_path"])
+        handoff.tear_down_topic(self.store, binding)
+        with patch.object(telegram_control.bridge, "api_call") as api:
+            telegram_control.send_outbox_message(self.store, "token", message, "sender")
+        api.assert_not_called()
+        self.assertEqual(self.store.outbox_operation_state(message.operation_id), "dead")
+        self.assertFalse(staged.exists())
 
     def test_teardown_queues_topic_deletion_and_skips_agent_provisioning(self):
         binding = self.create_topic()

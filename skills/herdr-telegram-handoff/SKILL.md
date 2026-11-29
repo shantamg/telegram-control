@@ -1,11 +1,11 @@
 ---
 name: herdr-telegram-handoff
-description: Open or remove the Telegram topic for the current running Herdr coding-agent conversation, and send it voice notes. Use from a Herdr pane when the user asks to continue in Telegram, send a Telegram voice note, or remove this session's linked Telegram topic.
+description: Open or remove a running Herdr session's linked Telegram topic, and send photos or voice notes from the session.
 ---
 
 # Continue this Herdr conversation in Telegram
 
-Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic or send a voice note.
+Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic or send a photo or voice note.
 
 ## Open the linked Telegram topic
 
@@ -33,6 +33,22 @@ EOF
 The helper returns the delivery state. Report queued or leased as pending and
 sent as delivered. If a Telegram prompt supplied its own reply command, use
 that command to answer the prompt.
+
+## Send a photo from Herdr
+
+Run this on the machine where the image the user wants to send is saved.
+Open the session's linked topic first if needed.
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" photo /path/to/screenshot.png --caption "Kitchen kiosk"
+```
+
+Photos accept PNG or JPEG up to 10 MB. The Telegram receiver queues the
+upload to the linked topic and returns `queued`, `leased`, `sent`, or
+`dead`. Run the same command again to check delivery. It reuses the same
+upload and returns a message link once sent. Use a distinct lowercase
+`--key` when the user wants the same photo and caption posted again.
+If a Telegram prompt supplied a reply ticket, answer it separately.
 
 ## Remove the linked Telegram topic
 
