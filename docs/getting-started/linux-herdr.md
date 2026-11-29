@@ -70,6 +70,16 @@ an optional `--caption`. The file can be a PNG or JPEG up to 10 MB. The
 relay transfers it from the peer to the receiver, which queues it for the
 linked topic. Repeating the same image and caption checks its delivery.
 
+### Hosts that allow outbound connections only
+
+For a host that should never accept a connection from the receiver, give
+its dedicated, restricted SSH key a peer entry with `"outbound_only": true`
+and a `group` naming its private forum. The receiver uses that key to
+identify the host. The host's launcher checks the agent locally, and the
+receiver sends photos and voice notes to that agent's exact active binding.
+New topics for this peer open in its configured group. These topics
+receive posts from Herdr. The conversation continues in Herdr itself.
+
 ## Roll out the same commands across the fleet
 
 Install Herdr Core and a Codex CLI that supports `--no-daemon` on each host.

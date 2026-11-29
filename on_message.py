@@ -5890,6 +5890,9 @@ def handle_herdr_topic(message: dict) -> bool:
             ]]},
         )
         return True
+    if herdr_telegram.outbound_topic(binding):
+        send_message("This topic receives posts from Herdr. Open the session in Herdr to continue the conversation.")
+        return True
     if command in {"/status", "/agent"}:
         terminal = herdr_telegram.linked_terminal(binding)
         send_message(f"Linked to Herdr terminal {terminal.address}. Agent status: {terminal.status}.")

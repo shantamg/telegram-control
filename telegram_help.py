@@ -200,6 +200,8 @@ If the bot is in Herdr-only mode, other topics are paused and their authorized u
 
 Ask a linked Herdr session to post a PNG or JPEG here. It can send images up to 10 MB from its own machine.
 
+Some Herdr hosts use an outbound-only connection. Their topics receive photos and voice notes. Open the session in Herdr to continue the conversation.
+
 In Herdr, child sessions open in their parent's space on the same machine. Ask the agent to move a tab to another space or use herdr-tree in a terminal to see which session started each child.
 
 The central conversational Control agent is optional and disabled by default. Direct mode does not need it: work happens in group topics, and a Claude-only installation does not need Codex.

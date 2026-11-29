@@ -262,6 +262,8 @@ def peer_terminal(machine: str, address: str) -> Terminal:
     peers = relay_configuration().get("peers", {})
     if machine not in peers:
         raise StoreError(STALE_LINK)
+    if peers[machine].get("outbound_only") is True:
+        raise StoreError("This Herdr host can post to Telegram through its outbound relay.")
     row = relay_call(peers[machine]["ssh"], {"action": "inspect", "address": address}, timeout=20)
     if row["address"] != address or not row["target_id"].startswith(f"{address}:"):
         raise StoreError(STALE_LINK)
@@ -278,6 +280,11 @@ def linked_terminal(binding: SurfaceBinding) -> Terminal:
     if terminal.target_id != binding.target_id:
         raise StoreError(STALE_LINK)
     return terminal
+
+
+def outbound_topic(binding: SurfaceBinding) -> bool:
+    machine, separator, _ = binding.target_id.split(":", 1)[0].partition("/")
+    return bool(separator) and relay_configuration().get("peers", {}).get(machine, {}).get("outbound_only") is True
 
 
 def git_common_dir(path: Path) -> str | None:
@@ -364,7 +371,8 @@ def find_linked_topic(store: DurableStore, terminal: Terminal) -> SurfaceBinding
 
 
 def link_topic(
-    store: DurableStore, terminal: Terminal, title: str, group: str | None
+    store: DurableStore, terminal: Terminal, title: str, group: str | None, *,
+    outbound_only: bool = False,
 ) -> SurfaceBinding:
     name = " ".join(title.split())
     if not name or len(name) > 128:
@@ -424,7 +432,11 @@ def link_topic(
             {
                 "chat_id": chat_id,
                 "message_thread_id": thread_id,
-                "text": "This topic is linked to your running Herdr agent. Send a message or a voice note to continue the conversation.",
+                "text": (
+                    "This topic receives photos and voice notes from your running Herdr agent."
+                    if outbound_only else
+                    "This topic is linked to your running Herdr agent. Send a message or a voice note to continue the conversation."
+                ),
             },
         )
         state["linked"] = True
@@ -769,10 +781,14 @@ def queue_photo(store: DurableStore, terminal: Terminal, request: dict) -> dict:
     return result
 
 
-def handle_action(store: DurableStore, terminal: Terminal, request: dict) -> dict:
+def handle_action(
+    store: DurableStore, terminal: Terminal, request: dict, *, outbound_only: bool = False,
+) -> dict:
     action = request["action"]
     if action == "link":
-        binding = link_topic(store, terminal, request["name"], request.get("group"))
+        binding = link_topic(
+            store, terminal, request["name"], request.get("group"), outbound_only=outbound_only,
+        )
         return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding)}
     if action == "reply":
         answer = request["text"]
@@ -795,6 +811,29 @@ def handle_action(store: DurableStore, terminal: Terminal, request: dict) -> dic
         time.sleep(0.25)
         state = store.outbox_operation_state(f"herdr-topic:{confirmation}:delete")
     return {"deletion": state}
+
+
+def outbound_terminal(peer: str, request: dict, group: str | None) -> Terminal:
+    # The forced SSH command identifies the peer. Its local launcher checks
+    # agent identity before sending. The receiver scopes posts to that exact
+    # agent's binding and new links to the group configured for this key.
+    action, address, identity = request["action"], request["address"], request.get("target_id")
+    if action not in {"link", "photo", "voice"}:
+        raise StoreError("This outbound Herdr relay supports linking and posting photos or voice notes.")
+    if (
+        not isinstance(address, str) or not ADDRESS.fullmatch(address)
+        or not isinstance(identity, str) or not re.fullmatch(rf"{address}:[a-f0-9]{{64}}", identity)
+    ):
+        raise StoreError(STALE_LINK)
+    if action == "link":
+        requested_group = request.get("group")
+        if not group or (
+            requested_group is not None
+            and (not isinstance(requested_group, str) or requested_group.casefold() != group.casefold())
+        ):
+            raise StoreError("Choose the Telegram group configured for this outbound Herdr peer.")
+        request["group"] = group
+    return Terminal(f"{peer}/{address}", f"{peer}/{identity}", Path("/"), "outbound-only")
 
 
 def serve_relay(peer: str | None) -> dict:
@@ -823,13 +862,18 @@ def serve_relay(peer: str | None) -> dict:
             raise StoreError(STALE_LINK)
         deliver_prompt(terminal, request["prompt"])
         return {"delivery": "sent"}
-    terminal = peer_terminal(peer, address)
-    if terminal.target_id != f"{peer}/{request['target_id']}":
-        raise StoreError(STALE_LINK)
-    if action == "link" and not request.get("group"):
-        request["group"] = relay_configuration()["peers"][peer].get("group")
+    peer_config = relay_configuration().get("peers", {}).get(peer, {})
+    outbound_only = peer_config.get("outbound_only") is True
+    if outbound_only:
+        terminal = outbound_terminal(peer, request, peer_config.get("group"))
+    else:
+        terminal = peer_terminal(peer, address)
+        if terminal.target_id != f"{peer}/{request['target_id']}":
+            raise StoreError(STALE_LINK)
+        if action == "link" and not request.get("group"):
+            request["group"] = peer_config.get("group")
     with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
-        return handle_action(store, terminal, request)
+        return handle_action(store, terminal, request, outbound_only=outbound_only)
 
 
 def dispatch_installed_script(script: Path, command: str) -> None:
