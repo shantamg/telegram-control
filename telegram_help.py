@@ -202,7 +202,7 @@ Ask a linked Herdr session to post a PNG or JPEG here. It can send images up to 
 
 Some Herdr hosts use an outbound-only connection. Their topics receive photos and voice notes. Open the session in Herdr to continue the conversation.
 
-In Herdr, child sessions open in their parent's space on the same machine. Ask the agent to move a tab to another space or use herdr-tree in a terminal to see which session started each child.
+In Herdr, child sessions open in their parent's space on the same machine. Use herdr-tree to see which session started each child. Use herdr-tree --all to browse closed sessions and herdr-resume followed by a terminal address to reopen a saved Codex or Claude conversation.
 
 The central conversational Control agent is optional and disabled by default. Direct mode does not need it: work happens in group topics, and a Claude-only installation does not need Codex.
 

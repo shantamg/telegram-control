@@ -1,0 +1,155 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import herdr_history as history
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills/herdr-session/scripts"
+CODEX_ID = "019ac347-ffff-7123-8000-001122334455"
+CLAUDE_ID = "edfb90aa-1234-4234-8000-001122334455"
+CLAIMED_OLD_ID = "019ac345-ffff-7123-8000-001122334455"
+HC = shutil.which(history.hc_command())
+
+
+class HistoryRecorderTest(unittest.TestCase):
+    def test_captures_only_exact_identity_and_follows_new_session_in_same_pane(self):
+        row = {"address": "t3", "state": "live", "pid": 123,
+               "status": {"app": "codex"}, "labels": {"agent.session": CLAIMED_OLD_ID}}
+        layout = {"spaces": [{"id": "sp1", "name": "One / Two", "tabs": [
+            {"id": "tb2", "name": "Notes / Draft", "root": {"content": {"terminal": "t3"}}},
+        ]}]}
+        rows = [row, {**row, "address": "peer/t3"}, {**row, "address": "t2", "state": "finished"}]
+        with patch.object(history, "rpc", side_effect=[
+            [{"result": {"terminals": rows}}, {"result": {"value": layout}}],
+            [{"result": {}}],
+        ]) as rpc, patch.object(history, "provider_home", return_value=None), patch(
+            "herdr_telegram.agent_process", return_value=456
+        ), patch(
+            "herdr_telegram.provider_session_id", return_value=CODEX_ID
+        ) as provider:
+            history.record_sessions()
+        provider.assert_called_once_with(456, "codex", row["labels"], config_dir=None)
+        self.assertEqual(rpc.call_args.args[0], [("terminal.label", {"terminal": "t3", "labels": {
+            "agent.space_id": "sp1", "agent.space_name": "One / Two", "agent.tab_id": "tb2",
+            "agent.tab_name": "Notes / Draft", "agent.kind": "codex", "agent.session": CODEX_ID,
+        }})])
+        with patch("herdr_telegram.agent_process", return_value=456), patch(
+            "herdr_telegram.provider_session_id", return_value=None
+        ):
+            self.assertIsNone(history.live_session_id(row))
+
+
+@unittest.skipUnless(HC, "Herdr Core is required for the isolated integration test")
+class IsolatedHistoryTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="hc-history-", dir="/tmp")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.cwd = self.root / "workspace"
+        self.cwd.mkdir()
+        binary = self.root / ".local/bin"
+        binary.mkdir(parents=True)
+        (binary / "hc").symlink_to(Path(HC).resolve())
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("HC_")}
+        self.env.update({
+            "HOME": str(self.root), "HC_SOCKET": str(self.root / "core.sock"), "HC_SESSION": "history-test",
+            "XDG_CONFIG_HOME": str(self.root / "config"), "XDG_DATA_HOME": str(self.root / "data"),
+            "XDG_STATE_HOME": str(self.root / "state"), "XDG_RUNTIME_DIR": str(self.root),
+            "PATH": str(binary) + os.pathsep + self.env.get("PATH", os.defpath),
+        })
+        self.addCleanup(self.run_command, HC, "server", "stop", check=False)
+        self.run_command(HC, "server", "start")
+        self.assertTrue((self.root / "core.sock").is_socket())
+
+    def run_command(self, *command, check=True):
+        return subprocess.run(command, cwd=self.cwd, env=self.env, check=check, capture_output=True,
+                              text=True, timeout=20)
+
+    def core(self, method, **params):
+        with patch.dict(os.environ, self.env, clear=True):
+            return history.result(history.rpc([(method, params)])[0])
+
+    def test_closed_conversations_resume_with_saved_ids_and_layout(self):
+        parent = self.core("terminal.run", argv=["/bin/sleep", "120"], cwd=str(self.cwd))["address"]
+        for kind, session, flag in (("codex", CODEX_ID, "resume"), ("claude", CLAUDE_ID, "--resume")):
+            with self.subTest(kind=kind):
+                wrapper = self.root / ".local/bin" / kind
+                marker = self.cwd / f"{kind}.conversation"
+                marker.write_text(session)
+                config = self.root / "custom claude" if kind == "claude" else None
+                if config:
+                    config.mkdir()
+                env_check = f'  [ "$CLAUDE_CONFIG_DIR" = "{config}" ] || exit 24\n' if config else ""
+                wrapper.write_text(
+                    '#!/bin/sh\nif [ "$#" = 2 ]; then\n'
+                    f'  [ "$1" = "{flag}" ] && [ "$2" = "$(cat {marker.name})" ] || exit 23\n'
+                    + env_check +
+                    '  [ -n "$HC_TERMINAL_ID" ] || exit 25\n'
+                    f'  pwd > {kind}.resumed\nfi\nexec /bin/sleep 120\n'
+                )
+                wrapper.chmod(0o755)
+                original = self.core("terminal.run", argv=[str(wrapper)], cwd=str(self.cwd),
+                                     name=f"work-{kind}", parent=parent, outlive_parent=True)["address"]
+                self.run_command(SCRIPTS / "herdr-show", original, "--space", "Project / Name",
+                                 "--tab", f"{kind} / Notes")
+                with patch.dict(os.environ, self.env, clear=True), patch.object(
+                    history, "live_session_id", side_effect=lambda row: (kind, session, config)
+                    if row["address"] == original else None,
+                ):
+                    history.record_sessions()
+                stored = self.core("terminal.get", terminal=original)["labels"]
+                self.assertEqual(stored["agent.session"], session)
+                self.assertEqual(stored["agent.kind"], kind)
+                self.run_command(HC, "kill", original)
+                if kind == "claude":
+                    self.run_command(HC, "kill", parent)
+                doc = self.core("doc.get", name=history.DOC)
+                if kind == "codex":
+                    # App tab close removes the pane before the user browses history.
+                    doc["value"]["spaces"][0]["tabs"] = []
+                    self.core("doc.set", name=history.DOC, value=doc["value"], version=doc["version"])
+                else:
+                    # Killing directly can leave the closed pane in an existing split tab.
+                    space, tab = history.find_placement(doc["value"]["spaces"], original)
+                    tab["root"]["children"].append({"id": "sibling", "type": "block", "content": {}})
+                    self.core("doc.set", name=history.DOC, value=doc["value"], version=doc["version"])
+
+                closed = self.run_command(SCRIPTS / "herdr-tree", "--all").stdout
+                self.assertIn(f"{original}  Project / Name / {kind} / Notes", closed)
+                self.assertIn("[closed ", closed)
+                restored = json.loads(self.run_command(SCRIPTS / "herdr-resume", original).stdout)["terminal"]
+                replay = json.loads(self.run_command(SCRIPTS / "herdr-resume", original).stdout)["terminal"]
+                self.assertEqual(restored, replay)
+                active = self.core("terminal.get", terminal=restored)
+                self.assertEqual(active["argv"], [str(wrapper), flag, session])
+                self.assertEqual(active["name"], f"work-{kind}")
+                self.assertEqual(active["parent"], parent if kind == "codex" else None)
+                self.assertEqual(active["labels"]["agent.parent"], parent)
+                resumed_marker = self.cwd / f"{kind}.resumed"
+                deadline = time.monotonic() + 5
+                while not resumed_marker.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(resumed_marker.is_file(), f"{kind} did not reopen the conversation")
+                self.assertEqual(resumed_marker.read_text().strip(), str(self.cwd))
+                spaces = self.core("doc.get", name=history.DOC)["value"]["spaces"]
+                space, tab = history.find_placement(spaces, restored)
+                self.assertEqual(space["id"], stored["agent.space_id"])
+                self.assertEqual(tab["id"], stored["agent.tab_id"])
+                self.assertEqual(tab["name"], f"{kind} / Notes")
+                self.assertEqual(history.find_placement(spaces, original), (None, None))
+                if kind == "claude":
+                    self.assertEqual(tab["root"]["children"][1]["id"], "sibling")
+                self.assertEqual(self.core("terminal.get", terminal=original)["state"], "finished")
+                self.run_command(HC, "kill", restored)
+
+        missing = self.run_command(SCRIPTS / "herdr-resume", parent, check=False)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("no verified conversation ID", missing.stderr)

@@ -11,6 +11,18 @@ LOADER.exec_module(MODULE)
 
 
 class HerdrTreeTest(unittest.TestCase):
+    def test_closed_entries_keep_title_timestamp_and_logical_parent(self):
+        terminals = [
+            {"address": "peer/t1", "state": "finished", "title": "Planning", "finished_ms": 60000},
+            {"address": "peer/t2", "state": "finished", "title": "Draft", "finished_ms": 120000,
+             "labels": {"agent.parent": "t1", "agent.space_name": "Project", "agent.tab_name": "Spec",
+                        "agent.kind": "codex", "agent.session": "019ac347-ffff-7123-8000-001122334455"}},
+        ]
+        self.assertEqual(list(MODULE.tree_lines(terminals)), [
+            "peer/t1  Planning  [closed 1970-01-01 00:01 UTC, session ID unavailable]",
+            "  peer/t2  Project / Spec — Draft  [closed 1970-01-01 00:02 UTC]",
+        ])
+
     def test_nested_and_remote_parents_and_orphans(self):
         terminals = [
             {"address": "t3", "parent": "t2"},

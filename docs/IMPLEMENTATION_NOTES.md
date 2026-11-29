@@ -2407,6 +2407,29 @@ version conflicts and nested reports. An isolated Herdr core confirmed
 child and grandchild placement, a tab move, and a report to the immediate
 parent through `hc send`.
 
+## Closed Herdr session history
+
+The host recorder uses the same PID ownership checks as the Herdr handoff. Claude
+publishes per-PID metadata, including under a custom `CLAUDE_CONFIG_DIR`. Codex
+can publish a PID-tagged `codex.session` label or expose one open rollout file in
+the CLI process. Only verified UUIDs are saved. The recorder stores the exact space
+and tab IDs and names from that host's app layout and updates them on subsequent
+passes. It writes only live local terminals and never prunes their records.
+
+`herdr-tree --all` reads the full core registry to show closed terminal titles
+and UTC closing times. `herdr-resume` dispatches a qualified address to its
+original host. It starts the installed provider launcher with the verified ID
+and restores the working directory and saved provider configuration. It restores
+the original app tab, preserving any other panes, and restores the terminal
+name and its live parent link. Closed parents remain linked in history. A host
+lock protects concurrent resumes and a retry can redisplay a terminal created by
+the first attempt. Legacy records without an exact ID remain browsable.
+
+Tests cover exact ID capture and replacement, and use an isolated core with
+provider fixtures to close and reopen both kinds of terminal, restore a whole
+tab or one split pane, retain live and closed parents, check the saved provider
+configuration, and retry without spawning a duplicate.
+
 ## Herdr photo delivery
 
 The `herdr-telegram photo` command reads a local PNG or JPEG up to 10 MB.

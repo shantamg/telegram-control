@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -I
+"""Resume a closed Herdr session on the machine that owns its conversation."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from herdr_history import ADDRESS, HistoryError, PLACEMENT_LABELS, PROVIDER_HOME, SESSION_ID
+from herdr_history import hc_command, result, rpc
+
+
+def core(method, **params):
+    return result(rpc([(method, params)])[0])
+
+
+def agent_command(kind, identity):
+    wrapper = Path.home() / ".local/bin" / kind
+    binary = str(wrapper) if os.access(wrapper, os.X_OK) else shutil.which(kind)
+    if not binary:
+        raise HistoryError(f"Install the {kind} CLI on this machine first.")
+    return [binary, "resume" if kind == "codex" else "--resume", identity]
+
+
+def saved_layout(labels):
+    layout = {key: labels[key] for key in PLACEMENT_LABELS if key in labels}
+    if not layout and " / " in labels.get("where", ""):
+        space, tab = labels["where"].split(" / ", 1)
+        layout.update({"agent.space_name": space, "agent.tab_name": tab})
+    return layout
+
+
+def show(address, layout, source):
+    command = [str(Path(__file__).with_name("herdr-show")), address,
+               "--restore", "--replace-terminal", source]
+    for key, option in zip(PLACEMENT_LABELS, ("--space-id", "--space", "--tab-id", "--tab")):
+        if key in layout:
+            command.append(f"{option}={layout[key]}")
+    shown = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    if shown.returncode:
+        raise HistoryError(f"Resumed as {address}. Could not place the tab: {shown.stderr.strip()}")
+    return json.loads(shown.stdout)
+
+
+def resume(target):
+    old = core("terminal.get", terminal=target)
+    source = old["address"]
+    if old["state"] != "finished":
+        raise HistoryError(f"{source} is still open. Use herdr-show {source}.")
+    labels = old["labels"]
+    kind, identity = labels.get("agent.kind"), labels.get("agent.session", "")
+    if kind not in {"codex", "claude"} or not SESSION_ID.fullmatch(identity):
+        raise HistoryError(f"{source} has no verified conversation ID. Its history is still available.")
+    layout = saved_layout(labels)
+    current = core("terminal.list", labels={"agent.kind": kind, "agent.session": identity})
+    for item in current["terminals"]:
+        if not ADDRESS.fullmatch(item["address"]):
+            continue
+        if item["labels"].get("agent.resumed_from") == source:
+            return show(item["address"], layout, source)
+        raise HistoryError(f"This conversation is already open in {item['address']}.")
+    if not Path(old["cwd"]).is_absolute() or not Path(old["cwd"]).is_dir():
+        raise HistoryError(f"The original working directory is unavailable: {old['cwd']}")
+
+    parent = old.get("parent") or labels.get("agent.parent")
+    # Core will attach to a live parent. Keep the logical link in history even
+    # when its original parent has closed or been removed from the registry.
+    live_parent = None
+    if parent:
+        parent_reply = rpc([("terminal.get", {"terminal": parent})])[0]
+        if parent_reply.get("result", {}).get("state") == "live":
+            live_parent = parent
+    carried = {key: labels[key] for key in ("spawned-by",) if key in labels}
+    if parent:
+        carried["agent.parent"] = parent
+    environment = {}
+    if config_dir := labels.get("agent.config_dir"):
+        if not Path(config_dir).is_absolute() or not Path(config_dir).is_dir():
+            raise HistoryError(f"The original {kind} configuration directory is unavailable.")
+        carried["agent.config_dir"] = config_dir
+        environment[PROVIDER_HOME[kind]] = config_dir
+    address = core(
+        "terminal.run", argv=agent_command(kind, identity), cwd=old["cwd"], name=old.get("name"),
+        labels={**carried, **layout, "agent.kind": kind, "agent.session": identity,
+                "agent.resumed_from": source}, parent=live_parent, no_parent=live_parent is None,
+        outlive_parent=not old.get("die_with_parent"), no_notify=not old.get("notify"),
+        env=environment, wait=False,
+    )["address"]
+    return show(address, layout, source)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("terminal", help="closed terminal address or name, optionally prefixed by machine/")
+    target = parser.parse_args().terminal
+    machine, _, terminal = target.rpartition("/")
+    if not re.fullmatch(r"[a-z0-9_.-]{1,32}", terminal) or (
+        "/" in target and not re.fullmatch(r"[a-zA-Z0-9_.-]+", machine)
+    ):
+        parser.error("use a terminal address or name, optionally prefixed by machine/")
+    try:
+        if machine:
+            return subprocess.run([
+                hc_command(), "exec", "--on", machine, "--", "sh", "-c",
+                'exec "$HOME/.local/bin/herdr-resume" "$1"', "herdr-resume", terminal,
+            ], timeout=55).returncode
+        data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "telegram-control"
+        data.mkdir(parents=True, exist_ok=True)
+        with (data / ".herdr-resume.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(json.dumps(resume(terminal)))
+    except (HistoryError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        parser.exit(1, f"herdr-resume: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

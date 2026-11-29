@@ -96,7 +96,8 @@ def verify_checkout() -> str:
     return result.stdout.strip()
 
 
-SESSION_COMMANDS = ("herdr-show", "herdr-spawn", "herdr-tree")
+SESSION_COMMANDS = ("herdr-show", "herdr-spawn", "herdr-tree", "herdr-resume")
+HISTORY_SERVICE = "herdr-session-history"
 
 
 def install(home: Path) -> dict:
@@ -178,6 +179,42 @@ def install(home: Path) -> dict:
     return {**check(host=home), "revision": revision}
 
 
+def enable_history(home: Path) -> dict:
+    config, deploy, _ = base_paths(home)
+    recorder = deploy / "app/herdr_history.py"
+    if not recorder.is_file():
+        raise ValueError("Install the shared Herdr tools before enabling session history.")
+    command = [sys.executable, str(recorder), "--watch"]
+    if sys.platform == "darwin":
+        import plistlib
+
+        label = "local." + HISTORY_SERVICE
+        plist = home / "Library/LaunchAgents" / (label + ".plist")
+        write_file(plist, plistlib.dumps({
+            "Label": label, "ProgramArguments": command, "KeepAlive": True,
+            "ThrottleInterval": 5,
+            "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+        }), 0o644)
+        domain = f"gui/{os.getuid()}"
+        if subprocess.run(["launchctl", "print", f"{domain}/{label}"],
+                          capture_output=True).returncode:
+            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+    elif sys.platform.startswith("linux"):
+        unit = HISTORY_SERVICE + ".service"
+        line = " ".join(json.dumps(arg.replace("%", "%%").replace("$", "$$"), ensure_ascii=False)
+                        for arg in command)
+        write_file(config / "systemd/user" / unit, (
+            "[Unit]\nDescription=Record local Herdr conversation IDs and tab placement\n\n"
+            f"[Service]\nExecStart={line}\nRestart=always\nRestartSec=5\n\n"
+            "[Install]\nWantedBy=default.target\n"
+        ).encode(), 0o644)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", unit], check=True)
+    else:
+        raise ValueError("Session history service setup supports macOS and Linux.")
+    return check(home)
+
+
 def check(host: Path) -> dict:
     _, deploy, bridge = base_paths(host)
     settings = bridge / "herdr-relay.json"
@@ -213,7 +250,7 @@ def check(host: Path) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["install", "check"])
+    parser.add_argument("command", choices=["install", "check", "enable-history"])
     parser.add_argument("--home", type=Path, default=Path.home(),
                         help="Account directory used for installation and test environments.")
     parser.add_argument("--compare-branch", metavar="BRANCH",
@@ -222,7 +259,8 @@ def main() -> int:
     if args.compare_branch and args.command != "check":
         parser.error("--compare-branch requires check")
     try:
-        result = install(args.home) if args.command == "install" else check(args.home)
+        action = {"install": install, "check": check, "enable-history": enable_history}
+        result = action[args.command](args.home)
         if args.compare_branch:
             branch = "refs/heads/" + args.compare_branch
             output = subprocess.check_output(
