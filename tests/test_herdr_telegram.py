@@ -11,7 +11,7 @@ from unittest.mock import patch
 import herdr_telegram as handoff
 import on_message
 import telegram_control
-from durable_store import DurableStore, HerdrVoiceStage, StoreError
+from durable_store import DurableStore, HerdrReceiptStage, StoreError
 
 
 class HerdrTelegramTests(unittest.TestCase):
@@ -146,6 +146,84 @@ class HerdrTelegramTests(unittest.TestCase):
         hc.assert_called_once()
         self.assertIn("Ship it.", hc.call_args.args[-1])
 
+    def test_text_receipt_from_collection_through_retries_and_reply(self):
+        binding = self.create_topic()
+        message = {"message_id": 52, "from": {"id": 12}, "text": "Check the logs",
+                   "chat": {"id": binding.chat_id, "type": "supergroup", "is_forum": True},
+                   "message_thread_id": 7}
+        updates = [{"update_id": 81, "message": message}] * 2
+        with patch.object(telegram_control.bridge, "api_call", return_value=updates), patch.object(
+            telegram_control.bridge, "save_offset"
+        ):
+            telegram_control.collect_once(self.store, "fake", {"chat_id": 12})
+        intro = self.store.claim_outbox("sender")
+        self.store.complete_outbox(intro.message_id, "sender", {"message_id": 93})
+        receipt = self.store.claim_outbox("sender")
+        self.assertIn("Queued", receipt.params["text"])
+        self.assertEqual(receipt.params["reply_parameters"]["message_id"], 52)
+        self.store.complete_outbox(receipt.message_id, "sender", {"message_id": 94})
+        job = self.store.claim_job("inbox")
+        blocked = handoff.Terminal("t1", self.terminal.target_id, self.root, "blocked")
+        with patch.dict(os.environ, self.herdr_env(binding, job.job_id, 1)), patch.object(
+            handoff, "inspect_terminal", side_effect=[blocked, blocked, self.terminal]
+        ), patch.object(handoff, "hc", return_value={"started": True}) as hc:
+            for _ in range(2):
+                with self.assertRaises(handoff.HerdrBusy):
+                    on_message.handle_herdr_topic(message)
+            for _ in range(2):
+                self.assertTrue(on_message.handle_herdr_topic(message))
+        hc.assert_called_once()
+        ticket = re.search(r"reply (\d+:[a-f0-9]{32})", hc.call_args.args[-1])[1]
+        for _ in range(2):
+            handoff.queue_reply(self.store, ticket, "Done.", self.terminal)
+        for expected in ("blocked", "Herdr is working", "Done."):
+            edit = self.store.claim_outbox("sender")
+            self.assertEqual(edit.method, "editMessageText")
+            self.assertEqual(edit.params["message_id"], 94)
+            self.assertIn(expected, edit.params["text"])
+            self.store.complete_outbox(edit.message_id, "sender", True)
+        self.assertIsNone(self.store.claim_outbox("sender"))
+
+    def test_collector_receipts_exclude_commands_other_owners_and_outbound_topics(self):
+        binding = self.create_topic()
+        self.store.ensure_surface_binding(binding.chat_id, "task", "One way", "herdr", "peer/t1:other", 8)
+        updates = [
+            {"update_id": index, "message": {
+                "message_id": index, "chat": {"id": binding.chat_id, "type": "supergroup", "is_forum": True},
+                "from": {"id": sender}, "text": text, "message_thread_id": thread,
+            }}
+            for index, (thread, sender, text) in enumerate([(7, 12, "/status"), (7, 99, "Hi"), (8, 12, "Hi")], 1)
+        ]
+        with patch.object(telegram_control.bridge, "api_call", return_value=updates), patch.object(
+            telegram_control.bridge, "save_offset"
+        ), patch.object(handoff, "relay_configuration", return_value={"peers": {"peer": {"outbound_only": True}}}):
+            telegram_control.collect_once(self.store, "fake", {"chat_id": 12})
+        self.assertFalse(self.store.connection.execute(
+            "SELECT 1 FROM outbox_messages WHERE operation_id GLOB 'herdr-turn:*:receipt'"
+        ).fetchone())
+
+    def test_unconfirmed_send_is_never_repeated_or_reported_as_working(self):
+        binding = self.create_topic()
+        with patch.dict(os.environ, self.herdr_env(binding, 55, 1)), patch.object(
+            handoff, "inspect_terminal", return_value=self.terminal
+        ), patch.object(handoff, "hc", side_effect=TimeoutError) as hc:
+            for _ in range(2):
+                on_message.handle_herdr_topic({"message_id": 25, "text": "Review"})
+        hc.assert_called_once()
+        self.assertIsNone(handoff.read_state(self.store, "herdr-voice-pending:55:3"))
+        failed = handoff.read_state(self.store, "herdr-voice-pending:55:4")
+        self.assertIn("unconfirmed", failed["params"]["text"])
+
+    def test_text_busy_retry_exhaustion_finishes_receipt(self):
+        binding = self.create_topic()
+        self.store.ingest_update({"update_id": 15, "message": {"text": "hello"}})
+        job = self.store.claim_job("inbox")
+        handoff.queue_text_receipt(self.store, binding, job.job_id, 25)
+        self.assertEqual(self.store.fail_job(job.job_id, "inbox", "blocked", max_attempts=1,
+                                             terminal_failure_text="Undelivered"), "dead")
+        failed = handoff.read_state(self.store, f"herdr-voice-pending:{job.job_id}:4")
+        self.assertEqual(failed["params"]["text"], "Undelivered")
+
     def test_core_status_mismatch_releases_turn_for_retry(self):
         binding = self.create_topic()
         with patch.object(handoff, "inspect_terminal", return_value=self.terminal), patch.object(
@@ -172,7 +250,7 @@ class HerdrTelegramTests(unittest.TestCase):
             on_message, "transcribe_voice_note", return_value="Run the checks."
         ), patch.object(
             handoff, "inspect_terminal", return_value=self.terminal
-        ), patch.object(handoff, "hc") as hc, patch(
+        ), patch.object(handoff, "hc", return_value={"started": True}) as hc, patch(
             "sys.stdin", io.StringIO(json.dumps(update))
         ):
             self.assertEqual(on_message.main(), 0)
@@ -219,7 +297,7 @@ class HerdrTelegramTests(unittest.TestCase):
         audio = next(item for item in deliveries if item.method == "sendVoice")
         self.assertEqual(audio.params["message_thread_id"], 7)
         self.assertEqual(audio.params["reply_parameters"]["message_id"], 41)
-        self.store.stage_herdr_voice_edit(23, HerdrVoiceStage.WORKING, {"text": "late working status"})
+        self.store.stage_herdr_receipt_edit(23, HerdrReceiptStage.WORKING, {"text": "late working status"})
         self.assertIsNone(self.store.claim_outbox("test"))
 
     def test_herdr_only_receiver_holds_old_topics_and_dispatches_linked_ones(self):
@@ -254,7 +332,7 @@ class HerdrTelegramTests(unittest.TestCase):
         relay_config = {"peers": {"peer": {"ssh": "peer-alias", "script": "/srv/peer/herdr_telegram.py"}}}
         with patch.object(handoff, "linked_terminal", return_value=remote), patch.object(
             handoff, "relay_configuration", return_value=relay_config
-        ), patch.object(handoff, "relay_call") as relay:
+        ), patch.object(handoff, "relay_call", return_value={"delivery": "sent"}) as relay:
             handoff.forward_input(self.store, binding, 42, 17, "Check this.", voice=True)
 
         alias, request = relay.call_args.args
@@ -413,6 +491,35 @@ class HerdrTelegramTests(unittest.TestCase):
         with self.assertRaisesRegex(StoreError, "supports linking and posting"):
             handoff.outbound_terminal("peer", dict(request, action="reply"), "Example project")
 
+    def test_outbound_end_session_only_cleans_up_the_peers_exact_topic(self):
+        identity = "t1:" + "a" * 64
+        binding = self.store.ensure_surface_binding(-10012345, "task", "Disposable", "herdr", "peer/" + identity, 7)
+        config = {"peers": {"peer": {"outbound_only": True, "group": "Example project"}}}
+        request = {"action": "end-session", "address": "t1", "target_id": identity}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch.object(
+            handoff, "relay_configuration", return_value=config
+        ), patch.object(handoff, "relay_call") as callback, patch.object(handoff.bridge, "CONFIG_DIR", self.root):
+            with patch("sys.stdin", io.StringIO(json.dumps(request))):
+                self.assertEqual(handoff.serve_relay("peer")["confirmation_id"], binding.binding_id)
+            request["confirm"] = binding.binding_id
+            wrong = dict(request, target_id="t1:" + "b" * 64)
+            with patch("sys.stdin", io.StringIO(json.dumps(wrong))), self.assertRaises(StoreError):
+                handoff.serve_relay("peer")
+            with patch("sys.stdin", io.StringIO(json.dumps(request))), patch.object(
+                handoff.time, "monotonic", side_effect=[0, 10]
+            ):
+                self.assertEqual(handoff.serve_relay("peer"), {"deletion": "queued"})
+            callback.assert_not_called()
+
+    def test_delivery_ack_without_start_signal(self):
+        binding = self.create_topic()
+        with patch.object(handoff, "inspect_terminal", return_value=self.terminal), patch.object(
+            handoff, "hc", return_value={"started": False, "status": "idle"}
+        ):
+            status = handoff.forward_input(self.store, binding, 123, 12, "Check", voice=False)
+        self.assertIn("Delivered", status)
+        self.assertNotIn("working", status)
+
     def test_outbound_topic_replies_stay_on_telegram_without_an_ssh_callback(self):
         binding = self.store.ensure_surface_binding(
             -10012345, "task", "Outbound", "herdr", "peer/t1:" + "a" * 64, 7,
@@ -481,6 +588,38 @@ class HerdrTelegramTests(unittest.TestCase):
         with self.assertRaisesRegex(StoreError, "different or inactive"):
             handoff.confirm_topic_teardown(self.store, other, binding.binding_id)
         self.assertEqual(self.store.resolve_surface_binding_by_id(binding.binding_id), binding)
+
+    def test_end_session_requires_confirmed_cleanup_before_local_kill(self):
+        binding = self.create_topic()
+        preview = handoff.handle_action(self.store, self.terminal, {"action": "end-session"})
+        self.assertEqual(preview["confirmation_id"], binding.binding_id)
+        confirm = {"action": "end-session", "confirm": binding.binding_id}
+        with patch.object(handoff.time, "monotonic", side_effect=[0, 10]):
+            pending = handoff.handle_action(self.store, self.terminal, confirm)
+        with patch.object(handoff, "hc") as hc:
+            for state in [pending, {"deletion": "dead"}, {"deletion": "leased"}]:
+                self.assertEqual(handoff.finish_session_teardown(self.terminal, state)["session"], "still running")
+            hc.assert_not_called()
+        with self.assertRaisesRegex(StoreError, "being torn down"):
+            handoff.link_topic(self.store, self.terminal, "Another topic", None)
+        while (op := self.store.claim_outbox("sender")):
+            self.store.complete_outbox(op.message_id, "sender", True)
+        done = handoff.handle_action(self.store, self.terminal, confirm)
+        replacement = handoff.Terminal("t1", "t1:replacement", self.root, "idle")
+        with patch.object(handoff, "inspect_terminal", side_effect=[replacement, self.terminal]), patch.object(
+            handoff, "hc", return_value={"state": "finished", "reason": "killed"}
+        ) as hc:
+            with self.assertRaisesRegex(StoreError, "changed or closed"):
+                handoff.finish_session_teardown(self.terminal, done)
+            hc.assert_not_called()
+            self.assertEqual(handoff.finish_session_teardown(self.terminal, done)["session"], "ended")
+            hc.assert_called_once_with("kill", "t1")
+
+    def test_topic_only_confirmation_cannot_be_replayed_to_end_session(self):
+        binding = self.create_topic()
+        handoff.tear_down_topic(self.store, binding)
+        with self.assertRaisesRegex(StoreError, "different or inactive"):
+            handoff.confirm_topic_teardown(self.store, self.terminal, binding.binding_id, ending_session=True)
 
     def test_repeated_herdr_confirmation_cannot_delete_a_new_topic(self):
         binding = self.create_topic()

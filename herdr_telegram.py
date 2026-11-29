@@ -24,7 +24,7 @@ import herdr_photos
 import telegram_bridge as bridge
 import telegram_formatting
 import voice_responses
-from durable_store import DurableStore, HerdrVoiceStage, StoreError, SurfaceBinding
+from durable_store import DurableStore, HerdrReceiptStage, StoreError, SurfaceBinding
 
 
 TARGET_TYPE = "herdr"
@@ -381,6 +381,8 @@ def link_topic(
     if existing is not None:
         return existing
 
+    if read_state(store, f"herdr-ending:{terminal.target_id}") is not None:
+        raise StoreError("This Herdr session is being torn down.")
     key = f"herdr-topic:{terminal.target_id}"
     state = read_state(store, key)
     if state is not None and state.get("linked"):
@@ -432,7 +434,7 @@ def link_topic(
             {
                 "chat_id": chat_id,
                 "message_thread_id": thread_id,
-                "text": (
+                "text": f"Herdr terminal {terminal.address}. " + (
                     "This topic receives photos and voice notes from your running Herdr agent."
                     if outbound_only else
                     "This topic is linked to your running Herdr agent. Send a message or a voice note to continue the conversation."
@@ -448,7 +450,9 @@ def link_topic(
     return binding
 
 
-def tear_down_topic(store: DurableStore, binding: SurfaceBinding) -> None:
+def tear_down_topic(
+    store: DurableStore, binding: SurfaceBinding, *, ending_session: bool = False,
+) -> None:
     """Revoke the route and queue Telegram deletion as one operation."""
     store.connection.execute("BEGIN IMMEDIATE")
     try:
@@ -460,6 +464,8 @@ def tear_down_topic(store: DurableStore, binding: SurfaceBinding) -> None:
             (time.time(), binding.binding_id, TARGET_TYPE, binding.target_id),
         )
         if updated.rowcount:
+            if ending_session:
+                reserve_state(store, f"herdr-ending:{binding.target_id}", {"binding_id": binding.binding_id})
             store.enqueue_api_call(
                 f"herdr-topic:{binding.binding_id}:delete",
                 "deleteForumTopic",
@@ -482,7 +488,9 @@ def preview_topic_teardown(store: DurableStore, terminal: Terminal) -> dict:
     }
 
 
-def confirm_topic_teardown(store: DurableStore, terminal: Terminal, binding_id: int) -> str:
+def confirm_topic_teardown(
+    store: DurableStore, terminal: Terminal, binding_id: int, *, ending_session: bool = False,
+) -> str:
     binding = store.resolve_surface_binding_by_id(binding_id)
     operation = f"herdr-topic:{binding_id}:delete"
     if binding is None:
@@ -495,18 +503,50 @@ def confirm_topic_teardown(store: DurableStore, terminal: Terminal, binding_id: 
             (binding_id, TARGET_TYPE, terminal.target_id),
         ).fetchone()
         state = store.outbox_operation_state(operation) if previous is not None else None
-        if state is not None:
+        if state is not None and (
+            not ending_session or read_state(store, f"herdr-ending:{terminal.target_id}") == {"binding_id": binding_id}
+        ):
             return state
     if (
         binding is None or binding.target_type != TARGET_TYPE
         or binding.target_id != terminal.target_id
     ):
         raise StoreError("That confirmation is for a different or inactive topic.")
-    tear_down_topic(store, binding)
+    if store.resolve_forum_workspace(binding.chat_id) is None:
+        raise StoreError("The linked Telegram group is no longer bound.")
+    tear_down_topic(store, binding, ending_session=ending_session)
+    if ending_session and read_state(store, f"herdr-ending:{terminal.target_id}") != {"binding_id": binding_id}:
+        raise StoreError("The Telegram topic changed before session teardown.")
     state = store.outbox_operation_state(operation)
     if state is None:
         raise StoreError("The Telegram topic changed before deletion was queued.")
     return state
+
+
+def receive_typed_input(store: DurableStore, job_id: int, message: dict) -> None:
+    text = (message.get("text") or "").strip()
+    if not text or text.startswith("/") or not message.get("message_id"):
+        return
+    chat_id = (message.get("chat") or {}).get("id")
+    thread_id = bridge.forum_message_thread_id(message)
+    if chat_id is None or thread_id is None:
+        return
+    binding = store.resolve_surface_binding(chat_id, thread_id)
+    if binding is None or binding.target_type != TARGET_TYPE or outbound_topic(binding):
+        return
+    root = store.resolve_surface_binding(chat_id, None)
+    if (root and root.target_type == "controller" and root.target_id == "control"
+            and store.resolve_forum_workspace(chat_id)):
+        queue_text_receipt(store, binding, job_id, message["message_id"])
+
+
+def queue_text_receipt(store: DurableStore, binding: SurfaceBinding, job_id: int, message_id: int) -> None:
+    store.enqueue_api_call(
+        f"herdr-turn:{job_id}:receipt", "sendMessage",
+        {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id,
+         "reply_parameters": {"message_id": message_id, "allow_sending_without_reply": True},
+         "text": "Received. Queued for delivery to Herdr."},
+    )
 
 
 def forward_input(
@@ -517,10 +557,13 @@ def forward_input(
     text: str,
     *,
     voice: bool,
-) -> None:
+) -> str:
     key = f"herdr-turn:{job_id}"
-    if read_state(store, key) is not None:
-        return
+    previous = read_state(store, key)
+    if previous is not None:
+        if previous.get("delivery_status"):
+            return previous["delivery_status"]
+        raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
     if (
         store.resolve_surface_binding_by_id(binding.binding_id) != binding
         or store.resolve_forum_workspace(binding.chat_id) is None
@@ -538,7 +581,7 @@ def forward_input(
         "created_at": time.time(),
     }
     if not reserve_state(store, key, state):
-        return
+        raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
     machine, separator, address = terminal.address.partition("/")
     peer = relay_configuration()["peers"][machine] if separator else None
     script = peer["script"] if peer else str(SCRIPT)
@@ -560,14 +603,16 @@ def forward_input(
     )
     try:
         if peer:
-            relay_call(peer["ssh"], {
+            result = relay_call(peer["ssh"], {
                 "action": "deliver",
                 "address": address,
                 "target_id": terminal.target_id.split("/", 1)[1],
                 "prompt": prompt,
             })
+            if result.get("delivery") != "sent":
+                raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
         else:
-            deliver_prompt(terminal, prompt)
+            result = deliver_prompt(terminal, prompt)
     except HerdrBusy:
         # Nothing reached the pane, so release the turn for the next attempt.
         store.connection.execute("DELETE FROM controller_state WHERE key = ?", (key,))
@@ -579,14 +624,27 @@ def forward_input(
             raise HerdrBusy(str(exc)) from None
         raise
 
+    if result.get("started") is True:
+        status = "Delivered. Herdr is working…"
+    elif result.get("status") == "working":
+        status = "Delivered. Herdr was already working when your message arrived."
+    else:
+        status = "Delivered to Herdr. Waiting for the agent’s reply…"
+    # Update only delivery evidence. A fast reply may already have consumed its ticket.
+    store.connection.execute(
+        "UPDATE controller_state SET value = json_set(value, '$.delivery_status', ?) WHERE key = ?",
+        (status, key),
+    )
+    return status
 
-def deliver_prompt(terminal: Terminal, prompt: str) -> None:
+
+def deliver_prompt(terminal: Terminal, prompt: str) -> dict:
     if terminal.status not in DELIVERABLE_STATUSES:
         raise HerdrBusy(f"The Herdr agent is not ready for input ({terminal.status or 'unknown'}).")
     args = ["send"]
     if terminal.status == "idle":
         args += ["--if", "idle"]
-    hc(*args, terminal.address, prompt, timeout=85)
+    return hc(*args, terminal.address, prompt, timeout=85)
 
 
 def queue_reply(store: DurableStore, ticket: str, text: str, terminal: Terminal) -> None:
@@ -634,13 +692,13 @@ def queue_reply(store: DurableStore, ticket: str, text: str, terminal: Terminal)
             raise StoreError(STALE_LINK)
         state = read_state(store, f"herdr-turn:{job_id}")
         if not state.get("reply_queued") and store.outbox_operation_state(f"{prefix}:text:0") is None:
-            edit_receipt = state["voice"] and store.outbox_operation_state(f"herdr-turn:{job_id}:receipt")
+            edit_receipt = store.outbox_operation_state(f"herdr-turn:{job_id}:receipt")
             state["reply_queued"] = True
             write_state(store, f"herdr-turn:{job_id}", state)
             chunks = telegram_formatting.render_plain_chunks(text, speaker="", limit=3800)
             for index, chunk in enumerate(chunks):
                 if index == 0 and edit_receipt:
-                    store.stage_herdr_voice_edit(int(job_id), HerdrVoiceStage.ANSWERED, {"text": chunk.text})
+                    store.stage_herdr_receipt_edit(int(job_id), HerdrReceiptStage.ANSWERED, {"text": chunk.text})
                     continue
                 params = dict(scope)
                 chunk.add_to_params(params)
@@ -800,12 +858,22 @@ def handle_action(
         return {"voice": queue_voice(store, terminal, request["key"], request["text"])}
     if action == "photo":
         return queue_photo(store, terminal, request)
-    if action != "teardown":
+    if action not in {"teardown", "end-session"}:
         raise StoreError("Unsupported Herdr action.")
+    if outbound_only and action == "end-session":
+        chat_id = select_group(store, terminal.cwd, request["group"])
+        # Include revoked bindings so a confirmed, queued delete can be checked again.
+        scope = store.connection.execute(
+            "SELECT 1 FROM surface_bindings WHERE target_type = ? AND target_id = ? AND chat_id = ? "
+            "AND ((? IS NULL AND state = 'active') OR binding_id = ?)",
+            (TARGET_TYPE, terminal.target_id, chat_id, request.get("confirm"), request.get("confirm")),
+        ).fetchone()
+        if scope is None:
+            raise StoreError("The session has no matching topic in this outbound peer’s configured group.")
     confirmation = request.get("confirm")
     if confirmation is None:
         return preview_topic_teardown(store, terminal)
-    state = confirm_topic_teardown(store, terminal, confirmation)
+    state = confirm_topic_teardown(store, terminal, confirmation, ending_session=action == "end-session")
     deadline = time.monotonic() + 8
     while state in {"queued", "leased"} and time.monotonic() < deadline:
         time.sleep(0.25)
@@ -813,19 +881,32 @@ def handle_action(
     return {"deletion": state}
 
 
+def finish_session_teardown(terminal: Terminal, deletion: dict) -> dict:
+    if deletion.get("deletion") != "sent":
+        return {**deletion, "session": "still running"}
+    # The reply came from the receiver. Only the originating local agent can end itself.
+    current = inspect_terminal(terminal.address, from_agent=True)
+    if current.target_id != terminal.target_id:
+        raise StoreError(STALE_LINK)
+    ended = hc("kill", terminal.address)
+    if ended.get("state") != "finished" or ended.get("reason") != "killed":
+        raise StoreError("Topic deleted. Herdr has not confirmed the session ended.")
+    return {**deletion, "session": "ended"}
+
+
 def outbound_terminal(peer: str, request: dict, group: str | None) -> Terminal:
     # The forced SSH command identifies the peer. Its local launcher checks
     # agent identity before sending. The receiver scopes posts to that exact
     # agent's binding and new links to the group configured for this key.
     action, address, identity = request["action"], request["address"], request.get("target_id")
-    if action not in {"link", "photo", "voice"}:
-        raise StoreError("This outbound Herdr relay supports linking and posting photos or voice notes.")
+    if action not in {"link", "photo", "voice", "end-session"}:
+        raise StoreError("This outbound Herdr relay supports linking and posting media, and confirmed session teardown.")
     if (
         not isinstance(address, str) or not ADDRESS.fullmatch(address)
         or not isinstance(identity, str) or not re.fullmatch(rf"{address}:[a-f0-9]{{64}}", identity)
     ):
         raise StoreError(STALE_LINK)
-    if action == "link":
+    if action in {"link", "end-session"}:
         requested_group = request.get("group")
         if not group or (
             requested_group is not None
@@ -860,8 +941,8 @@ def serve_relay(peer: str | None) -> dict:
             }
         if action != "deliver" or terminal.target_id != request.get("target_id"):
             raise StoreError(STALE_LINK)
-        deliver_prompt(terminal, request["prompt"])
-        return {"delivery": "sent"}
+        result = deliver_prompt(terminal, request["prompt"])
+        return {"delivery": "sent", "started": result.get("started"), "status": result.get("status")}
     peer_config = relay_configuration().get("peers", {}).get(peer, {})
     outbound_only = peer_config.get("outbound_only") is True
     if outbound_only:
@@ -903,6 +984,8 @@ def main() -> int:
     add_photo_arguments(photo)
     teardown = commands.add_parser("teardown", help="Preview or confirm removal of this agent's linked Telegram topic.")
     teardown.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
+    end = commands.add_parser("end-session", help="Preview or confirm ending this linked session and deleting its topic.")
+    end.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
     relay.add_argument("--peer")
     args = parser.parse_args()
@@ -924,6 +1007,8 @@ def main() -> int:
         else:
             with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
                 result = handle_action(store, terminal, request)
+        if args.command == "end-session" and args.confirm is not None:
+            result = finish_session_teardown(terminal, result)
         print(json.dumps(result))
         return 0
     except (OSError, KeyError, ValueError, subprocess.SubprocessError, StoreError, bridge.BridgeError, voice_responses.VoiceResponseError) as exc:

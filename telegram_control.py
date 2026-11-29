@@ -29,6 +29,7 @@ import app_config
 import detached_worker
 import discovery
 import helper_paths
+import herdr_telegram
 import herdr_photos
 import provider_adapters
 import provider_defaults
@@ -174,7 +175,10 @@ def collect_once(
         )
         if held_for_mac:
             stored_update = {"update_id": int(update["update_id"]), "held_for_mac": update}
-        inserted = store.ingest_update(stored_update)
+        inserted = store.ingest_update(
+            stored_update,
+            on_message_queued=lambda job_id, message: herdr_telegram.receive_typed_input(store, job_id, message),
+        )
         committed_offset = store.poll_offset()
         if committed_offset is not None:
             # Keep Stage 0's fallback cursor current, but only after the durable
