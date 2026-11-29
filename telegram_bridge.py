@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import helper_paths
+import herdr_photos
 import voice_responses
 
 
@@ -220,10 +221,18 @@ def perform_api_call(
             upload_field = "voice"
             upload_filename = "voice.ogg"
             upload_content_type = "audio/ogg"
+        elif method == "sendPhoto":
+            try:
+                upload_bytes = herdr_photos.read_photo(Path(str(photo_file_path)))
+                upload_content_type, extension = herdr_photos.photo_type(upload_bytes)
+            except ValueError as exc:
+                raise BridgeError(str(exc)) from None
+            upload_field = "photo"
+            upload_filename = f"photo.{extension}"
         else:
             if method != "setChatPhoto":
                 raise BridgeError(
-                    "A chat photo file can only be used with setChatPhoto."
+                    "A photo file can only be used with sendPhoto or setChatPhoto."
                 )
             try:
                 upload_path = Path(str(photo_file_path)).expanduser().resolve(

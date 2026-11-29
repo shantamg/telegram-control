@@ -2406,3 +2406,21 @@ Tests cover space inheritance from a split pane, overrides, full-tab moves,
 version conflicts and nested reports. An isolated Herdr core confirmed
 child and grandchild placement, a tab move, and a report to the immediate
 parent through `hc send`.
+
+## Herdr photo delivery
+
+The `herdr-telegram photo` command reads a local PNG or JPEG up to 10 MB.
+For a peer, image bytes travel on the existing restricted SSH relay. The
+receiver verifies the peer's live agent, derives the destination from its
+active topic binding, and stages the bytes privately with its durable
+outbox entry. Peers use their existing SSH identities and the receiver
+uploads through Telegram's `sendPhoto` API.
+
+Matching image bytes and caption produce one operation per binding.
+An explicit key can identify a deliberate resend or a retry. Repeating
+the command reports the existing delivery state and returns the Telegram
+message link once sent. The sender checks the binding again before upload
+and removes staged images after successful or terminal delivery.
+
+Focused tests cover the multipart request, large peer requests, receiver
+scope, duplicate submissions, stale identities, revoked topics, and cleanup.
