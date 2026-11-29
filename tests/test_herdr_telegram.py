@@ -383,6 +383,50 @@ class HerdrTelegramTests(unittest.TestCase):
                 handoff.serve_relay("peer")
         self.assertFalse((self.root / "herdr-photos").exists())
 
+    def test_outbound_peer_posts_to_its_exact_binding_without_a_callback(self):
+        identity = "t1:" + "a" * 64
+        self.store.ensure_surface_binding(-10012345, "task", "Outbound", "herdr", "peer/" + identity, 8)
+        request = dict(self.photo_request(), address="t1", target_id=identity)
+        config = {"peers": {"peer": {"outbound_only": True, "group": "Example project"}}}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch.object(
+            handoff, "relay_configuration", return_value=config
+        ), patch.object(handoff, "peer_terminal") as callback, patch.object(
+            handoff.bridge, "CONFIG_DIR", self.root
+        ):
+            with patch("sys.stdin", io.StringIO(json.dumps(request))):
+                self.assertEqual(handoff.serve_relay("peer")["photo"], "queued")
+            request["target_id"] = "t1:" + "b" * 64
+            with patch("sys.stdin", io.StringIO(json.dumps(request))):
+                with self.assertRaisesRegex(StoreError, "Link this Herdr agent"):
+                    handoff.serve_relay("peer")
+        callback.assert_not_called()
+        message = self.store.claim_outbox("sender")
+        self.assertEqual(message.params["message_thread_id"], 8)
+
+    def test_outbound_peer_links_only_to_its_configured_group(self):
+        request = {"action": "link", "address": "t1", "target_id": "t1:" + "a" * 64}
+        result = handoff.outbound_terminal("peer", request, "Example project")
+        self.assertEqual(result.target_id, "peer/" + request["target_id"])
+        self.assertEqual(request["group"], "Example project")
+        with self.assertRaisesRegex(StoreError, "configured for this outbound Herdr peer"):
+            handoff.outbound_terminal("peer", dict(request, group="Another project"), "Example project")
+        with self.assertRaisesRegex(StoreError, "supports linking and posting"):
+            handoff.outbound_terminal("peer", dict(request, action="reply"), "Example project")
+
+    def test_outbound_topic_replies_stay_on_telegram_without_an_ssh_callback(self):
+        binding = self.store.ensure_surface_binding(
+            -10012345, "task", "Outbound", "herdr", "peer/t1:" + "a" * 64, 7,
+        )
+        with patch.dict(os.environ, self.herdr_env(binding, 31, 1)), patch.object(
+            on_message, "forum_is_authorized_or_prompt", return_value=True
+        ), patch.object(on_message, "send_message") as send, patch.object(
+            handoff, "relay_configuration", return_value={"peers": {"peer": {"outbound_only": True}}},
+        ), patch.object(handoff, "relay_call") as callback:
+            self.assertTrue(on_message.handle_herdr_topic({"voice": {"duration": 2}}))
+        send.assert_called_once()
+        self.assertIn("Open the session in Herdr", send.call_args.args[0])
+        callback.assert_not_called()
+
     def test_unlinked_and_invalid_photos_do_not_stage_uploads(self):
         request = self.photo_request()
         with self.assertRaisesRegex(StoreError, "Link this Herdr agent"):

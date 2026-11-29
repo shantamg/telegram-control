@@ -2424,3 +2424,10 @@ and removes staged images after successful or terminal delivery.
 
 Focused tests cover the multipart request, large peer requests, receiver
 scope, duplicate submissions, stale identities, revoked topics, and cleanup.
+
+An outbound-only Herdr peer can use the same outbox over its dedicated
+SSH key. The receiver scopes new links to the peer's configured private
+forum and posts to its precise active agent binding. The sender checks
+the agent locally. Incoming Telegram messages to those topics direct the
+owner back to Herdr. Tests verify delivery scope, configured-group
+restriction, and that the receiver skips reverse SSH for these peers.
