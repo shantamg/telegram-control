@@ -23,6 +23,13 @@ class HerdrTreeTest(unittest.TestCase):
             "  peer/t2  Project / Spec — Draft  [closed 1970-01-01 00:02 UTC]",
         ])
 
+    def test_spawn_timestamp_disambiguates_cross_machine_addresses(self):
+        rows = [{"address": "t1", "created_ms": 1}, {"address": "peer/t1", "created_ms": 2},
+                {"address": "peer/t2", "created_ms": 3, "labels": {"spawned-by": "t1"}},
+                {"address": "peer/t3", "created_ms": 4,
+                 "labels": {"spawned-by": "t1", "spawned-by-created-ms": "1"}}]
+        self.assertEqual(list(MODULE.tree_lines(rows)), ["t1", "  peer/t3", "peer/t1", "peer/t2"])
+
     def test_nested_and_remote_parents_and_orphans(self):
         terminals = [
             {"address": "t3", "parent": "t2"},

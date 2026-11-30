@@ -7,6 +7,21 @@ done
 [ -x "$codex_binary" ] || { echo 'Codex CLI is missing.' >&2; exit 127; }
 if [ -n "${HC_TERMINAL_ID:-}" ]; then
     case "${1:-}" in
+        --herdr-review)
+            shift
+            exec "$codex_binary" --no-daemon --sandbox read-only --ask-for-approval never "$@"
+            ;;
+        --herdr-writer)
+            shift
+            git_dir=$(git rev-parse --absolute-git-dir)
+            common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+            branch=$(git symbolic-ref --short HEAD) || exit 2
+            if [ "$git_dir" = "$common_dir" ] || [ "$branch" = main ] || [ "$branch" = master ]; then
+                echo 'Start codex-writer in a linked worktree on a feature branch.' >&2
+                exit 2
+            fi
+            exec "$codex_binary" --no-daemon --sandbox workspace-write --ask-for-approval on-request "$@"
+            ;;
         ""|-*|resume|fork|exec|review)
             exec "$codex_binary" --no-daemon --sandbox danger-full-access --ask-for-approval never "$@"
             ;;
