@@ -146,6 +146,11 @@ def install(home: Path) -> dict:
         0o644,
     )
 
+    for role, description in (("review", "Read-only Codex review"), ("writer", "Codex in a feature worktree")):
+        role_template = template.replace("{{CODEX_COMMAND}}", f"{wrapper} --herdr-{role}")
+        role_template = role_template.replace("Codex in a Herdr terminal", description)
+        write_file(config / f"herdr-core/templates/codex-{role}.md", role_template.encode(), 0o644)
+
     guides = home / ".agents/skills"
     for name in ("herdr-session", "herdr-telegram-handoff"):
         source = ROOT / "skills" / name

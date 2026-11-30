@@ -3,23 +3,35 @@
 import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from herdr_history import HistoryError, SESSION_ID, hc_command, result, rpc
+from herdr_history import HistoryError, SESSION_ID, result, rpc
 
 
 def tree_lines(terminals):
     addresses = {entry["address"] for entry in terminals}
+    by_short = defaultdict(list)
+    for entry in terminals:
+        by_short[entry["address"].rsplit("/", 1)[-1]].append(entry)
     children = defaultdict(list)
     for entry in terminals:
         machine, _, _ = entry["address"].rpartition("/")
         parent = entry.get("parent") or (entry.get("labels") or {}).get("agent.parent")
         if parent and machine and "/" not in parent:
             parent = f"{machine}/{parent}"
+        if not parent:
+            labels = entry.get("labels") or {}
+            origin = labels.get("spawned-by", "")
+            candidates = by_short.get(origin.rsplit("/", 1)[-1], [])
+            older = [row for row in candidates if row.get("created_ms", 0) < entry.get("created_ms", 0)
+                     and ("/" not in origin or row["address"] == origin)]
+            if "spawned-by-created-ms" in labels:
+                older = [row for row in older if str(row.get("created_ms")) == labels["spawned-by-created-ms"]]
+            if len(older) == 1:
+                parent = older[0]["address"]
         children[parent if parent in addresses else None].append(entry)
 
     stack = [(0, entry) for entry in reversed(children[None])]
@@ -53,10 +65,7 @@ def main():
     parser.add_argument("--all", action="store_true", help="include finished terminals")
     args = parser.parse_args()
     try:
-        if args.all:
-            snapshot = result(rpc([("terminal.list", {"all": True})])[0])
-        else:
-            snapshot = json.loads(subprocess.check_output([hc_command(), "ls", "--json"], text=True))
+        snapshot = result(rpc([("terminal.list", {"all": args.all})])[0])
     except (HistoryError, OSError, subprocess.SubprocessError, ValueError) as exc:
         parser.exit(1, f"herdr-tree: {exc}\n")
     for line in tree_lines(snapshot["terminals"]):

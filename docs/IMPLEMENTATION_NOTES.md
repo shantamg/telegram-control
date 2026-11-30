@@ -2491,3 +2491,5 @@ redelivery, uncertain delivery, exhausted retries, ordered receipt edits,
 duplicate replies, exact-topic revocation and local session termination.
 A disposable sleep terminal on Core 0.1.22 also returned `finished` with the
 reason `killed` before its test record was removed.
+
+Herdr checks upstream main at most once per five minutes after a successful check. Pending receiver reloads and failed checks are retried on the next invocation. Removing .last-update-check in the install directory forces a refresh. Launch codex-review for a read-only shell or codex-writer from a linked feature worktree for workspace-write. These shell modes do not restrict independently authorized connectors. Herdr resume preserves the role. The tree reads full terminal records and matches spawn labels against older parents. A parent's creation timestamp distinguishes identical addresses on different machines for new cross-machine spawns.

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def git(checkout, *args, timeout=30):
@@ -19,11 +20,14 @@ def refresh(deploy):
     app = deploy / "app"
     with (deploy / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        checked = deploy / ".last-update-check"
+        restart = deploy / ".receiver-reload-pending"
+        if checked.exists() and not restart.exists() and 0 <= time.time() - checked.stat().st_mtime < 300:
+            return
         remote = git(app, "ls-remote", "--exit-code", "origin", "refs/heads/main", timeout=8)
         revision, ref = remote.split()
         if ref != "refs/heads/main" or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
             raise ValueError("Invalid main revision from origin")
-        restart = deploy / ".receiver-reload-pending"
         if git(app, "rev-parse", "HEAD") != revision:
             release = deploy / ("app-" + revision)
             origin = git(app, "remote", "get-url", "origin")
@@ -49,6 +53,7 @@ def refresh(deploy):
                             "--reason", "Apply updated Herdr integration"],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             restart.unlink()
+        checked.touch()
 
 
 def main():

@@ -47,6 +47,8 @@ class HerdrHostInstallTest(unittest.TestCase):
                 })
                 self.assertTrue(all(first["tools"].values()))
                 self.assertEqual(first, herdr_host.install(home))
+                review = home / ".config/herdr-core/templates/codex-review.md"
+                self.assertIn("--herdr-review", review.read_text())
                 self.assertEqual(first["hub"], "trusted-hub")
                 self.assertEqual(relay.read_text(), '{"hub":"trusted-hub"}')
                 self.assertEqual((deploy / "app").resolve(), herdr_host.ROOT)
@@ -107,6 +109,8 @@ class HerdrHostInstallTest(unittest.TestCase):
             self.assertEqual((deploy / "app").resolve(), deploy / ("app-" + revision))
             self.assertEqual(invoke().stderr, "")
             repo.rename(root / "offline")
+            self.assertEqual(invoke().stderr, "")
+            os.utime(deploy / ".last-update-check", (0, 0))
             result = invoke()
             self.assertEqual(result.stdout, "new voice\n")
             self.assertIn("Using the installed release", result.stderr)
