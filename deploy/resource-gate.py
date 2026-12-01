@@ -692,6 +692,7 @@ def hook_command() -> str:
 
 
 def edit_hooks(path: Path, add: bool) -> bool:
+    path = path.resolve()
     data = json.loads(path.read_text()) if path.is_file() else {}
     entries = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
     kept = [e for e in entries if not any("resource-gate" in h.get("command", "") for h in e.get("hooks", []))]
