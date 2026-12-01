@@ -30,5 +30,7 @@ detail in the question. Choose a stable lowercase `--key`; reusing it is
 idempotent, and tapping any option expires its siblings.
 
 Use this only inside a Telegram Control-managed turn, and only when a real
-decision is blocked. For an ordinary progress note use the text-update skill
+decision is blocked. In a Herdr session linked to a Telegram topic, use
+`herdr_telegram.py ask` from the herdr-telegram-handoff skill instead; its
+answer is delivered back into the Herdr pane. For an ordinary progress note use the text-update skill
 instead.

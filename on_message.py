@@ -2172,6 +2172,39 @@ def handle_callback(update: dict, callback_query: dict) -> None:
             )
         return
 
+    if action.action_type == "herdr_choice":
+        job_id = int(os.environ["TELEGRAM_CONTROL_JOB_ID"])
+        choice = str(action.payload.get("choice", ""))
+        with DurableStore(Path(database_path)) as store:
+            binding = store.resolve_surface_binding(chat_id, thread_id)
+            try:
+                if binding is None:
+                    raise StoreError(herdr_telegram.STALE_LINK)
+                herdr_telegram.answer_question(
+                    store, binding, action.payload, job_id, int(os.environ["TELEGRAM_MESSAGE_ID"]),
+                )
+                notice = f"Selected: {choice}"
+            except herdr_telegram.HerdrBusy:
+                raise
+            except (StoreError, OSError, subprocess.SubprocessError) as exc:
+                notice = str(exc) if isinstance(exc, StoreError) else "Delivery to Herdr is unconfirmed."
+        if callback_query_id:
+            deliver_api_call(
+                "answerCallbackQuery",
+                {"callback_query_id": callback_query_id, "text": notice[:200]},
+                "callback-answer",
+            )
+        deliver_api_call(
+            "editMessageReplyMarkup",
+            {
+                "chat_id": chat_id,
+                "message_id": int(os.environ["TELEGRAM_MESSAGE_ID"]),
+                "reply_markup": {"inline_keyboard": []},
+            },
+            "herdr-choice-clear",
+        )
+        return
+
     if action.action_type == "voice_config_select":
         try:
             selected = voice_settings.validate_configuration(action.payload)

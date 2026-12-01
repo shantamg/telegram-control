@@ -2493,3 +2493,52 @@ A disposable sleep terminal on Core 0.1.22 also returned `finished` with the
 reason `killed` before its test record was removed.
 
 Herdr checks upstream main at most once per five minutes after a successful check. Pending receiver reloads and failed checks are retried on the next invocation. Removing .last-update-check in the install directory forces a refresh. Launch codex-review for a read-only shell or codex-writer from a linked feature worktree for workspace-write. These shell modes do not restrict independently authorized connectors. Herdr resume preserves the role. The tree reads full terminal records and matches spawn labels against older parents. A parent's creation timestamp distinguishes identical addresses on different machines for new cross-machine spawns.
+
+## Standalone Herdr text and button questions
+
+A linked Herdr session could post only voice notes and photos outside a
+Telegram turn. On 2026-12-01 an orchestrator sent its plan as a PNG of text
+(captions stop at 1,024 characters) and a decision question as a voice note.
+`herdr_telegram.py text --key KEY` and `herdr_telegram.py ask --key KEY
+--option A --option B` close the gap. Both read their body from stdin.
+
+`text` accepts up to 40,000 characters. It renders them with the same plain
+chunker as turn replies (3,800 per part, under Telegram's 4,096 limit) and
+queues each part as `herdr-text:<binding>:<key>:<index>` with one serialize
+key, in one transaction with the binding lookup. A repeated key finds the
+existing parts and only reports their state: `dead` if any part died, else
+`leased` or `queued` while any is pending, else `sent` with the first
+part's message link. Like `voice`, a key that does not start with
+`standalone-` is refused while the topic has an open Telegram turn, so an
+agent cannot answer a prompt with `text` instead of its reply ticket. The
+outbound relay accepts `text`, so outbound-only hosts such as the Mac use it.
+
+`ask` takes 2 to 5 distinct plain-text options of up to 64 characters. It
+creates one-time callback actions (`herdr_choice`, valid for 7 days) bound
+to the topic and the paired owner (`owner_user_id`, else the paired chat),
+and queues one `herdr-ask:<binding>:<key>` message. A tap runs
+`answer_question`: it expires the sibling buttons and hands the question and
+choice to `forward_input` as a new linked turn under the callback's inbox
+job. Busy panes, relays to peers, ambiguous delivery and the reply ticket
+therefore behave exactly as for a typed message, and a busy retry replays
+the same update against the already-consumed action. The handler then
+clears the keyboard. An outbound-only host refuses `ask` before anything is
+posted, because Telegram cannot deliver the answer to it. No schema or
+outbox kind changed. A tap that reaches a handler older than this change
+gets its generic "Unsupported callback action" reply.
+
+`agent_telegram.py` outside a managed turn now names both commands.
+
+Verified on 2026-12-01 against the live hub, with the branch's code run
+directly on the hub over its database, from throwaway linked sessions on
+the Mac (outbound-only) and on mmc-bot. A 7,339-character text arrived as
+two parts and a short text as one in each topic. Each key was submitted
+twice and produced exactly one outbox row per part, all `sent`, with
+message links. `ask` on the Mac was refused without posting. On mmc-bot the
+question was posted once across three submissions. A synthesized owner tap
+of "Wait", run through the branch's callback handler, expired "Now", cleared
+the keyboard, and delivered the question and answer into the mmc-bot pane.
+The agent answered through its reply ticket, and that reply was `sent`.
+Unit tests cover chunking, idempotency, an open-turn refusal, outbound
+relay scope, owner-bound buttons, busy retry, sibling expiry and the
+outbound refusal.

@@ -32,6 +32,8 @@ RELAY_CONFIG = helper_paths.CONFIG_DIR / "herdr-relay.json"
 SSH_ALIAS = re.compile(r"[a-z][a-z0-9-]{0,60}")
 MESSAGE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 RELAY_TEXT_LIMIT = 150_000
+TEXT_LIMIT = 40_000
+QUESTION_LIMIT = 3_500
 PHOTO_BASE64_LIMIT = ((herdr_photos.MAX_BYTES + 2) // 3) * 4
 SCRIPT = Path(__file__).resolve()
 HC = helper_paths.resolve_binary(
@@ -716,19 +718,8 @@ def queue_reply(store: DurableStore, ticket: str, text: str, terminal: Terminal)
         raise
 
 
-def queue_voice(store: DurableStore, terminal: Terminal, key: str, text: str) -> str:
-    if not MESSAGE_KEY.fullmatch(key):
-        raise StoreError("Use a lowercase voice key of up to 64 letters, digits or hyphens.")
-    if not text or len(text) > voice_responses.MAX_SPEECH_CHARACTERS:
-        raise StoreError("Pass 1 to 3,500 characters of voice text on stdin.")
-    binding = find_linked_topic(store, terminal)
-    if binding is None or store.resolve_forum_workspace(binding.chat_id) is None:
-        raise StoreError("Link this Herdr agent to a Telegram topic first.")
-    operation = f"herdr-voice:{binding.binding_id}:{key}"
-    state = store.outbox_operation_state(operation)
-    if state is not None:
-        return state
-    # Standalone audio has no turn identity. Never guess which concurrent
+def require_standalone_key(store: DurableStore, binding: SurfaceBinding, key: str) -> None:
+    # A standalone post has no turn identity. Never guess which concurrent
     # prompt it belongs to or let it bypass the turn's reply deduplication.
     if not key.startswith("standalone-") and store.connection.execute(
         """
@@ -749,6 +740,140 @@ def queue_voice(store: DurableStore, terminal: Terminal, key: str, text: str) ->
             "answer on stdin (append :voice to its ticket for audio). For an independent "
             "message requested directly in Herdr, use a key starting with standalone-."
         )
+
+
+def standalone_topic(store: DurableStore, terminal: Terminal) -> SurfaceBinding:
+    binding = find_linked_topic(store, terminal)
+    if binding is None or store.resolve_forum_workspace(binding.chat_id) is None:
+        raise StoreError("Link this Herdr agent to a Telegram topic first.")
+    return binding
+
+
+def delivery_result(store: DurableStore, binding: SurfaceBinding, kind: str, operations: list[str]) -> dict:
+    rows = [
+        store.connection.execute(
+            "SELECT state, telegram_result_json, last_error FROM outbox_messages WHERE operation_id = ?",
+            (operation,),
+        ).fetchone()
+        for operation in operations
+    ]
+    states = [str(row["state"]) for row in rows]
+    state = next((name for name in ("dead", "leased", "queued") if name in states), "sent")
+    url = detached_worker.telegram_topic_url(binding)
+    result = {kind: state, "url": url}
+    if state == "sent" and rows[0]["telegram_result_json"]:
+        message = json.loads(rows[0]["telegram_result_json"])
+        if url and isinstance(message, dict) and isinstance(message.get("message_id"), int):
+            result["message_url"] = f"{url}/{message['message_id']}"
+    elif state == "dead":
+        result["error"] = next((str(row["last_error"]) for row in rows if row["last_error"]), "Delivery failed.")
+    return result
+
+
+def queue_text(store: DurableStore, terminal: Terminal, key: str, text: str) -> dict:
+    if not isinstance(key, str) or not MESSAGE_KEY.fullmatch(key):
+        raise StoreError("Use a lowercase text key of up to 64 letters, digits or hyphens.")
+    if not isinstance(text, str) or not text or len(text) > TEXT_LIMIT:
+        raise StoreError("Pass 1 to 40,000 characters of message text on stdin.")
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        binding = standalone_topic(store, terminal)
+        prefix = f"herdr-text:{binding.binding_id}:{key}"
+        operations = [
+            row["operation_id"] for row in store.connection.execute(
+                "SELECT operation_id FROM outbox_messages WHERE operation_id GLOB ? ORDER BY message_id",
+                (f"{prefix}:[0-9]*",),
+            )
+        ]
+        if not operations:
+            require_standalone_key(store, binding, key)
+            for index, chunk in enumerate(telegram_formatting.render_plain_chunks(text, speaker="", limit=3800)):
+                params = {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id}
+                chunk.add_to_params(params)
+                operations.append(f"{prefix}:{index}")
+                store.enqueue_api_call(operations[-1], "sendMessage", params, serialize_key=prefix)
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return {**delivery_result(store, binding, "text", operations), "parts": len(operations)}
+
+
+def queue_question(store: DurableStore, terminal: Terminal, key: str, question: str, options: list) -> dict:
+    if not isinstance(key, str) or not MESSAGE_KEY.fullmatch(key):
+        raise StoreError("Use a lowercase question key of up to 64 letters, digits or hyphens.")
+    question = question.strip() if isinstance(question, str) else ""
+    if not question or len(question) > QUESTION_LIMIT:
+        raise StoreError("Pass a question of 1 to 3,500 characters on stdin.")
+    labels = [option.strip() if isinstance(option, str) else "" for option in options or []]
+    if not 2 <= len(labels) <= 5:
+        raise StoreError("A question needs 2 to 5 options.")
+    if len(set(labels)) != len(labels):
+        raise StoreError("Question options must be distinct.")
+    if any(not label or len(label) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in label) for label in labels):
+        raise StoreError("Each option must be 1 to 64 plain-text characters.")
+    owner = bridge.load_config()
+    owner_id = int(owner.get("owner_user_id") or owner["chat_id"])
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        binding = standalone_topic(store, terminal)
+        if terminal.status == "outbound-only" or outbound_topic(binding):
+            raise StoreError(
+                "Telegram cannot reach this Herdr host to deliver an answer. "
+                "Ask in Herdr, or post the question with the text command."
+            )
+        operation = f"herdr-ask:{binding.binding_id}:{key}"
+        if store.outbox_operation_state(operation) is None:
+            keyboard = []
+            for index, label in enumerate(labels):
+                action = store.create_callback_action(
+                    f"{operation}:{index}", "herdr_choice",
+                    {"binding_id": binding.binding_id, "key": key, "question": question, "choice": label},
+                    binding.chat_id, owner_id, message_thread_id=binding.message_thread_id,
+                    ttl_seconds=7 * 24 * 60 * 60,
+                )
+                keyboard.append([{"text": label, "callback_data": f"a:{action.token}"}])
+            store.enqueue_api_call(operation, "sendMessage", {
+                "chat_id": binding.chat_id,
+                "message_thread_id": binding.message_thread_id,
+                "text": question,
+                "reply_markup": {"inline_keyboard": keyboard},
+            })
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return delivery_result(store, binding, "ask", [operation])
+
+
+def answer_question(store: DurableStore, binding: SurfaceBinding, payload: dict, job_id: int, message_id: int) -> str:
+    """Deliver a tapped answer into the asking pane as a new Telegram turn."""
+    if payload.get("binding_id") != binding.binding_id or binding.target_type != TARGET_TYPE:
+        raise StoreError(STALE_LINK)
+    store.connection.execute(
+        "UPDATE callback_actions SET state = 'expired', updated_at = ? "
+        "WHERE operation_id GLOB ? AND state = 'active'",
+        (time.time(), f"herdr-ask:{binding.binding_id}:{payload['key']}:[0-9]*"),
+    )
+    text = (
+        "The user answered the question you asked with a Telegram button.\n"
+        f"Question: {payload['question']}\n"
+        f"User's answer: {payload['choice']}"
+    )
+    return forward_input(store, binding, job_id, message_id, text, voice=False)
+
+
+def queue_voice(store: DurableStore, terminal: Terminal, key: str, text: str) -> str:
+    if not MESSAGE_KEY.fullmatch(key):
+        raise StoreError("Use a lowercase voice key of up to 64 letters, digits or hyphens.")
+    if not text or len(text) > voice_responses.MAX_SPEECH_CHARACTERS:
+        raise StoreError("Pass 1 to 3,500 characters of voice text on stdin.")
+    binding = standalone_topic(store, terminal)
+    operation = f"herdr-voice:{binding.binding_id}:{key}"
+    state = store.outbox_operation_state(operation)
+    if state is not None:
+        return state
+    require_standalone_key(store, binding, key)
     config = store.voice_configuration()
     audio_key = hashlib.sha256(operation.encode()).hexdigest()[:32]
     voice_path = voice_responses.synthesize_voice(
@@ -801,9 +926,7 @@ def queue_photo(store: DurableStore, terminal: Terminal, request: dict) -> dict:
     staged = None
     store.connection.execute("BEGIN IMMEDIATE")
     try:
-        binding = find_linked_topic(store, terminal)
-        if binding is None or store.resolve_forum_workspace(binding.chat_id) is None:
-            raise StoreError("Link this Herdr agent to a Telegram topic first.")
+        binding = standalone_topic(store, terminal)
         prefix = f"herdr-photo:{binding.binding_id}"
         operation = f"{prefix}:{key}"
         if store.outbox_operation_state(operation) is None:
@@ -823,20 +946,7 @@ def queue_photo(store: DurableStore, terminal: Terminal, request: dict) -> dict:
             herdr_photos.remove_staged_photo(store.path, str(staged))
         raise
 
-    row = store.connection.execute(
-        """SELECT state, telegram_result_json, last_error
-        FROM outbox_messages WHERE operation_id = ?""",
-        (operation,),
-    ).fetchone()
-    url = detached_worker.telegram_topic_url(binding)
-    result = {"photo": str(row["state"]), "url": url}
-    if row["state"] == "sent" and row["telegram_result_json"]:
-        message = json.loads(row["telegram_result_json"])
-        if url and isinstance(message, dict) and isinstance(message.get("message_id"), int):
-            result["message_url"] = f"{url}/{message['message_id']}"
-    elif row["state"] == "dead" and row["last_error"]:
-        result["error"] = str(row["last_error"])
-    return result
+    return delivery_result(store, binding, "photo", [operation])
 
 
 def handle_action(
@@ -858,6 +968,10 @@ def handle_action(
         return {"voice": queue_voice(store, terminal, request["key"], request["text"])}
     if action == "photo":
         return queue_photo(store, terminal, request)
+    if action == "text":
+        return queue_text(store, terminal, request["key"], request["text"])
+    if action == "ask":
+        return queue_question(store, terminal, request["key"], request["text"], request["options"])
     if action not in {"teardown", "end-session"}:
         raise StoreError("Unsupported Herdr action.")
     if outbound_only and action == "end-session":
@@ -899,8 +1013,8 @@ def outbound_terminal(peer: str, request: dict, group: str | None) -> Terminal:
     # agent identity before sending. The receiver scopes posts to that exact
     # agent's binding and new links to the group configured for this key.
     action, address, identity = request["action"], request["address"], request.get("target_id")
-    if action not in {"link", "photo", "voice", "end-session"}:
-        raise StoreError("This outbound Herdr relay supports linking and posting media, and confirmed session teardown.")
+    if action not in {"link", "photo", "voice", "text", "end-session"}:
+        raise StoreError("This outbound Herdr relay supports linking, posting text and media, and confirmed session teardown.")
     if (
         not isinstance(address, str) or not ADDRESS.fullmatch(address)
         or not isinstance(identity, str) or not re.fullmatch(rf"{address}:[a-f0-9]{{64}}", identity)
@@ -980,6 +1094,11 @@ def main() -> int:
     reply.add_argument("ticket")
     voice = commands.add_parser("voice", help="Send a voice note to this Herdr agent's linked topic.")
     voice.add_argument("--key", required=True)
+    text = commands.add_parser("text", help="Send a text message (on stdin) to this Herdr agent's linked topic.")
+    text.add_argument("--key", required=True)
+    ask = commands.add_parser("ask", help="Ask the owner a button question (on stdin); the answer returns to this pane.")
+    ask.add_argument("--key", required=True)
+    ask.add_argument("--option", action="append", required=True, dest="options", metavar="LABEL")
     photo = commands.add_parser("photo", help="Send a PNG or JPEG to this Herdr agent's linked topic.")
     add_photo_arguments(photo)
     teardown = commands.add_parser("teardown", help="Preview or confirm removal of this agent's linked Telegram topic.")
@@ -996,8 +1115,8 @@ def main() -> int:
         terminal = inspect_terminal(current_terminal_address(), from_agent=True)
         request = {key: value for key, value in vars(args).items() if key != "command"}
         request["action"] = args.command
-        if args.command in {"reply", "voice"}:
-            request["text"] = sys.stdin.read(40_001).strip()
+        if args.command in {"reply", "voice", "text", "ask"}:
+            request["text"] = sys.stdin.read(TEXT_LIMIT + 1).strip()
         elif args.command == "photo":
             request = photo_request(args.file, args.caption, args.key)
         hub = relay_configuration().get("hub")
