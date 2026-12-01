@@ -29,7 +29,10 @@ def required_environment(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         raise StoreError(
-            "This command is only available inside an active Telegram-managed turn."
+            "This command is only available inside an active Telegram-managed "
+            "turn. From a Herdr session linked to a Telegram topic, use "
+            "herdr_telegram.py text --key standalone-KEY (text on stdin) or "
+            "herdr_telegram.py ask --key KEY --option A --option B (question on stdin) instead."
         )
     return value
 

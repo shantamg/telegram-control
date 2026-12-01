@@ -488,7 +488,7 @@ class HerdrTelegramTests(unittest.TestCase):
         self.assertEqual(request["group"], "Example project")
         with self.assertRaisesRegex(StoreError, "configured for this outbound Herdr peer"):
             handoff.outbound_terminal("peer", dict(request, group="Another project"), "Example project")
-        with self.assertRaisesRegex(StoreError, "supports linking and posting"):
+        with self.assertRaisesRegex(StoreError, "supports linking, posting text"):
             handoff.outbound_terminal("peer", dict(request, action="reply"), "Example project")
 
     def test_outbound_end_session_only_cleans_up_the_peers_exact_topic(self):
@@ -648,3 +648,151 @@ class HerdrTelegramTests(unittest.TestCase):
             handoff.confirm_topic_teardown(self.store, self.terminal, binding.binding_id),
             "sent",
         )
+
+    def standalone_rows(self, prefix):
+        return self.store.connection.execute(
+            "SELECT message_id, operation_id, params_json FROM outbox_messages "
+            "WHERE operation_id LIKE ? ORDER BY message_id",
+            (prefix + "%",),
+        ).fetchall()
+
+    def test_standalone_text_chunks_long_text_and_posts_each_key_once(self):
+        binding = self.create_topic()
+        long_text = "\n\n".join(f"Step {index}: " + "plan detail " * 40 for index in range(20))
+        request = {"action": "text", "key": "standalone-plan", "text": long_text}
+        first = handoff.handle_action(self.store, self.terminal, request)
+        self.assertEqual(first["text"], "queued")
+        self.assertGreater(first["parts"], 1)
+        self.assertEqual(first["url"], "https://t.me/c/12345/7")
+        self.assertEqual(handoff.handle_action(self.store, self.terminal, request), first)
+        rows = self.standalone_rows(f"herdr-text:{binding.binding_id}:standalone-plan:")
+        self.assertEqual(len(rows), first["parts"])
+        sent_text = ""
+        for row in rows:
+            params = json.loads(row["params_json"])
+            self.assertEqual(params["message_thread_id"], 7)
+            self.assertLessEqual(len(params["text"]), 4096)
+            sent_text += params["text"]
+        self.assertIn("Step 19", sent_text)
+
+        intro = self.store.claim_outbox("sender")
+        self.store.complete_outbox(intro.message_id, "sender", {})
+        with patch.object(telegram_control.bridge, "api_call", side_effect=[
+            {"message_id": 90 + index} for index in range(first["parts"])
+        ]):
+            for _ in range(first["parts"]):
+                message = self.store.claim_outbox("sender")
+                telegram_control.send_outbox_message(self.store, "token", message, "sender")
+        self.assertEqual(handoff.handle_action(self.store, self.terminal, request), {
+            "text": "sent", "parts": first["parts"], "url": "https://t.me/c/12345/7",
+            "message_url": "https://t.me/c/12345/7/90",
+        })
+        self.assertIsNone(self.store.claim_outbox("sender"))
+
+    def test_short_standalone_text_is_one_message(self):
+        self.create_topic()
+        result = handoff.handle_action(
+            self.store, self.terminal, {"action": "text", "key": "standalone-hi", "text": "Hello"},
+        )
+        self.assertEqual(result["parts"], 1)
+
+    def test_text_requires_a_link_and_a_valid_key(self):
+        with self.assertRaisesRegex(StoreError, "Link this Herdr agent"):
+            handoff.handle_action(self.store, self.terminal, {"action": "text", "key": "standalone-a", "text": "Hi"})
+        self.create_topic()
+        with self.assertRaisesRegex(StoreError, "lowercase"):
+            handoff.handle_action(self.store, self.terminal, {"action": "text", "key": "Bad Key", "text": "Hi"})
+        with self.assertRaisesRegex(StoreError, "characters"):
+            handoff.handle_action(self.store, self.terminal, {"action": "text", "key": "standalone-a", "text": ""})
+
+    def test_text_does_not_stand_in_for_an_open_turn_reply(self):
+        binding = self.create_topic()
+        with patch.object(handoff, "linked_terminal", return_value=self.terminal), patch.object(
+            handoff, "hc", return_value={"started": True}
+        ):
+            handoff.forward_input(self.store, binding, 61, 12, "Check", voice=False)
+        with self.assertRaisesRegex(StoreError, "reply command"):
+            handoff.handle_action(self.store, self.terminal, {"action": "text", "key": "status", "text": "Done"})
+        self.assertEqual(handoff.handle_action(
+            self.store, self.terminal, {"action": "text", "key": "standalone-status", "text": "Done"},
+        )["text"], "queued")
+
+    def test_outbound_peer_text_posts_to_its_exact_binding(self):
+        identity = "t1:" + "a" * 64
+        self.store.ensure_surface_binding(-10012345, "task", "Outbound", "herdr", "peer/" + identity, 8)
+        request = {"action": "text", "key": "standalone-plan", "text": "x" * 5000,
+                   "address": "t1", "target_id": identity}
+        config = {"peers": {"peer": {"outbound_only": True, "group": "Example project"}}}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch.object(
+            handoff, "relay_configuration", return_value=config
+        ), patch.object(handoff, "peer_terminal") as callback, patch.object(
+            handoff.bridge, "CONFIG_DIR", self.root
+        ), patch("sys.stdin", io.StringIO(json.dumps(request))):
+            result = handoff.serve_relay("peer")
+        self.assertEqual((result["text"], result["parts"]), ("queued", 2))
+        callback.assert_not_called()
+
+    def ask(self, key="now-or-wait", options=("Now", "Wait")):
+        with patch.object(handoff.bridge, "load_config", return_value={"chat_id": 12}):
+            return handoff.handle_action(self.store, self.terminal, {
+                "action": "ask", "key": key, "text": "Start the export now?", "options": list(options),
+            })
+
+    def test_ask_posts_owner_bound_buttons_once(self):
+        binding = self.create_topic()
+        self.assertEqual(self.ask()["ask"], "queued")
+        self.assertEqual(self.ask()["ask"], "queued")
+        rows = self.standalone_rows(f"herdr-ask:{binding.binding_id}:now-or-wait")
+        self.assertEqual(len(rows), 1)
+        params = json.loads(rows[0]["params_json"])
+        self.assertEqual(params["text"], "Start the export now?")
+        self.assertEqual([row[0]["text"] for row in params["reply_markup"]["inline_keyboard"]], ["Now", "Wait"])
+        with self.assertRaisesRegex(StoreError, "2 to 5"):
+            self.ask(key="one", options=("Only",))
+        with self.assertRaisesRegex(StoreError, "distinct"):
+            self.ask(key="dupe", options=("Same", "Same"))
+
+    def tap(self, binding, data, update_id=900):
+        update = {"update_id": update_id, "callback_query": {
+            "id": "cb", "data": data, "from": {"id": 12},
+            "message": {"message_id": 77, "chat": {"id": binding.chat_id}},
+        }}
+        environment = dict(self.herdr_env(binding, update_id, 1), TELEGRAM_MESSAGE_ID="77")
+        with patch.dict(os.environ, environment), patch("sys.stdin", io.StringIO(json.dumps(update))):
+            return on_message.main()
+
+    def test_ask_answer_is_delivered_into_the_pane_and_expires_siblings(self):
+        binding = self.create_topic()
+        self.ask()
+        params = json.loads(self.standalone_rows(f"herdr-ask:{binding.binding_id}:now-or-wait")[0]["params_json"])
+        now, wait = [row[0]["callback_data"] for row in params["reply_markup"]["inline_keyboard"]]
+        blocked = handoff.Terminal("t1", "t1:agent-one", self.root, "blocked")
+        with patch.object(handoff, "inspect_terminal", return_value=blocked), patch.object(handoff, "hc") as hc:
+            self.assertEqual(self.tap(binding, wait), handoff.bridge.HERDR_BUSY_HANDLER_EXIT)
+        hc.assert_not_called()
+        with patch.object(handoff, "inspect_terminal", return_value=self.terminal), patch.object(
+            handoff, "hc", return_value={"started": True}
+        ) as hc:
+            self.assertEqual(self.tap(binding, wait), 0)
+        prompt = hc.call_args.args[-1]
+        self.assertIn("Start the export now?", prompt)
+        self.assertIn("Wait", prompt)
+        self.assertIn("reply 900:", prompt)
+        with patch.object(handoff, "inspect_terminal", return_value=self.terminal), patch.object(handoff, "hc") as hc:
+            self.tap(binding, now, update_id=901)
+        hc.assert_not_called()
+        clear = self.store.connection.execute(
+            "SELECT params_json FROM outbox_messages WHERE method = 'editMessageReplyMarkup'"
+        ).fetchone()
+        self.assertEqual(json.loads(clear["params_json"])["reply_markup"], {"inline_keyboard": []})
+
+    def test_ask_refuses_an_outbound_only_topic(self):
+        identity = "t1:" + "a" * 64
+        self.store.ensure_surface_binding(-10012345, "task", "Outbound", "herdr", "peer/" + identity, 8)
+        terminal = handoff.Terminal("peer/t1", "peer/" + identity, Path("/"), "outbound-only")
+        with patch.object(handoff.bridge, "load_config", return_value={"chat_id": 12}):
+            with self.assertRaisesRegex(StoreError, "cannot reach"):
+                handoff.handle_action(self.store, terminal, {
+                    "action": "ask", "key": "q", "text": "Now?", "options": ["Now", "Wait"],
+                })
+        self.assertEqual(self.standalone_rows("herdr-ask:"), [])

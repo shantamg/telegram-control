@@ -16,7 +16,17 @@ EOF
 Choose a stable lowercase key describing this distinct update. Repeating the
 same key and content is idempotent.
 
-Use this only inside a Telegram Control-managed turn. Send updates when the
+This command works only inside a Telegram Control-managed turn. In a Herdr
+session linked to a Telegram topic, use the herdr-telegram-handoff skill's
+standalone command instead:
+
+```bash
+/usr/bin/python3 {{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py text --key standalone-milestone-tests <<'EOF'
+The implementation is complete. I am running the final test suite now.
+EOF
+```
+
+Send updates when the
 user requests them or when a material blocker needs attention. Avoid routine
 narration and never include secrets or unreviewed sensitive data. Continue to
 provide the normal final response.

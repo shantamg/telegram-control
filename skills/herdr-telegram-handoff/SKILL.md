@@ -1,11 +1,11 @@
 ---
 name: herdr-telegram-handoff
-description: Open or remove a running Herdr session's linked Telegram topic, and send photos or voice notes from the session.
+description: Open or remove a running Herdr session's linked Telegram topic, and send text messages, button questions, photos or voice notes from the session.
 ---
 
 # Continue this Herdr conversation in Telegram
 
-Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic, explicitly end the linked session, or send a photo or voice note.
+Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic, explicitly end the linked session, or send a text message, button question, photo or voice note. Use it too when a long-running session (such as an orchestrator) needs to message the user or ask them a decision on Telegram. If a send you need is missing, fix this tool rather than working around it with images or voice notes.
 
 ## Open the linked Telegram topic
 
@@ -18,6 +18,45 @@ Choose a short topic name that describes the work and run:
 The command identifies the agent from the terminal environment, checks its process, and chooses the private Telegram Control group bound to the workspace. If it asks for a group, use `--group "Exact group name"` once the user has chosen the destination. Reusing the skill for the same running agent returns the existing topic. Report the URL from the command so the user can open the topic on their phone.
 
 Keep working in the current conversation. The Telegram topic routes text and transcribed voice notes back to this pane. A prompt delivered from the topic contains a reply command for that message. For a Telegram prompt, use its reply command once with the actual answer on stdin. An incoming voice note already receives a spoken answer. For typed input requesting audio, append `:voice` to the reply ticket. This completes the turn. Then give the same answer in Herdr. Report any delivery error in Herdr.
+
+## Send a text message from Herdr
+
+Use this for plans, status reports and anything the user should read. Open the
+linked topic first if needed. Pick a stable lowercase key starting with
+`standalone-` and pass the text on stdin:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" text --key standalone-plan <<'EOF'
+Here is the plan for the afternoon...
+EOF
+```
+
+Text of any length up to 40,000 characters is accepted. A message that fits is
+sent as one Telegram message; longer text is split into ordered parts under
+Telegram's limit. The command returns `queued`, `leased`, `sent`, or `dead`,
+the number of parts, and once sent the link to the first part. Running the
+same command again with the same key never posts twice; it reports the
+delivery state. Use a new key for a new message. To answer a prompt that came
+from Telegram, use that prompt's reply command instead.
+
+## Ask the user a question with buttons
+
+Use this when a decision blocks your work. Give 2 to 5 short, distinct options
+(64 characters each) and put the detail in the question on stdin:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" ask --key export-timing \
+  --option "Now" --option "Wait until tonight" <<'EOF'
+The export is ready. Should I start it now or wait until tonight?
+EOF
+```
+
+When the user taps an option, the other buttons expire and the answer arrives
+in this pane as a new Telegram prompt naming the question and the chosen option,
+with its own reply command. Do not poll; continue with other work or end your
+turn. Reusing a key never posts the question twice. A host Telegram cannot
+reach (an outbound-only host such as the Mac) refuses `ask`: ask in Herdr, or
+post the question with `text`.
 
 ## Send a voice note from Herdr
 
