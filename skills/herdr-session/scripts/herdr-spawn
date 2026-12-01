@@ -46,7 +46,10 @@ if [ -n "$on" ]; then
     fi
 fi
 if [ -x "$HOME/.local/bin/gate" ]; then
-  "$HOME/.local/bin/gate" check spawn ${on:+--on "$on"} >&2 || exit $?
+  # Only a refusal (75) stops the spawn; a broken gate must not.
+  gate_rc=0
+  "$HOME/.local/bin/gate" check spawn ${on:+--on "$on"} >&2 || gate_rc=$?
+  [ "$gate_rc" -ne 75 ] || exit 75
 fi
 out=$(hc "$@" "$agent" "$task")
 addr=$(printf '%s' "$out" | /usr/bin/python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["address"])')

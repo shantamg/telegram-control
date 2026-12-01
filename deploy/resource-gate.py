@@ -151,8 +151,12 @@ def leases() -> list[dict]:
             continue
         if alive(lease["pid"]):
             found.append(lease)
-        else:
-            path.unlink(missing_ok=True)
+            continue
+        try:
+            if json.loads(path.read_text())["pid"] == lease["pid"]:
+                path.unlink()
+        except (OSError, ValueError, KeyError):
+            pass
     return found
 
 
@@ -395,13 +399,15 @@ def templates() -> set[str]:
 
 def segments(command: str) -> list[list[str]]:
     """Split a shell command into simple commands, respecting quotes."""
-    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    lexer.commenters = "#"
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        tokens = command.split()
+    tokens = []
+    for line in command.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = "#"
+        try:
+            tokens += [*lexer, ";"]
+        except ValueError:
+            tokens += [*line.split(), ";"]
     parts, current = [], []
     for token in tokens:
         if token in OPERATORS or set(token) <= set("&|;()"):
@@ -474,9 +480,10 @@ def hook() -> int:
              "gate run refuses with the host's numbers and slot holders when that host is busy.")
         return 0
     if kind == "job":
-        deny("gate: start long background jobs through the gate so they hold the background slot, run at low "
-             "CPU priority, and show in `gate status`:\n  gate job <short-name> " + quoted +
-             "\nIt prints the unit or log to follow.")
+        deny("gate: start long background jobs through the gate instead of systemd-run or nohup, so they hold "
+             "the background slot, run at low CPU priority, and show in `gate status`. Pass only the job's own "
+             "command, without systemd-run:\n  gate job <short-name> '<job command>'\n"
+             "gate job creates the systemd unit itself and prints how to follow and stop it.")
         return 0
     pool = "narrow" if kind == "narrow" else "heavy"
     reasons = overloads(snapshot(), cfg, pool)
@@ -497,8 +504,11 @@ def leases_in(pool: str) -> list[dict]:
 # ---------------------------------------------------------------- run, wait, job
 
 def command_argv(command: list[str]) -> list[str]:
+    shell = os.environ.get("SHELL") or "/bin/sh"
     if len(command) == 1 and re.search(r"[\s;&|<>$`*?(){}]", command[0]):
-        return [os.environ.get("SHELL") or "/bin/sh", "-c", command[0]]
+        return [shell, "-c", command[0]]
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", command[0]):
+        return [shell, "-c", shlex.join(command)]
     return command
 
 
@@ -526,6 +536,7 @@ def run(args: argparse.Namespace) -> int:
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: child.send_signal(number))
     code = child.wait()
+    code = 128 - code if code < 0 else code
     for path in (STATE / f"{pool}-{record['pid']}.json", *STATE.glob(f"{pool}-*.json")):
         try:
             if json.loads(path.read_text()).get("pid") == record["pid"]:

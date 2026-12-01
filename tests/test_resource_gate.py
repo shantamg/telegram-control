@@ -48,6 +48,8 @@ class ClassifyTest(unittest.TestCase):
             "herdr-spawn --name x -- 'task'": "gated",
             "git -C repo worktree add ../wt -b feat": "disk",
             "git worktree list": None,
+            "# run the suite\nnpm test": "heavy",
+            "echo ok\n  npx tsc  # typecheck": "heavy",
             "~/akasha/transcripts-local/2026-12-01/eldon-hannah-shantam/heavy.sh npx jest": "heavy",
             "flock ~/.local/state/lovely/heavy.lock pnpm build": "heavy",
     }
@@ -169,6 +171,16 @@ class GateProcessTest(unittest.TestCase):
         refused = self.hook("git worktree add ../wt")["permissionDecisionReason"]
         self.assertIn("disk", refused)
         self.assertIn("git worktree remove", refused)
+
+    def test_run_handles_env_prefix_and_reports_signals_like_a_shell(self):
+        ran = self.gate("run", "--", "GREETING=hi", "sh", "-c", "echo $GREETING")
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (0, "hi"))
+        self.assertEqual(self.gate("run", "--", "sh", "-c", "kill -TERM $$").returncode, 128 + 15)
+
+    def test_systemd_run_is_redirected_without_wrapping_systemd_run(self):
+        reason = self.hook("systemd-run --user ./launch_full.sh")["permissionDecisionReason"]
+        self.assertIn("gate job <short-name> '<job command>'", reason)
+        self.assertNotIn("gate job <short-name> 'systemd-run", reason)
 
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
