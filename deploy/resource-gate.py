@@ -299,6 +299,7 @@ PREFIXES = {
 }
 SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 TEST_FILE = re.compile(r"(\.(test|spec)\.[cm]?[jt]sx?$|__tests__/|(^|/)test_[^/]*\.py$|_test\.py$|\.py::)")
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 OPERATORS = {"&&", "||", ";", "|", "&", ";;", "|&", "(", ")"}
 GATE_WORDS = {"gate", "resource-gate.py"}
 
@@ -404,10 +405,25 @@ def templates() -> set[str]:
     return {"claude", "codex", *(path.stem for path in directory.glob("*.md"))}
 
 
+def without_heredocs(command: str) -> list[str]:
+    """The command's lines with heredoc bodies removed; a body is data, not commands."""
+    lines, terminator = [], None
+    for line in command.splitlines():
+        if terminator is not None:
+            if line.strip() == terminator:
+                terminator = None
+            continue
+        heredoc = HEREDOC.search(line)
+        if heredoc:
+            terminator = heredoc.group(2)
+        lines.append(line)
+    return lines
+
+
 def segments(command: str) -> list[list[str]]:
     """Split a shell command into simple commands, respecting quotes."""
     tokens = []
-    for line in command.splitlines():
+    for line in without_heredocs(command):
         lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         lexer.commenters = "#"
@@ -428,7 +444,7 @@ def segments(command: str) -> list[list[str]]:
 def classify(command: str) -> str | None:
     rank = {None: 0, "gated": 1, "narrow": 2, "heavy": 3, "disk": 3, "remote-heavy": 4, "job": 4, "spawn": 5}
     worst = None
-    inner = [a or b for a, b in SUBSTITUTION.findall(command)]
+    inner = [a or b for a, b in SUBSTITUTION.findall("\n".join(without_heredocs(command)))]
     for argv in [*segments(command), *(part for text in inner for part in segments(text))]:
         kind = classify_argv(argv)
         if rank[kind] > rank[worst]:
@@ -545,7 +561,7 @@ def run(args: argparse.Namespace) -> int:
         fd = wait_for(pool, record, cfg, reasons, args.max_wait)
         if fd is None:
             return REFUSED
-    child = subprocess.Popen(argv)
+    child = subprocess.Popen(low_priority(argv), preexec_fn=None if LINUX else lambda: os.nice(10))
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: child.send_signal(number))
     code = child.wait()
@@ -557,6 +573,38 @@ def run(args: argparse.Namespace) -> int:
         except (OSError, ValueError):
             pass
     return code
+
+
+# Heavy work runs below the agents and Herdr, so they keep the CPU under contention.
+SLICES = {"gate.slice": 20, "gate-background.slice": 10}
+SLICE_DIR = HOME / ".config/systemd/user"
+
+
+def low_priority(argv: list[str]) -> list[str]:
+    """On Linux, run argv in a transient scope under gate.slice (low CPU weight) when the user manager allows it."""
+    if not LINUX or not shutil.which("systemd-run") or not (SLICE_DIR / "gate.slice").is_file():
+        return argv
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=gate.slice"]
+    probe = subprocess.run([*scope, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+    return [*scope, "--", *argv] if probe.returncode == 0 else argv
+
+
+def install_slices() -> list[str]:
+    if not LINUX or not shutil.which("systemctl"):
+        return []
+    SLICE_DIR.mkdir(parents=True, exist_ok=True)
+    written = []
+    for name, weight in SLICES.items():
+        text = (f"[Unit]\nDescription=Heavy agent work admitted by gate (low CPU priority)\n\n"
+                f"[Slice]\nCPUWeight={weight}\nIOWeight={weight}\n")
+        path = SLICE_DIR / name
+        if not path.is_file() or path.read_text() != text:
+            path.write_text(text)
+            written.append(str(path))
+    if written:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return written
 
 
 def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None) -> int | None:
@@ -612,7 +660,7 @@ def job(args: argparse.Namespace) -> int:
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
-                        "--slice=gate-background.slice", "-p", "CPUWeight=20", "-p", "IOWeight=20",
+                        "--slice=gate-background.slice",
                         "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
                         "--", *inner], check=True)
         print(f"Started {unit} in gate-background.slice (low CPU weight). It waits for the background slot.\n"
@@ -679,6 +727,8 @@ Remove it: this deletes the hook entries it added to every Claude and Codex conf
 ```sh
 gate uninstall
 ```
+
+On Linux it also wrote `~/.config/systemd/user/gate.slice` and `gate-background.slice`, which give gated work a low CPU weight. `gate uninstall` leaves them; they do nothing when unused.
 
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
 Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
@@ -753,10 +803,11 @@ def install(args: argparse.Namespace) -> int:
     HOOK.write_text(hook_script(f"{shlex.quote(sys.executable)} {shlex.quote(str(INSTALLED))} hook"))
     HOOK.chmod(0o755)
     UNDO.write_text(UNDO_TEXT)
+    slices = install_slices()
     claude, codex = config_dirs()
     changed = [str(d / "settings.json") for d in claude if d.is_dir() and edit_hooks(d / "settings.json", True)]
     changed += [str(d / "hooks.json") for d in codex if d.is_dir() and edit_hooks(d / "hooks.json", True)]
-    print(json.dumps({"installed": str(INSTALLED), "command": str(LINK), "changed": changed, "undo": str(UNDO)}))
+    print(json.dumps({"installed": str(INSTALLED), "command": str(LINK), "changed": changed, "slices": slices, "undo": str(UNDO)}))
     return 0
 
 
