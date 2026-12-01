@@ -257,6 +257,7 @@ policy. In particular:
 | Help, formatting, inventory, and voice UI | `telegram_help.py`, `telegram_formatting.py`, `workspace_catalog.py`, `voice_settings.py`, `voice_responses.py` |
 | Optional Control router | `router_contract.py`, `router_eval.py`, `discovery.py` |
 | Agent-scoped Telegram capabilities | `agent_telegram.py`, `skills/` |
+| Per-host admission gate for heavy agent work (`gate`) | `deploy/resource-gate.py`, installed by `deploy/herdr-host.py install` |
 | Default Telegram group artwork | `assets/telegram-control-group-icon.png` |
 | Tests and exact mechanism history | `tests/`, `docs/IMPLEMENTATION_NOTES.md` |
 

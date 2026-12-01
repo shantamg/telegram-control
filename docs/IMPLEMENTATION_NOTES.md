@@ -2542,3 +2542,47 @@ The agent answered through its reply ticket, and that reply was `sent`.
 Unit tests cover chunking, idempotency, an open-turn refusal, outbound
 relay scope, owner-bound buttons, busy retry, sibling expiry and the
 outbound refusal.
+
+## Resource gate for heavy agent work
+
+`deploy/resource-gate.py` is installed on every host by `herdr-host.py install`
+as `~/.local/share/herdr-tools/resource-gate.py`, with `~/.local/bin/gate` and a
+PreToolUse hook on `Bash` in every Claude config directory (`settings.json`) and
+Codex home (`hooks.json`), including the per-account directories that
+ai-accounts profiles name. Codex 0.172 accepts the same PreToolUse output as
+Claude Code, so one hook serves both.
+
+Admission has four pools. `heavy` (test suites, `tsc`, lint, builds, installs,
+Playwright, Blender, training) takes one of `heavy_slots` (1 on two-CPU hosts,
+otherwise 2). `narrow` (a test runner given test files) takes no slot. `job`
+(`gate job NAME CMD`) takes the single background slot and runs, on Linux, in
+`gate-background.slice` at `CPUWeight=20`, so it yields to agents. `spawn`
+(`herdr-spawn`, or `hc run TEMPLATE` from an agent) takes no slot. Every pool
+except `job` is refused while the host is overloaded: CPU pressure of the
+user's `app.slice` (where agent terminals run) at or above 40% on Linux, load
+above 1.5 per CPU on macOS, available memory under 10%, or disk 90% used.
+`git worktree add` is refused only on the disk limit. Limits are overridable in
+`~/.config/resource-gate/config.json`.
+
+A slot is an `flock` on `~/.local/state/resource-gate/<pool>-<n>.lock`, so the
+kernel frees it when the holder dies; the matching `.json` records the holder's
+terminal (`HC_TERMINAL_ID`), name, command and start, and `gate status`
+deletes any record whose process is gone. There is no daemon and no queue:
+`gate run --wait` polls every five seconds.
+
+The hook denies an unwrapped heavy command with the exact `gate run '<cmd>'`
+to run instead; when the host is full it returns the refusal: host numbers,
+slot holders, busiest processes with their terminals, and the options (wait,
+narrower command, `hc send` the holder, another host). It never answers
+`allow`, so it cannot approve anything the user's permission mode would ask
+about. A shell prefilter generated from the classifier's tables skips Python
+for commands naming no heavy tool: measured 2-4 ms per light call on the bots,
+against 70-120 ms when Python runs. Any hook error allows the call.
+
+`gate off "reason"` is the per-host kill switch; `gate uninstall` removes the
+hook entries and the command, and every edited config was first copied to
+`<file>.before-resource-gate`. Verified with `tests/test_resource_gate.py` on
+the Mac and on mmc-bot, lovely-bot and slam-bot against a sandboxed state
+directory: refusal with holders, `--wait` proceeding once a slot frees, a
+killed holder's lease reclaimed, kill switch, light commands never blocked,
+and a real `claude -p` run following the deny message to `gate run`.

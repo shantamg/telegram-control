@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""Admit heavy agent work only while this host has room, and say who holds it when it does not.
+
+gate status                     host numbers, slot holders, waiters
+gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
+gate job NAME CMD...            start a long background job in a low-priority slot
+gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
+gate off [REASON] | gate on     kill switch for this host
+gate hook                       Claude Code / Codex PreToolUse hook (reads the tool call on stdin)
+gate install | gate uninstall   wire or unwire the hooks and the `gate` command on this host
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resource-gate"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "resource-gate"
+OFF = CONFIG / "off"
+REFUSED = 75
+REMOTE_CHECK = "[ ! -x ~/.local/bin/gate ] || ~/.local/bin/gate check spawn"
+LINUX = sys.platform.startswith("linux")
+CPUS = os.cpu_count() or 1
+HOST = socket.gethostname().split(".")[0]
+
+# Pools of admission. `slots` None means no slot is taken; the host check alone decides.
+# `cpu` False means the pool runs deprioritized, so CPU pressure does not block it.
+POOLS = {
+    "heavy": {"slots": "heavy_slots", "cpu": True},
+    "narrow": {"slots": None, "cpu": True},
+    "job": {"slots": "job_slots", "cpu": False},
+    "spawn": {"slots": None, "cpu": True},
+    "disk": {"slots": None, "cpu": False},
+}
+DEFAULTS = {
+    "heavy_slots": 1 if CPUS <= 2 else 2,
+    "job_slots": 1,
+    "cpu_pressure_pct": 40.0,
+    "load_per_cpu": 1.5,
+    "min_mem_available_pct": 10.0,
+    "max_disk_used_pct": 90.0,
+}
+
+
+def settings() -> dict:
+    try:
+        return {**DEFAULTS, **json.loads((CONFIG / "config.json").read_text())}
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
+
+
+# ---------------------------------------------------------------- host numbers
+
+def cpu_pressure() -> tuple[float, str] | None:
+    """CPU stall share of the user's foreground work. Background jobs live in their own slice."""
+    uid = os.getuid()
+    for path in (
+        f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/cpu.pressure",
+        "/proc/pressure/cpu",
+    ):
+        try:
+            line = Path(path).read_text().splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        return float(line.split()[1].split("=")[1]), ("agents" if "app.slice" in path else "host")
+    return None
+
+
+def memory() -> tuple[float, float]:
+    """Available memory as (percent, GB)."""
+    if LINUX:
+        info = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, value = line.split(":", 1)
+            info[key] = int(value.split()[0])
+        return 100 * info["MemAvailable"] / info["MemTotal"], info["MemAvailable"] / 2**20
+    total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]))
+    level = float(subprocess.check_output(["sysctl", "-n", "kern.memorystatus_level"]))
+    return level, total * level / 100 / 2**30
+
+
+def snapshot() -> dict:
+    disk = shutil.disk_usage(HOME)
+    pressure = cpu_pressure()
+    mem_pct, mem_gb = memory()
+    return {
+        "host": HOST, "cpus": CPUS, "load1": round(os.getloadavg()[0], 2),
+        "cpu_pressure_pct": pressure[0] if pressure else None,
+        "cpu_pressure_scope": pressure[1] if pressure else None,
+        "mem_available_pct": round(mem_pct, 1), "mem_available_gb": round(mem_gb, 1),
+        "disk_used_pct": round(100 * disk.used / disk.total, 1),
+    }
+
+
+def overloads(snap: dict, cfg: dict, pool: str) -> list[str]:
+    reasons = []
+    if POOLS[pool]["cpu"]:
+        if snap["cpu_pressure_pct"] is not None:
+            if snap["cpu_pressure_pct"] >= cfg["cpu_pressure_pct"]:
+                reasons.append(f"CPU pressure {snap['cpu_pressure_pct']:.0f}% (limit {cfg['cpu_pressure_pct']:.0f}%)")
+        elif snap["load1"] >= cfg["load_per_cpu"] * CPUS:
+            reasons.append(f"load {snap['load1']} on {CPUS} CPUs (limit {cfg['load_per_cpu'] * CPUS:.0f})")
+    if snap["mem_available_pct"] < cfg["min_mem_available_pct"]:
+        reasons.append(f"memory {snap['mem_available_pct']:.0f}% available (limit {cfg['min_mem_available_pct']:.0f}%)")
+    if snap["disk_used_pct"] >= cfg["max_disk_used_pct"]:
+        reasons.append(f"disk {snap['disk_used_pct']:.0f}% used (limit {cfg['max_disk_used_pct']:.0f}%)")
+    return reasons
+
+
+def describe(snap: dict) -> str:
+    pressure = ""
+    if snap["cpu_pressure_pct"] is not None:
+        pressure = f"CPU pressure {snap['cpu_pressure_pct']:.0f}% ({snap['cpu_pressure_scope']}), "
+    return (f"{snap['host']}: {pressure}load {snap['load1']} on {snap['cpus']} CPUs, "
+            f"{snap['mem_available_gb']} GB memory available ({snap['mem_available_pct']:.0f}%), "
+            f"disk {snap['disk_used_pct']:.0f}% used")
+
+
+# ---------------------------------------------------------------- leases
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def leases() -> list[dict]:
+    """Live leases. A lease whose process died is reclaimed here."""
+    found = []
+    for path in sorted(STATE.glob("*.json")):
+        try:
+            lease = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if alive(lease["pid"]):
+            found.append(lease)
+        else:
+            path.unlink(missing_ok=True)
+    return found
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, staged = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(data, stream)
+    os.replace(staged, path)
+
+
+def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:
+    return {
+        "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
+        "name": name, "command": command[:200], "cwd": os.getcwd(), "started": time.time(),
+    }
+
+
+def take_slot(pool: str, slots: int, record: dict) -> int | None:
+    """Hold one of the pool's slot locks. The kernel releases it when this process dies."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    for slot in range(1, slots + 1):
+        fd = os.open(STATE / f"{pool}-{slot}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            continue
+        write_json(STATE / f"{pool}-{slot}.json", {**record, "slot": slot})
+        return fd
+    return None
+
+
+def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
+    """Return (lock fd or -1 for slotless pools, refusal reasons)."""
+    reasons = overloads(snapshot(), cfg, pool)
+    if reasons:
+        return None, reasons
+    key = POOLS[pool]["slots"]
+    if key is None:
+        if pool != "spawn":
+            write_json(STATE / f"{pool}-{os.getpid()}.json", record)
+        return -1, []
+    fd = take_slot(pool, int(cfg[key]), record)
+    if fd is None:
+        return None, [f"all {cfg[key]} {pool} slots are in use"]
+    return fd, []
+
+
+def age(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
+
+
+def holder_lines(held: list[dict]) -> list[str]:
+    now = time.time()
+    lines = []
+    for lease in sorted(held, key=lambda item: (item["pool"], item.get("slot") or 0, item["started"])):
+        slot = f"{lease['pool']}-{lease['slot']}" if lease.get("slot") else lease["pool"]
+        who = lease["terminal"] or f"pid {lease['pid']}"
+        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6}  {lease['command'][:70]}")
+    return lines
+
+
+def busiest() -> list[str]:
+    """Top CPU users, with their Herdr terminal or systemd unit when this account can see it."""
+    try:
+        out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,args="], text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and float(parts[1]) >= 30 and int(parts[0]) != os.getpid():
+            rows.append((float(parts[1]), int(parts[0]), parts[2]))
+    lines = []
+    for cpu, pid, args in sorted(rows, reverse=True)[:5]:
+        owner = ""
+        if LINUX:
+            try:
+                env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+                terminal = next((item[15:].decode() for item in env if item.startswith(b"HC_TERMINAL_ID=")), "")
+                unit = Path(f"/proc/{pid}/cgroup").read_text().strip().rsplit("/", 1)[-1]
+                owner = f"terminal {terminal}" if terminal else unit
+            except OSError:
+                owner = "another account"
+        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {args[:70]}")
+    return lines
+
+
+def refusal(pool: str, reasons: list[str], command: str, cfg: dict) -> str:
+    snap = snapshot()
+    held = leases()
+    quoted = shlex.quote(command) if command else "'<command>'"
+    lines = [f"gate: {pool} work refused on {HOST} because {'; '.join(reasons)}.",
+             f"Host now: {describe(snap)}."]
+    if held:
+        lines += ["Slot holders (terminal, name, age, command):", *holder_lines(held)]
+    top = busiest()
+    if top:
+        lines += ["Busiest processes:", *top]
+    lines.append("Options:")
+    if pool == "disk":
+        lines.append("  1. Free space first: remove merged worktrees (git worktree remove <path>) or use the lovely-worker-fleet audit.")
+    elif pool == "spawn":
+        lines.append("  1. Wait until the host has room, then spawn:  gate wait spawn && <your spawn command>")
+    else:
+        lines.append(f"  1. Wait; it starts as soon as the host has room:  gate run --wait {quoted}")
+        lines.append("  2. Run something narrower, such as one test file:  gate run 'npx jest path/to/one.test.ts'")
+    holders = sorted({lease["terminal"] for lease in held if lease["terminal"]})
+    if holders:
+        lines.append(f"  3. Ask a holder whether it is nearly done:  hc send {holders[0]} \"<question>\"")
+    lines.append("  4. If your task may run on another host, check it first:  hc exec --on <machine> gate status")
+    lines.append(f"Kill switch for an emergency, operator only:  gate off \"reason\"   (limits live in {CONFIG}/config.json)")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- classifying commands
+
+ANY = None
+TOOLS = {
+    "jest": ANY, "vitest": ANY, "mocha": ANY, "ava": ANY, "pytest": ANY, "tsc": ANY, "vue-tsc": ANY,
+    "eslint": ANY, "webpack": ANY, "blender": ANY, "torchrun": ANY, "xcodebuild": ANY, "gradle": ANY,
+    "gradlew": ANY, "make": ANY, "playwright": {"test"}, "cypress": {"run"}, "next": {"build", "lint"},
+    "vite": {"build"}, "turbo": ANY, "nx": ANY, "cargo": {"build", "test", "check", "clippy", "bench"},
+    "go": {"build", "test", "vet"}, "swift": {"build", "test"}, "pio": {"run", "test"},
+    "platformio": {"run", "test"}, "docker": {"build"},
+}
+TEST_RUNNERS = {"jest", "vitest", "mocha", "ava", "pytest", "playwright"}
+PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
+HEAVY_SCRIPT = re.compile(r"(test|build|check|typecheck|type-check|tsc|lint|e2e|verify|ci)([:_-].*)?$")
+INSTALL = {"install", "i", "ci", "add"}
+RUNNERS = {"npx", "bunx", "pnpx"}
+PREFIXES = {"env", "time", "nice", "nohup", "setsid", "exec", "command", "caffeinate", "stdbuf", "ionice", "heavy.sh"}
+TEST_FILE = re.compile(r"(\.(test|spec)\.[cm]?[jt]sx?$|__tests__/|(^|/)test_[^/]*\.py$|_test\.py$|\.py::)")
+OPERATORS = {"&&", "||", ";", "|", "&", ";;", "|&", "(", ")"}
+GATE_WORDS = {"gate", "resource-gate.py"}
+
+
+def words(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, comments=True)
+    except ValueError:
+        return segment.split()
+
+
+def skip_flags(argv: list[str]) -> list[str]:
+    while argv and argv[0].startswith("-"):
+        argv = argv[1:]
+    return argv
+
+
+def strip_prefixes(argv: list[str]) -> list[str]:
+    while argv:
+        head = os.path.basename(argv[0]).lstrip("(")
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
+            argv = argv[1:]
+        elif head in PREFIXES:
+            argv = argv[1:]
+        elif head in ("timeout", "gtimeout"):
+            argv = skip_flags(argv[1:])[1:]
+        elif re.fullmatch(r"python3?(\.\d+)?", head) and argv[1:2] == ["-m"]:
+            argv = argv[2:]
+        elif head == "flock":
+            argv = skip_flags(argv[1:])[1:]
+        elif head in RUNNERS:
+            argv = skip_flags(argv[1:])
+        elif head in PACKAGE_MANAGERS and argv[1:2] in (["exec"], ["dlx"]):
+            argv = skip_flags(argv[2:])
+        else:
+            return [head, *argv[1:]]
+    return argv
+
+
+def classify_argv(argv: list[str]) -> str | None:
+    """Return 'heavy', 'narrow', 'job', 'spawn', 'gated', or None for light work."""
+    argv = strip_prefixes(argv)
+    if not argv:
+        return None
+    head, rest = argv[0], argv[1:]
+    positional = [a for a in rest if not a.startswith("-")]
+    if head in GATE_WORDS or head == "herdr-spawn":
+        return "gated"
+    if head in ("sh", "bash", "zsh"):
+        flag = next((i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), None)
+        return classify(rest[flag + 1]) if flag is not None and flag + 1 < len(rest) else None
+    if head == "systemd-run":
+        return "job"
+    if head == "git" and "worktree" in rest and rest[rest.index("worktree") + 1:][:1] == ["add"]:
+        return "disk"
+    if head == "hc" and positional[:1] in (["run"], ["exec"]):
+        return classify_hc(rest)
+    if re.fullmatch(r"python3?(\.\d+)?", head):
+        script = os.path.basename(positional[0]) if positional else ""
+        return "heavy" if "train" in script else None
+    if head in PACKAGE_MANAGERS:
+        if not positional:
+            return "heavy" if head in ("yarn", "bun") else None
+        run_at = next((i for i, a in enumerate(positional) if a in ("run", "run-script")), None)
+        verbs = positional[run_at + 1:run_at + 2] if run_at is not None else positional[:2]
+        for verb in verbs:
+            if verb in INSTALL:
+                return "heavy"
+            if HEAVY_SCRIPT.match(verb):
+                return "narrow" if verb.startswith("test") and any(TEST_FILE.search(a) for a in rest) else "heavy"
+        return None
+    if head in TOOLS:
+        verbs = TOOLS[head]
+        if verbs is not ANY and not set(positional[:1]) & verbs:
+            return None
+        if head in TEST_RUNNERS and any(TEST_FILE.search(a) for a in rest):
+            return "narrow"
+        return "heavy"
+    return None
+
+
+def classify_hc(rest: list[str]) -> str | None:
+    """`hc run TEMPLATE` starts an agent; `hc run|exec CMD` runs CMD in another terminal or host."""
+    value_options = {"--on", "--name", "--cwd", "--label", "--env", "-e", "--space", "--tab"}
+    positional, skip = [], False
+    for arg in rest[1:]:
+        if skip:
+            skip = False
+        elif arg in value_options:
+            skip = True
+        elif not arg.startswith("-"):
+            positional.append(arg)
+    if not positional:
+        return None
+    if rest[0] == "run" and positional[0] in templates():
+        return "spawn"
+    inner = classify(" ".join(positional) if len(positional) > 1 else positional[0])
+    return "remote-heavy" if inner in ("heavy", "narrow", "job") else None
+
+
+def templates() -> set[str]:
+    directory = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "herdr-core/templates"
+    return {"claude", "codex", *(path.stem for path in directory.glob("*.md"))}
+
+
+def segments(command: str) -> list[list[str]]:
+    """Split a shell command into simple commands, respecting quotes."""
+    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+    parts, current = [], []
+    for token in tokens:
+        if token in OPERATORS or set(token) <= set("&|;()"):
+            parts.append(current)
+            current = []
+        else:
+            current.append(token)
+    return [part for part in [*parts, current] if part]
+
+
+def classify(command: str) -> str | None:
+    rank = {None: 0, "gated": 1, "narrow": 2, "heavy": 3, "disk": 3, "remote-heavy": 4, "job": 4, "spawn": 5}
+    worst = None
+    for argv in segments(command):
+        kind = classify_argv(argv)
+        if rank[kind] > rank[worst]:
+            worst = kind
+    return worst
+
+
+def target_host(command: str) -> str | None:
+    argv = words(command)
+    return argv[argv.index("--on") + 1] if "--on" in argv[:-1] else None
+
+
+# ---------------------------------------------------------------- hook
+
+def deny(reason: str) -> None:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason,
+    }}))
+
+
+def hook() -> int:
+    if OFF.exists():
+        return 0
+    try:
+        call = json.load(sys.stdin)
+        command = call.get("tool_input", {}).get("command")
+    except ValueError:
+        return 0
+    if not isinstance(command, str):
+        return 0
+    kind = classify(command)
+    if kind in (None, "gated"):
+        return 0
+    cfg = settings()
+    quoted = shlex.quote(command)
+    if kind == "spawn":
+        machine = target_host(command)
+        if machine:
+            check = subprocess.run(["hc", "exec", "--on", machine, REMOTE_CHECK],
+                                   capture_output=True, text=True, timeout=20)
+            if check.returncode == REFUSED:
+                deny(check.stdout + check.stderr)
+            return 0
+        reasons = overloads(snapshot(), cfg, "spawn")
+        if reasons:
+            deny(refusal("spawn", reasons, command, cfg))
+        return 0
+    if kind == "disk":
+        reasons = [r for r in overloads(snapshot(), cfg, "job") if r.startswith("disk")]
+        if reasons:
+            deny(refusal("disk", reasons, command, cfg))
+        return 0
+    if kind == "remote-heavy":
+        deny("gate: this runs heavy work in another terminal or host, outside that host's gate. "
+             "Put `gate run` inside the quoted command, for example:\n"
+             "  hc exec --on <machine> \"gate run 'npm test'\"\n"
+             "gate run refuses with the host's numbers and slot holders when that host is busy.")
+        return 0
+    if kind == "job":
+        deny("gate: start long background jobs through the gate so they hold the background slot, run at low "
+             "CPU priority, and show in `gate status`:\n  gate job <short-name> " + quoted +
+             "\nIt prints the unit or log to follow.")
+        return 0
+    pool = "narrow" if kind == "narrow" else "heavy"
+    reasons = overloads(snapshot(), cfg, pool)
+    if pool == "heavy" and not reasons and len(leases_in("heavy")) >= int(cfg["heavy_slots"]):
+        reasons = [f"all {cfg['heavy_slots']} heavy slots are in use"]
+    if reasons:
+        deny(refusal(pool, reasons, command, cfg))
+    else:
+        deny(f"gate: this is {pool} work on {HOST}. Run it through the gate, which holds a slot while it runs "
+             f"and shows it to other agents:\n  gate run {quoted}\nThere is room now, so it starts immediately.")
+    return 0
+
+
+def leases_in(pool: str) -> list[dict]:
+    return [lease for lease in leases() if lease["pool"] == pool]
+
+
+# ---------------------------------------------------------------- run, wait, job
+
+def command_argv(command: list[str]) -> list[str]:
+    if len(command) == 1 and re.search(r"[\s;&|<>$`*?(){}]", command[0]):
+        return [os.environ.get("SHELL") or "/bin/sh", "-c", command[0]]
+    return command
+
+
+def run(args: argparse.Namespace) -> int:
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        sys.exit("gate run: give a command")
+    argv = command_argv(command)
+    text = command[0] if len(command) == 1 else shlex.join(command)
+    if OFF.exists():
+        os.execvp(argv[0], argv)
+    pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
+    cfg = settings()
+    name = args.name or os.path.basename(os.getcwd())
+    record = lease_record(pool, name, text)
+    fd, reasons = admit(pool, record, cfg)
+    if fd is None and not args.wait:
+        print(refusal(pool, reasons, text, cfg), file=sys.stderr)
+        return REFUSED
+    if fd is None:
+        fd = wait_for(pool, record, cfg, reasons, args.max_wait)
+        if fd is None:
+            return REFUSED
+    child = subprocess.Popen(argv)
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda number, _frame: child.send_signal(number))
+    code = child.wait()
+    for path in (STATE / f"{pool}-{record['pid']}.json", *STATE.glob(f"{pool}-*.json")):
+        try:
+            if json.loads(path.read_text()).get("pid") == record["pid"]:
+                path.unlink()
+        except (OSError, ValueError):
+            pass
+    return code
+
+
+def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None) -> int | None:
+    marker = STATE / f"wait-{os.getpid()}.json"
+    write_json(marker, {**record, "pool": f"wait:{pool}"})
+    print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
+    deadline = time.time() + max_wait if max_wait else None
+    last_note = time.time()
+    try:
+        while deadline is None or time.time() < deadline:
+            time.sleep(5)
+            fd, reasons = admit(pool, record, cfg)
+            if fd is not None:
+                print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
+                return fd
+            if time.time() - last_note >= 60:
+                print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
+                last_note = time.time()
+        print(refusal(pool, reasons, record["command"], cfg), file=sys.stderr)
+        return None
+    finally:
+        marker.unlink(missing_ok=True)
+
+
+def wait_spawn(args: argparse.Namespace) -> int:
+    cfg = settings()
+    while not OFF.exists():
+        reasons = overloads(snapshot(), cfg, "spawn")
+        if not reasons:
+            return 0
+        time.sleep(10)
+    return 0
+
+
+def check_spawn(args: argparse.Namespace) -> int:
+    if args.on:
+        return subprocess.run(["hc", "exec", "--on", args.on, REMOTE_CHECK]).returncode
+    if OFF.exists():
+        return 0
+    cfg = settings()
+    reasons = overloads(snapshot(), cfg, "spawn")
+    if reasons:
+        print(refusal("spawn", reasons, "", cfg))
+        return REFUSED
+    return 0
+
+
+def job(args: argparse.Namespace) -> int:
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
+        sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
+    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, "--", *command]
+    if LINUX and shutil.which("systemd-run"):
+        unit = f"gate-job-{args.name}"
+        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
+                        "--slice=gate-background.slice", "-p", "CPUWeight=20", "-p", "IOWeight=20",
+                        "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
+                        "--", *inner], check=True)
+        print(f"Started {unit} in gate-background.slice (low CPU weight). It waits for the background slot.\n"
+              f"Follow:  journalctl --user -u {unit} -f\nStop:    systemctl --user stop {unit}")
+        return 0
+    log = STATE / "jobs" / f"{args.name}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("ab") as stream:
+        process = subprocess.Popen(["nice", "-n", "10", *inner], stdout=stream, stderr=stream,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+    print(f"Started job {args.name} (pid {process.pid}) at low priority. It waits for the background slot.\n"
+          f"Follow:  tail -f {log}\nStop:    kill {process.pid}")
+    return 0
+
+
+def status(args: argparse.Namespace) -> int:
+    cfg = settings()
+    snap = snapshot()
+    held = leases()
+    if args.json:
+        print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
+                          "overloaded": overloads(snap, cfg, "heavy")}, indent=2))
+        return 0
+    print(describe(snap) + ".")
+    if OFF.exists():
+        print(f"Gate is OFF: {OFF.read_text().strip() or 'no reason given'}  (turn on: gate on)")
+    reasons = overloads(snap, cfg, "heavy")
+    print("Overloaded: " + "; ".join(reasons) if reasons else "Room for new work.")
+    used = {pool: len([l for l in held if l["pool"] == pool]) for pool in ("heavy", "job")}
+    print(f"Heavy slots {used['heavy']}/{cfg['heavy_slots']}, background slots {used['job']}/{cfg['job_slots']}.")
+    if held:
+        print("Leases (slot, terminal, name, age, command):")
+        print("\n".join(holder_lines(held)))
+    return 0
+
+
+def switch(args: argparse.Namespace) -> int:
+    if args.action == "off":
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        OFF.write_text(f"{' '.join(args.reason) or 'no reason given'} ({time.strftime('%Y-%m-%d %H:%M')})\n")
+        print(f"Gate is off on {HOST}. Heavy work runs unchecked until `gate on`.")
+    else:
+        OFF.unlink(missing_ok=True)
+        print(f"Gate is on on {HOST}.")
+    return 0
+
+
+# ---------------------------------------------------------------- install
+
+INSTALLED = HOME / ".local/share/herdr-tools/resource-gate.py"
+LINK = HOME / ".local/bin/gate"
+BACKUP = ".before-resource-gate"
+UNDO = HOME / ".local/share/herdr-tools/resource-gate-undo.md"
+UNDO_TEXT = """# Undo the resource gate
+
+Turn it off on this host without uninstalling (hooks and `gate run` then pass everything through):
+
+```sh
+gate off "reason"     # gate on   to restore
+```
+
+Remove it: this deletes the hook entries it added to every Claude and Codex config and the `gate` command.
+
+```sh
+gate uninstall
+```
+
+Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
+Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
+"""
+
+
+def config_dirs() -> tuple[list[Path], list[Path]]:
+    """Every Claude and Codex config directory on this account, including ai-accounts profiles."""
+    claude, codex = [HOME / ".claude"], [HOME / ".codex"]
+    for profile in (HOME / ".config/ai-accounts/profiles").glob("*.json"):
+        try:
+            data = json.loads(profile.read_text())
+        except (OSError, ValueError):
+            continue
+        for key, bucket in (("claude", claude), ("codex", codex)):
+            value = data.get(key)
+            if isinstance(value, str) and value.startswith("/") and Path(value).is_dir():
+                bucket.append(Path(value))
+    return list(dict.fromkeys(claude)), list(dict.fromkeys(codex))
+
+
+HOOK = HOME / ".local/share/herdr-tools/resource-gate-hook"
+
+
+def hook_script(command: str) -> str:
+    """Skip Python for any command that names no heavy tool; Python startup is most of the hook's cost."""
+    keywords = sorted({*TOOLS, *PACKAGE_MANAGERS, *RUNNERS, "train", "systemd-run", "hc", "worktree"})
+    pattern = "|".join(f"*{word}*" for word in keywords)
+    return (f"#!/bin/sh\ninput=$(cat)\ncase $input in\n  {pattern}) ;;\n  *) exit 0 ;;\nesac\n"
+            f"printf '%s' \"$input\" | exec {command}\n")
+
+
+def hook_command() -> str:
+    return shlex.quote(str(HOOK))
+
+
+def edit_hooks(path: Path, add: bool) -> bool:
+    data = json.loads(path.read_text()) if path.is_file() else {}
+    entries = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    kept = [e for e in entries if not any("resource-gate" in h.get("command", "") for h in e.get("hooks", []))]
+    if add:
+        kept.append({"matcher": "Bash", "hooks": [{"type": "command", "command": hook_command(), "timeout": 30}]})
+    if kept == entries:
+        return False
+    data["hooks"]["PreToolUse"] = kept
+    if not kept:
+        del data["hooks"]["PreToolUse"]
+    if path.is_file() and not path.with_name(path.name + BACKUP).exists():
+        shutil.copy2(path, path.with_name(path.name + BACKUP))
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, staged = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    with os.fdopen(fd, "w") as stream:
+        stream.write(json.dumps(data, indent=2) + "\n")
+    os.chmod(staged, mode)
+    os.replace(staged, path)
+    return True
+
+
+def install(args: argparse.Namespace) -> int:
+    INSTALLED.parent.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).resolve()
+    if source != INSTALLED.resolve():
+        shutil.copy2(source, INSTALLED)
+        INSTALLED.chmod(0o755)
+    LINK.parent.mkdir(parents=True, exist_ok=True)
+    wrapper = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(INSTALLED))} "$@"\n'
+    if not LINK.is_file() or LINK.read_text() != wrapper:
+        LINK.write_text(wrapper)
+        LINK.chmod(0o755)
+    HOOK.write_text(hook_script(f"{shlex.quote(sys.executable)} {shlex.quote(str(INSTALLED))} hook"))
+    HOOK.chmod(0o755)
+    UNDO.write_text(UNDO_TEXT)
+    claude, codex = config_dirs()
+    changed = [str(d / "settings.json") for d in claude if d.is_dir() and edit_hooks(d / "settings.json", True)]
+    changed += [str(d / "hooks.json") for d in codex if d.is_dir() and edit_hooks(d / "hooks.json", True)]
+    print(json.dumps({"installed": str(INSTALLED), "command": str(LINK), "changed": changed, "undo": str(UNDO)}))
+    return 0
+
+
+def uninstall(args: argparse.Namespace) -> int:
+    claude, codex = config_dirs()
+    changed = [str(d / "settings.json") for d in claude if (d / "settings.json").is_file() and edit_hooks(d / "settings.json", False)]
+    changed += [str(d / "hooks.json") for d in codex if (d / "hooks.json").is_file() and edit_hooks(d / "hooks.json", False)]
+    LINK.unlink(missing_ok=True)
+    print(json.dumps({"removed_hooks_from": changed, "kept": [str(INSTALLED), str(UNDO)]}))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="gate", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="action", required=True)
+    p = sub.add_parser("run")
+    p.add_argument("--wait", action="store_true")
+    p.add_argument("--max-wait", type=float)
+    p.add_argument("--name")
+    p.add_argument("--pool", choices=["heavy", "narrow", "job"])
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p.set_defaults(func=run)
+    p = sub.add_parser("job")
+    p.add_argument("name")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p.set_defaults(func=job)
+    p = sub.add_parser("check")
+    p.add_argument("what", choices=["spawn"])
+    p.add_argument("--on")
+    p.set_defaults(func=check_spawn)
+    p = sub.add_parser("wait")
+    p.add_argument("what", choices=["spawn"])
+    p.set_defaults(func=wait_spawn)
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=status)
+    for name in ("off", "on"):
+        p = sub.add_parser(name)
+        p.add_argument("reason", nargs="*")
+        p.set_defaults(func=switch)
+    for name, func in (("install", install), ("uninstall", uninstall)):
+        sub.add_parser(name).set_defaults(func=func)
+    if sys.argv[1:2] == ["hook"]:
+        try:
+            return hook()
+        except Exception as exc:  # A broken gate must never block the agent's shell.
+            print(f"gate hook error (allowed): {exc}", file=sys.stderr)
+            return 0
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

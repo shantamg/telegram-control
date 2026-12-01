@@ -176,6 +176,9 @@ def install(home: Path) -> dict:
             staged_link.symlink_to(ROOT, target_is_directory=True)
             os.replace(staged_link, app)
 
+    subprocess.run([sys.executable, str(ROOT / "deploy/resource-gate.py"), "install"],
+                   env={**os.environ, "HOME": str(home)}, stdout=subprocess.DEVNULL, check=True)
+
     settings = managed_handler_config(bridge, deploy)
     stable_handler = app / "on_message.py"
     if settings is not None and settings["handler_path"] != str(stable_handler):
@@ -229,7 +232,7 @@ def check(host: Path) -> dict:
     local_bin = host / ".local/bin"
     tools = {
         name: (local_bin / name).is_file() and os.access(local_bin / name, os.X_OK)
-        for name in ("hc", *SESSION_COMMANDS, "herdr-telegram", "codex")
+        for name in ("hc", *SESSION_COMMANDS, "herdr-telegram", "codex", "gate")
     }
     app = deploy / "app"
     info = {"checkout": str(app.resolve()), "tools": tools}
