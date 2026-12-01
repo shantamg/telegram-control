@@ -2586,3 +2586,33 @@ the Mac and on mmc-bot, lovely-bot and slam-bot against a sandboxed state
 directory: refusal with holders, `--wait` proceeding once a slot frees, a
 killed holder's lease reclaimed, kill switch, light commands never blocked,
 and a real `claude -p` run following the deny message to `gate run`.
+
+## Re-approving pstack's Codex hooks after plugin updates
+
+Codex pins a plugin hook's approval to two hashes in `config.toml` under
+`[hooks.state."<plugin>:hooks/hooks.json:<event>:<group>:<handler>"]`:
+`trusted_hash`, sorted compact JSON of the normalized declaration, and
+`trusted_content_hash`, a fingerprint of the whole plugin bundle (ports of
+`hook_hash` in `codex-rs/hooks/src/engine/discovery.rs` and
+`plugin_content_hash` in `plugin_fingerprint.rs`). Codex updates plugins
+itself, so every pstack release made each Codex home show "Hooks need review"
+again at the next start.
+
+`deploy/codex-plugin-trust.py` runs from `deploy/codex-herdr` before every
+Codex start, for whatever `CODEX_HOME` the launch uses (Herdr, ai-accounts
+profiles and plain `codex` all go through that wrapper). It rewrites the trust
+section only for plugins in `ALLOWED` (`pstack@open-pstack`), only for handler
+shapes it models, and never for a hook whose record says `enabled = false`.
+The write is atomic, skipped if `config.toml` changed while computing, and the
+first one copies `config.toml` to `config.toml.before-plugin-hook-trust`. A
+hash computed wrongly trusts nothing: Codex compares it with its own and shows
+its review screen. Any error leaves the approvals unchanged. It costs about
+100 ms per launch.
+
+Verified on the Mac: both hashes equal a record Codex wrote when Shantam
+approved pstack 1.22.0 by hand. A fresh default-home start went straight to
+the prompt after the refresh. In the Lovely home, a simulated update (a stale
+content hash) brought back the review screen, and after the refresh the next
+start had none. Not verified: whether the one launch during which Codex
+itself downloads a new pstack version still shows the review before this
+runs again.
