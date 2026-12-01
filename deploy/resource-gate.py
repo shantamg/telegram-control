@@ -43,7 +43,6 @@ POOLS = {
     "narrow": {"slots": None, "cpu": True},
     "job": {"slots": "job_slots", "cpu": False},
     "spawn": {"slots": None, "cpu": True},
-    "disk": {"slots": None, "cpu": False},
 }
 DEFAULTS = {
     "heavy_slots": 1 if CPUS <= 2 else 2,
@@ -290,7 +289,15 @@ PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
 HEAVY_SCRIPT = re.compile(r"(test|build|check|typecheck|type-check|tsc|lint|e2e|verify|ci)([:_-].*)?$")
 INSTALL = {"install", "i", "ci", "add"}
 RUNNERS = {"npx", "bunx", "pnpx"}
-PREFIXES = {"env", "time", "nice", "nohup", "setsid", "exec", "command", "caffeinate", "stdbuf", "ionice", "heavy.sh"}
+# Prefix commands that run the rest of the line, with the options that take a value.
+PREFIXES = {
+    "env": {"-u", "-C", "-S", "--unset", "--chdir"}, "time": set(), "nice": {"-n", "--adjustment"},
+    "nohup": set(), "setsid": set(), "exec": {"-a"}, "command": set(), "caffeinate": {"-t", "-w"},
+    "stdbuf": {"-i", "-o", "-e"}, "ionice": {"-c", "-n", "-p"}, "heavy.sh": set(),
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k"},
+    "flock": {"-w", "-E", "--timeout", "--conflict-exit-code"},
+}
+SUBSTITUTION = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 TEST_FILE = re.compile(r"(\.(test|spec)\.[cm]?[jt]sx?$|__tests__/|(^|/)test_[^/]*\.py$|_test\.py$|\.py::)")
 OPERATORS = {"&&", "||", ";", "|", "&", ";;", "|&", "(", ")"}
 GATE_WORDS = {"gate", "resource-gate.py"}
@@ -303,9 +310,9 @@ def words(segment: str) -> list[str]:
         return segment.split()
 
 
-def skip_flags(argv: list[str]) -> list[str]:
+def skip_flags(argv: list[str], takes_value: set[str] = frozenset()) -> list[str]:
     while argv and argv[0].startswith("-"):
-        argv = argv[1:]
+        argv = argv[2:] if argv[0] in takes_value else argv[1:]
     return argv
 
 
@@ -315,13 +322,11 @@ def strip_prefixes(argv: list[str]) -> list[str]:
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
             argv = argv[1:]
         elif head in PREFIXES:
-            argv = argv[1:]
-        elif head in ("timeout", "gtimeout"):
-            argv = skip_flags(argv[1:])[1:]
+            argv = skip_flags(argv[1:], PREFIXES[head])
+            if head in ("timeout", "gtimeout", "flock"):
+                argv = argv[1:]
         elif re.fullmatch(r"python3?(\.\d+)?", head) and argv[1:2] == ["-m"]:
             argv = argv[2:]
-        elif head == "flock":
-            argv = skip_flags(argv[1:])[1:]
         elif head in RUNNERS:
             argv = skip_flags(argv[1:])
         elif head in PACKAGE_MANAGERS and argv[1:2] in (["exec"], ["dlx"]):
@@ -342,7 +347,8 @@ def classify_argv(argv: list[str]) -> str | None:
         return "gated"
     if head in ("sh", "bash", "zsh"):
         flag = next((i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), None)
-        return classify(rest[flag + 1]) if flag is not None and flag + 1 < len(rest) else None
+        script = [a for a in rest[flag + 1:] if a != "--"][:1] if flag is not None else []
+        return classify(script[0]) if script else None
     if head == "systemd-run":
         return "job"
     if head == "git" and "worktree" in rest and rest[rest.index("worktree") + 1:][:1] == ["add"]:
@@ -376,6 +382,7 @@ def classify_argv(argv: list[str]) -> str | None:
 def classify_hc(rest: list[str]) -> str | None:
     """`hc run TEMPLATE` starts an agent; `hc run|exec CMD` runs CMD in another terminal or host."""
     value_options = {"--on", "--name", "--cwd", "--label", "--env", "-e", "--space", "--tab"}
+    rest = [part for arg in rest for part in (arg.split("=", 1) if arg.startswith("--") and "=" in arg else [arg])]
     positional, skip = [], False
     for arg in rest[1:]:
         if skip:
@@ -421,7 +428,8 @@ def segments(command: str) -> list[list[str]]:
 def classify(command: str) -> str | None:
     rank = {None: 0, "gated": 1, "narrow": 2, "heavy": 3, "disk": 3, "remote-heavy": 4, "job": 4, "spawn": 5}
     worst = None
-    for argv in segments(command):
+    inner = [a or b for a, b in SUBSTITUTION.findall(command)]
+    for argv in [*segments(command), *(part for text in inner for part in segments(text))]:
         kind = classify_argv(argv)
         if rank[kind] > rank[worst]:
             worst = kind
@@ -430,7 +438,12 @@ def classify(command: str) -> str | None:
 
 def target_host(command: str) -> str | None:
     argv = words(command)
-    return argv[argv.index("--on") + 1] if "--on" in argv[:-1] else None
+    for index, arg in enumerate(argv):
+        if arg.startswith("--on="):
+            return arg[5:]
+        if arg == "--on" and index + 1 < len(argv):
+            return argv[index + 1]
+    return None
 
 
 # ---------------------------------------------------------------- hook
@@ -705,7 +718,8 @@ def hook_command() -> str:
 def edit_hooks(path: Path, add: bool) -> bool:
     path = path.resolve()
     data = json.loads(path.read_text()) if path.is_file() else {}
-    entries = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    data["hooks"] = data.get("hooks") or {}
+    entries = data["hooks"].get("PreToolUse") or []
     kept = [e for e in entries if not any("resource-gate" in h.get("command", "") for h in e.get("hooks", []))]
     if add:
         kept.append({"matcher": "Bash", "hooks": [{"type": "command", "command": hook_command(), "timeout": 30}]})

@@ -49,6 +49,13 @@ class ClassifyTest(unittest.TestCase):
             "git -C repo worktree add ../wt -b feat": "disk",
             "git worktree list": None,
             "# run the suite\nnpm test": "heavy",
+            "nice -n 10 npm test": "heavy",
+            "env -u CI npx jest": "heavy",
+            "flock -w 10 /tmp/heavy.lock pnpm build": "heavy",
+            "echo $(npx tsc --noEmit)": "heavy",
+            "out=`npm run build`": "heavy",
+            "sh -c -- 'npm test'": "heavy",
+            "hc run --bg --on=mmc-bot claude 'task'": "spawn",
             "echo ok\n  npx tsc  # typecheck": "heavy",
             "~/akasha/transcripts-local/2026-12-01/eldon-hannah-shantam/heavy.sh npx jest": "heavy",
             "flock ~/.local/state/lovely/heavy.lock pnpm build": "heavy",
@@ -181,6 +188,19 @@ class GateProcessTest(unittest.TestCase):
         reason = self.hook("systemd-run --user ./launch_full.sh")["permissionDecisionReason"]
         self.assertIn("gate job <short-name> '<job command>'", reason)
         self.assertNotIn("gate job <short-name> 'systemd-run", reason)
+
+    def test_install_tolerates_null_hooks_and_keeps_other_hooks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(json.dumps({"hooks": None, "model": "x"}))
+            self.assertTrue(gate.edit_hooks(path, True))
+            other = {"matcher": "Write", "hooks": [{"type": "command", "command": "other-hook"}]}
+            data = json.loads(path.read_text())
+            data["hooks"]["PreToolUse"].insert(0, other)
+            path.write_text(json.dumps(data))
+            self.assertTrue(gate.edit_hooks(path, False))
+            self.assertEqual(json.loads(path.read_text())["hooks"]["PreToolUse"], [other])
+            self.assertEqual(json.loads(path.read_text())["model"], "x")
 
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
