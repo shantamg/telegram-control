@@ -613,9 +613,15 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
     deadline = time.time() + max_wait if max_wait else None
     last_note = time.time()
+    loaded = installed_version()
     try:
         while deadline is None or time.time() < deadline:
             time.sleep(5)
+            if loaded and installed_version() != loaded:
+                # A gate update while queued: continue on the installed code, as the same waiter.
+                print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
+                marker.unlink(missing_ok=True)
+                os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             fd, reasons = admit(pool, record, cfg)
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
@@ -627,6 +633,17 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
         return None
     finally:
         marker.unlink(missing_ok=True)
+
+
+def installed_version() -> tuple[int, int] | None:
+    """Identity of the installed gate, when this process runs that file; None otherwise (tests, checkouts)."""
+    try:
+        if Path(__file__).resolve() != INSTALLED.resolve():
+            return None
+        info = INSTALLED.stat()
+        return info.st_mtime_ns, info.st_size
+    except OSError:
+        return None
 
 
 def wait_spawn(args: argparse.Namespace) -> int:

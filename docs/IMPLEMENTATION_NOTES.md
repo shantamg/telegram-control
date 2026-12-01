@@ -2642,3 +2642,11 @@ p50 1.08 and p90 1.62, app pressure 16%.
 The classifier also drops heredoc bodies before reading commands and
 substitutions: an edit script whose heredoc mentioned `systemd-run` was
 denied as a background job.
+
+A process waiting in `gate run --wait` keeps the code it loaded. After this
+change was installed, runs queued before it were admitted on the old code and
+ran in `app.slice` (on mmc-bot one held a slot for 20 minutes with agents'
+CPU pressure at 72%). A waiter that runs the installed file now checks that
+file's mtime and size every poll. If they change, it re-executes the installed
+gate with the same arguments before taking a slot. A run that is already
+executing is not moved.
