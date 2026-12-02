@@ -3,6 +3,7 @@
 import fcntl
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,35 +19,34 @@ def git(checkout, *args, timeout=30):
 
 def hold_reason(deploy):
     """Return why updates are held on this host, or None when they are not."""
-    hold = deploy / ".hold-updates"
-    if not os.path.lexists(hold):
-        return None
     try:
-        with hold.open("rb") as stream:
-            text = stream.read(1024).decode("utf-8", "replace")
-    except OSError as exc:
-        # The file only stops updates, so a hold that cannot be read still holds.
-        return f"could not read it ({exc})"
+        fd = os.open(deploy / ".hold-updates", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        # The file only stops updates, so anything odd at that path still holds.
+        return "the hold file is not a readable regular file"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "the hold file is not a readable regular file"
+        text = os.read(fd, 1024).decode("utf-8", "replace")
+    except OSError:
+        return "the hold file is not a readable regular file"
+    finally:
+        os.close(fd)
     return (text.splitlines() or [""])[0].strip() or "no reason given"
 
 
 def refresh(deploy):
-    reason = hold_reason(deploy)
-    if reason is not None:
-        # A hold leaves this host as it is: no check, no install and no queued receiver reload.
-        notice = deploy / ".hold-notice"
-        try:
-            if notice.exists() and 0 <= time.time() - notice.stat().st_mtime < 300:
-                return
-            notice.touch()
-        except OSError:
-            pass
-        print(f"Herdr updates are on hold on this host ({deploy / '.hold-updates'}): {reason}. "
-              "Remove the file to resume.", file=sys.stderr)
-        return
     app = deploy / "app"
     with (deploy / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # Checked under the lock: once `herdr-host.py hold` returns, no update can start.
+        reason = hold_reason(deploy)
+        if reason is not None:
+            print(f"Herdr updates are on hold on this host ({deploy / '.hold-updates'}): {reason}. "
+                  "Remove the file to resume.", file=sys.stderr)
+            return
         checked = deploy / ".last-update-check"
         restart = deploy / ".receiver-reload-pending"
         if checked.exists() and not restart.exists() and 0 <= time.time() - checked.stat().st_mtime < 300:

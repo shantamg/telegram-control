@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPER_MARKERS = (
@@ -283,43 +287,80 @@ def check(host: Path) -> dict:
 
 
 HOLD_FILE = ".hold-updates"
+LOCK_TIMEOUT = 300
+
+
+def hold_reason(deploy: Path) -> str | None:
+    """Return why updates are held on this host, or None. Matches herdr-run.py."""
+    try:
+        fd = os.open(deploy / HOLD_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "the hold file is not a readable regular file"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "the hold file is not a readable regular file"
+        text = os.read(fd, 1024).decode("utf-8", "replace")
+    except OSError:
+        return "the hold file is not a readable regular file"
+    finally:
+        os.close(fd)
+    return (text.splitlines() or [""])[0].strip() or "no reason given"
+
+
+@contextlib.contextmanager
+def update_lock(deploy: Path):
+    """Wait for any launcher update in progress, then keep new ones out."""
+    deploy.mkdir(parents=True, exist_ok=True)
+    with (deploy / ".update.lock").open("a") as lock:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("An update is still running on this host. "
+                                     "Nothing was changed. Try again in a few minutes.")
+                time.sleep(0.2)
+        yield
 
 
 def hold_status(home: Path) -> dict:
     """Show the installed release and whether this host's updates are on hold."""
     _, deploy, _ = base_paths(home)
-    app, hold = deploy / "app", deploy / HOLD_FILE
-    revision = subprocess.run(["git", "-C", str(app), "rev-parse", "HEAD"],
+    release_path = (deploy / "app").resolve()
+    revision = subprocess.run(["git", "-C", str(release_path), "rev-parse", "HEAD"],
                               capture_output=True, text=True, check=False)
+    reason = hold_reason(deploy)
     info = {
-        "release": str(app.resolve()),
+        "release": str(release_path),
         "revision": revision.stdout.strip() if revision.returncode == 0 else None,
-        "held": os.path.lexists(hold),
-        "hold_file": str(hold),
+        "held": reason is not None,
+        "hold_file": str(deploy / HOLD_FILE),
         "receiver_reload_pending": (deploy / ".receiver-reload-pending").exists(),
     }
-    if info["held"]:
-        # Match the launcher: an unreadable hold still holds.
-        try:
-            with hold.open("rb") as stream:
-                text = stream.read(1024).decode("utf-8", "replace")
-            info["reason"] = (text.splitlines() or [""])[0].strip() or "no reason given"
-        except OSError as exc:
-            info["reason"] = f"could not read it ({exc})"
+    if reason is not None:
+        info["reason"] = reason
+        info["note"] = ("A receiver restart submitted before the hold still runs "
+                        "when its work drains.")
     return info
 
 
 def hold(home: Path, reason: str) -> dict:
     _, deploy, _ = base_paths(home)
-    write_file(deploy / HOLD_FILE, (reason.strip() + "\n").encode(), 0o644)
+    with update_lock(deploy):
+        write_file(deploy / HOLD_FILE, (reason.strip() + "\n").encode(), 0o644)
     return hold_status(home)
 
 
 def release(home: Path) -> dict:
     _, deploy, _ = base_paths(home)
-    # Clearing the check time makes the next launcher use fetch main right away.
-    for name in (HOLD_FILE, ".last-update-check", ".hold-notice"):
-        (deploy / name).unlink(missing_ok=True)
+    with update_lock(deploy):
+        # Clearing the check time makes the next launcher use fetch main right away.
+        for name in (HOLD_FILE, ".last-update-check"):
+            (deploy / name).unlink(missing_ok=True)
     return hold_status(home)
 
 

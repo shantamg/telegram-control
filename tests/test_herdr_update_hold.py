@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -7,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -22,6 +24,8 @@ def load(name, filename):
 
 
 herdr_run = load("herdr_run", "herdr-run.py")
+herdr_host = load("herdr_host_hold", "herdr-host.py")
+GENERIC = "the hold file is not a readable regular file"
 OLD, NEW = "a" * 40, "b" * 40
 
 
@@ -72,26 +76,67 @@ class UpdateHoldTest(unittest.TestCase):
             "canary is slam-bot. Remove the file to resume.\n"
         ))
 
-    def test_hold_notice_is_rate_limited(self):
+    def test_hold_notice_prints_on_every_use(self):
         self.hold("")
-        self.assertIn(": no reason given. Remove", self.refresh()[2])
-        self.assertEqual(self.refresh()[2], "")
-        os.utime(self.deploy / ".hold-notice", (0, 0))
-        self.assertIn("on hold", self.refresh()[2])
+        for _ in range(2):
+            self.assertIn(": no reason given. Remove", self.refresh()[2])
+        self.assertEqual(sorted(p.name for p in self.deploy.iterdir() if p.name.startswith(".")),
+                         [".hold-updates", ".update.lock"])
 
-    def test_unreadable_hold_still_holds(self):
-        (self.deploy / ".hold-updates").mkdir()
+    def assert_held_generically(self):
         git, run, stderr = self.refresh()
         git.assert_not_called()
         run.assert_not_called()
-        self.assertIn("could not read it", stderr)
-        (self.deploy / ".hold-updates").rmdir()
-        self.hold("reason")
-        os.utime(self.deploy / ".hold-notice", (0, 0))
-        with patch.object(Path, "open", side_effect=PermissionError("denied")):
-            git, run, stderr = self.refresh()
+        self.assertIn(f": {GENERIC}. Remove", stderr)
+        return stderr
+
+    def test_directory_holds(self):
+        (self.deploy / ".hold-updates").mkdir()
+        self.assert_held_generically()
+
+    def test_fifo_holds_without_blocking(self):
+        os.mkfifo(self.deploy / ".hold-updates")
+        outcome = []
+        worker = threading.Thread(target=lambda: outcome.append(self.assert_held_generically()),
+                                  daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), "reading a FIFO hold file blocked")
+        self.assertEqual(len(outcome), 1)
+
+    def test_symlink_holds_without_echoing_its_target(self):
+        secret = self.deploy / "secret.txt"
+        secret.write_text("private token\n")
+        (self.deploy / ".hold-updates").symlink_to(secret)
+        self.assertNotIn("private token", self.assert_held_generically())
+        (self.deploy / ".hold-updates").unlink()
+        (self.deploy / ".hold-updates").symlink_to(self.deploy / "missing")
+        self.assert_held_generically()
+
+    def test_hold_set_while_launcher_waits_on_the_lock(self):
+        lock = (self.deploy / ".update.lock").open("a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        waiting = threading.Event()
+        real_flock = fcntl.flock
+
+        def flock(*args):
+            waiting.set()
+            return real_flock(*args)
+
+        result = []
+        with patch.object(herdr_run.fcntl, "flock", side_effect=flock):
+            worker = threading.Thread(target=lambda: result.append(self.refresh()), daemon=True)
+            worker.start()
+            self.assertTrue(waiting.wait(5))
+            self.assertTrue(worker.is_alive())
+            self.hold("set while a launcher waited")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            worker.join(5)
+        git, run, stderr = result[0]
         git.assert_not_called()
-        self.assertIn("could not read it (denied)", stderr)
+        run.assert_not_called()
+        self.assertIn("set while a launcher waited", stderr)
 
     def test_without_hold_updates_install_and_restart(self):
         self.restart.touch()
@@ -123,6 +168,46 @@ class UpdateHoldTest(unittest.TestCase):
 
 
 class HoldCommandTest(unittest.TestCase):
+    def home(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        home = Path(directory.name).resolve()
+        environment = patch.dict(os.environ, {"XDG_CONFIG_HOME": "", "XDG_DATA_HOME": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
+        deploy = home / ".local/share/telegram-control"
+        deploy.mkdir(parents=True)
+        return home, deploy
+
+    def test_hold_waits_for_an_update_in_progress(self):
+        home, deploy = self.home()
+        lock = (deploy / ".update.lock").open("a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with patch.object(herdr_host, "LOCK_TIMEOUT", 0.3):
+            with self.assertRaisesRegex(ValueError, "update is still running"):
+                herdr_host.hold(home, "too soon")
+            self.assertFalse((deploy / ".hold-updates").exists())
+            timer = threading.Timer(0.1, fcntl.flock, (lock, fcntl.LOCK_UN))
+            timer.start()
+            self.assertTrue(herdr_host.hold(home, "after the update")["held"])
+            timer.join()
+        with patch.object(herdr_host, "LOCK_TIMEOUT", 0.3):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "update is still running"):
+                herdr_host.release(home)
+            self.assertTrue((deploy / ".hold-updates").exists())
+
+    def test_status_reads_the_revision_from_the_resolved_release(self):
+        home, deploy = self.home()
+        (deploy / "app-first").mkdir()
+        (deploy / "app").symlink_to("app-first")
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, OLD + "\n"))
+        with patch.object(herdr_host.subprocess, "run", run):
+            status = herdr_host.hold_status(home)
+        self.assertEqual(run.call_args.args[0][2], str(deploy / "app-first"))
+        self.assertEqual((status["release"], status["revision"]), (str(deploy / "app-first"), OLD))
+
     def test_hold_release_and_status(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
@@ -152,7 +237,9 @@ class HoldCommandTest(unittest.TestCase):
             self.assertEqual((held["held"], held["reason"]), (True, "canary is slam-bot"))
             self.assertEqual((deploy / ".hold-updates").read_text(), "canary is slam-bot\n")
             self.assertEqual(herdr_run.hold_reason(deploy), "canary is slam-bot")
-            self.assertEqual(json.loads(host("hold-status").stdout)["reason"], "canary is slam-bot")
+            status = json.loads(host("hold-status").stdout)
+            self.assertEqual(status["reason"], "canary is slam-bot")
+            self.assertIn("submitted before the hold still runs", status["note"])
 
             (deploy / ".last-update-check").touch()
             self.assertFalse(json.loads(host("release").stdout)["held"])

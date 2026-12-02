@@ -170,10 +170,17 @@ one host at a time, put the other hosts on hold. A host is on hold while the
 file `~/.local/share/telegram-control/.hold-updates` exists. While it is on
 hold, launchers make no network call, install nothing and apply no receiver
 reload, including one that was already queued. They run the installed release
-as usual and print one line at most every five minutes, with the first line of
-the file as the reason. An empty or unreadable hold file still holds. A check
-that had already started when the hold was set still finishes. Only releases
-that include this switch honour the file.
+as usual and print one line on each use, with the first line of the file as
+the reason. An empty file still holds. So does anything at that path that is
+not a readable regular file, such as a symlink, a directory or a pipe. In
+those cases the line says so without echoing the content. Only releases that
+include this switch honour the file.
+
+`hold` waits for any update already running on the host, for up to five
+minutes, before it writes the file. Once `hold` returns, no update is in
+progress and none will start. A receiver restart that the launcher already
+submitted to the receiver's queue before the hold still runs when its work
+drains. The hold cannot see or cancel that request.
 
 ```sh
 host=~/.local/share/telegram-control/app/deploy/herdr-host.py
@@ -183,13 +190,13 @@ python3 $host release
 ```
 
 `hold-status` prints the installed release, its revision, whether the host is
-on hold and why, and whether a receiver reload is waiting. `release` deletes
+on hold and why, and whether a receiver reload is waiting to be submitted. `release` deletes
 the hold and the last check time, so the next launcher use updates at once.
 
 To stage a rollout:
 
-1. On every host except the canary, run `hold` with a reason and confirm the
-   hold with `hold-status`.
+1. Before merging, while no update is pending, run `hold` with a reason on
+   every host except the canary. Confirm each with `hold-status`.
 2. Merge the change into `main`.
 3. On the canary, run any Herdr command, such as `herdr-tree`, then
    `check --compare-branch main`. Exit code 0 means it took the new revision.
