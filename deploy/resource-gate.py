@@ -2,8 +2,9 @@
 """Admit heavy agent work only while this host has room, and say who holds it when it does not.
 
 gate status                     host numbers, slot holders, waiters
-gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
-gate job NAME CMD...            start a long background job in a low-priority slot
+gate run [--wait] [--mem 10G] CMD...   run CMD while holding a slot (one argument runs in a shell)
+gate job [--mem 10G] NAME CMD...       start a long background job in a low-priority slot
+gate mem-report                 memory peaks of gated runs (p50/p95/max per directory and command)
 gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
 gate off [REASON] | gate on     kill switch for this host
 gate hook                       Claude Code / Codex PreToolUse hook (reads the tool call on stdin)
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -31,6 +33,7 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resou
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "resource-gate"
 OFF = CONFIG / "off"
 REFUSED = 75
+MEM_KILLED = 76
 REMOTE_CHECK = "[ ! -x ~/.local/bin/gate ] || ~/.local/bin/gate check spawn"
 LINUX = sys.platform.startswith("linux")
 CPUS = os.cpu_count() or 1
@@ -52,16 +55,29 @@ DEFAULTS = {
     "min_mem_available_pct": 10.0,
     "max_disk_used_pct": 90.0,
     "long_hold_minutes": 30,
+    # Linux only. `mem_enforce` turns on MemoryMax for pools named here (and for --mem); off, runs are only observed.
+    "mem_enforce": False,
+    "mem": {"job": "8G", "admit_gb": {"heavy": 4, "job": 8}},
 }
 # Set on the command a slot holder starts, as "<pool>-<slot>:<holder pid>"; a nested gate inside it runs directly.
 NESTED = "GATE_LEASE"
 
 
+def merged(base: dict, over: dict) -> dict:
+    """`over` on top of `base`, merging nested dicts so a partial "mem" section keeps the other defaults."""
+    out = dict(base)
+    for key, value in over.items():
+        both = isinstance(base.get(key), dict) and isinstance(value, dict)
+        out[key] = merged(base[key], value) if both else value
+    return out
+
+
 def settings() -> dict:
     try:
-        return {**DEFAULTS, **json.loads((CONFIG / "config.json").read_text())}
+        data = json.loads((CONFIG / "config.json").read_text())
     except (OSError, ValueError):
-        return dict(DEFAULTS)
+        data = {}
+    return merged(DEFAULTS, data if isinstance(data, dict) else {})
 
 
 # ---------------------------------------------------------------- host numbers
@@ -81,11 +97,14 @@ def cpu_pressure() -> tuple[float, str] | None:
     return None
 
 
+MEMINFO = Path("/proc/meminfo")
+
+
 def memory() -> tuple[float, float]:
     """Available memory as (percent, GB)."""
     if LINUX:
         info = {}
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in MEMINFO.read_text().splitlines():
             key, value = line.split(":", 1)
             info[key] = int(value.split()[0])
         return 100 * info["MemAvailable"] / info["MemTotal"], info["MemAvailable"] / 2**20
@@ -107,7 +126,30 @@ def snapshot() -> dict:
     }
 
 
-def overloads(snap: dict, cfg: dict, pool: str) -> list[str]:
+def mem_size(text: str | int) -> int:
+    """Bytes in a size such as 8G, 1.5G, 512M or a plain byte count (binary units, as systemd reads them)."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)(?:i?B)?", str(text).strip(), re.IGNORECASE)
+    if not match:
+        raise ValueError(f"not a memory size: {text!r} (use e.g. 10G or 512M)")
+    return int(float(match.group(1)) * 1024 ** "_KMGT".index(match.group(2).upper() or "_"))
+
+
+def fmt_size(size: int) -> str:
+    if size < 2**30:
+        return f"{size / 2**20:.0f}M"
+    return f"{round(size / 2**30, 1):g}G"
+
+
+def reserve_gb(cfg: dict, pool: str, requested: int | None) -> tuple[float, str]:
+    """Free memory a new run of the pool needs before admission (Linux only), and where that number comes from."""
+    if not LINUX:
+        return 0.0, ""
+    if requested:
+        return requested / 2**30, "--mem"
+    return float(cfg["mem"].get("admit_gb", {}).get(pool) or 0), f"mem.admit_gb.{pool}"
+
+
+def overloads(snap: dict, cfg: dict, pool: str, requested: int | None = None) -> list[str]:
     reasons = []
     if POOLS[pool]["cpu"]:
         if snap["cpu_pressure_pct"] is not None:
@@ -117,6 +159,10 @@ def overloads(snap: dict, cfg: dict, pool: str) -> list[str]:
             reasons.append(f"load {snap['load1']} on {CPUS} CPUs (limit {cfg['load_per_cpu'] * CPUS:.0f})")
     if snap["mem_available_pct"] < cfg["min_mem_available_pct"]:
         reasons.append(f"memory {snap['mem_available_pct']:.0f}% available (limit {cfg['min_mem_available_pct']:.0f}%)")
+    reserve, source = reserve_gb(cfg, pool, requested)
+    if reserve and snap["mem_available_gb"] < reserve:
+        reasons.append(f"memory {snap['mem_available_gb']:.1f} GB available "
+                       f"(a new {pool} run reserves {reserve:g} GB, {source})")
     if snap["disk_used_pct"] >= cfg["max_disk_used_pct"]:
         reasons.append(f"disk {snap['disk_used_pct']:.0f}% used (limit {cfg['max_disk_used_pct']:.0f}%)")
     return reasons
@@ -157,6 +203,7 @@ def leases() -> list[dict]:
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
                 path.unlink()
+                (STATE / "scopes" / f"{lease['pid']}.json").unlink(missing_ok=True)
         except (OSError, ValueError, KeyError):
             pass
     return found
@@ -195,7 +242,7 @@ def take_slot(pool: str, slots: int, record: dict) -> int | None:
 
 def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Return (lock fd or -1 for slotless pools, refusal reasons)."""
-    reasons = overloads(snapshot(), cfg, pool)
+    reasons = overloads(snapshot(), cfg, pool, record.get("mem_request"))
     if reasons:
         return None, reasons
     key = POOLS[pool]["slots"]
@@ -267,13 +314,18 @@ def age(seconds: float) -> str:
 
 
 def holder_lines(held: list[dict], cfg: dict) -> list[str]:
+    """One line per lease; a memory column appears when any lease's scope reports memory.current."""
     now = time.time()
+    used = {lease["pid"]: lease_memory(lease) for lease in held}
+    shown = any(size is not None for size in used.values())
     lines = []
     for lease in sorted(held, key=lambda item: (item["pool"], item.get("slot") or 0, item["started"])):
         slot = f"{lease['pool']}-{lease['slot']}" if lease.get("slot") else lease["pool"]
         who = lease["terminal"] or f"pid {lease['pid']}"
         flag = "LONG" if is_long(lease, cfg) else ""
-        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}  {lease['command'][:70]}")
+        size = used[lease["pid"]]
+        mem = f" {fmt_size(size) if size is not None else '':>6}" if shown else ""
+        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}{mem}  {lease['command'][:70]}")
     return lines
 
 
@@ -622,7 +674,7 @@ def run(args: argparse.Namespace) -> int:
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = lease_record(pool, name, text)
+    record = {**lease_record(pool, name, text), "mem_request": args.mem}
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
@@ -640,11 +692,13 @@ def run(args: argparse.Namespace) -> int:
             return REFUSED
     marker.unlink(missing_ok=True)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
-    child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, lambda number, _frame: child.send_signal(number))
-    code = child.wait()
-    code = 128 - code if code < 0 else code
+    sidecar = STATE / "scopes" / f"{record['pid']}.json"
+    argv, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar)
+    started = time.time()
+    child = subprocess.Popen(argv, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
+    forward_signals(child)
+    code = shell_code(child.wait())
+    code = finish_run(record, text, sidecar, code, started, limit)
     for path in (STATE / f"{pool}-{record['pid']}.json", *STATE.glob(f"{pool}-*.json")):
         try:
             if json.loads(path.read_text()).get("pid") == record["pid"]:
@@ -659,14 +713,50 @@ SLICES = {"gate.slice": 20, "gate-background.slice": 10}
 SLICE_DIR = HOME / ".config/systemd/user"
 
 
-def low_priority(argv: list[str]) -> list[str]:
-    """On Linux, run argv in a transient scope under gate.slice (low CPU weight) when the user manager allows it."""
-    if not LINUX or not shutil.which("systemd-run") or not (SLICE_DIR / "gate.slice").is_file():
-        return argv
-    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=gate.slice"]
+def forward_signals(child: subprocess.Popen) -> None:
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda number, _frame: child.send_signal(number))
+
+
+def shell_code(code: int) -> int:
+    """A child killed by signal N reports 128+N, as a shell does."""
+    return 128 - code if code < 0 else code
+
+
+def scope_prefix(pool: str, limit: int | None, stop_on_oom: bool = True) -> list[str]:
+    """systemd-run arguments for a run's scope: jobs in gate-background.slice, the rest in gate.slice."""
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+             f"--slice={'gate-background.slice' if pool == 'job' else 'gate.slice'}"]
+    if limit:
+        scope += ["-p", f"MemoryMax={limit}", "-p", f"MemoryHigh={limit * 7 // 8}"]
+        scope += ["-p", "OOMPolicy=stop"] if stop_on_oom else []
+    return scope
+
+
+def scope_works(scope: list[str]) -> bool:
     probe = subprocess.run([*scope, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=10)
-    return [*scope, "--", *argv] if probe.returncode == 0 else argv
+    return probe.returncode == 0
+
+
+def low_priority(argv: list[str], pool: str, limit: int | None, sidecar: Path) -> tuple[list[str], int | None]:
+    """On Linux, run argv in a transient scope (low CPU weight, optional memory limit) when the user manager
+    allows it, under the gate's `inscope` wrapper, which records the scope's memory numbers in `sidecar`.
+    Returns the argv to start and the memory limit actually applied."""
+    if not LINUX or not shutil.which("systemd-run") or not (SLICE_DIR / "gate.slice").is_file():
+        return argv, None
+    # systemd before 253 has no OOMPolicy for scopes; the kernel still enforces MemoryMax without it.
+    tries = [(limit, True), (limit, False), (None, False)] if limit else [(None, False)]
+    for applied, stop_on_oom in tries:
+        scope = scope_prefix(pool, applied, stop_on_oom)
+        if scope_works(scope):
+            break
+    else:
+        return argv, None
+    if limit and not applied:
+        print(f"gate: could not apply the {fmt_size(limit)} memory limit on {HOST}; running without it.", file=sys.stderr)
+    wrapper = [sys.executable, str(Path(__file__).resolve()), "inscope", str(sidecar), "--"]
+    return [*scope, "--", *wrapper, *argv], applied
 
 
 def install_slices() -> list[str]:
@@ -684,6 +774,174 @@ def install_slices() -> list[str]:
     if written:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
     return written
+
+
+# ---------------------------------------------------------------- memory limits and peaks
+
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+MEM_LOG_MAX = 4 * 2**20
+
+
+def run_limit(cfg: dict, pool: str, requested: int | None) -> int | None:
+    """MemoryMax for this run's scope: --mem, else the pool's entry in "mem". None while mem_enforce is off."""
+    if not cfg.get("mem_enforce"):
+        return None
+    if requested:
+        return requested
+    value = cfg["mem"].get(pool)
+    if not value:
+        return None
+    try:
+        return mem_size(value)
+    except ValueError as exc:
+        print(f"gate: ignoring mem.{pool} in {CONFIG}/config.json: {exc}", file=sys.stderr)
+        return None
+
+
+def own_cgroup() -> Path | None:
+    """This process's cgroup v2 directory, when it has the memory controller."""
+    try:
+        lines = PROC_SELF_CGROUP.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith("0::"):
+            path = CGROUP_ROOT / line[3:].strip().lstrip("/")
+            return path if (path / "memory.current").is_file() else None
+    return None
+
+
+def cgroup_value(cgroup: Path, name: str) -> int | None:
+    try:
+        return int((cgroup / name).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def oom_kills(cgroup: Path) -> int:
+    try:
+        lines = (cgroup / "memory.events").read_text().splitlines()
+    except OSError:
+        return 0
+    counts = dict(line.split(None, 1) for line in lines if " " in line)
+    return int(counts.get("oom_kill", 0))
+
+
+def inscope(args: argparse.Namespace) -> int:
+    """Run the command inside its scope, then write the scope's memory peak and OOM kills to the sidecar.
+    It outlives the command, so the numbers are read before systemd removes the scope, also when a memory
+    limit stops the scope (that sends SIGTERM, which is forwarded, not fatal, here)."""
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    sidecar = Path(args.sidecar)
+    cgroup = own_cgroup()
+    write_json(sidecar, {"cgroup": str(cgroup) if cgroup else None})
+    try:
+        child = subprocess.Popen(command)
+    except OSError as exc:
+        print(f"gate: {exc}", file=sys.stderr)
+        return 127
+    forward_signals(child)
+    sampled = 0
+    while True:
+        try:
+            code = child.wait(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            sampled = max(sampled, (cgroup and cgroup_value(cgroup, "memory.current")) or 0)
+    if cgroup:
+        # memory.peak needs Linux 5.19; before that the sampled maximum of memory.current stands in.
+        peak = cgroup_value(cgroup, "memory.peak") or max(sampled, cgroup_value(cgroup, "memory.current") or 0)
+        write_json(sidecar, {"cgroup": str(cgroup), "peak_bytes": peak, "oom_kill": oom_kills(cgroup)})
+    return shell_code(code)
+
+
+def lease_memory(lease: dict) -> int | None:
+    """memory.current of the scope a lease's command runs in, when the gate's wrapper reported one."""
+    if not LINUX:
+        return None
+    try:
+        cgroup = json.loads((STATE / "scopes" / f"{lease['pid']}.json").read_text()).get("cgroup")
+    except (OSError, ValueError):
+        return None
+    return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
+
+
+def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None) -> int:
+    """Log the finished scope's memory peak and explain a memory kill. Returns the run's exit code."""
+    try:
+        result = json.loads(sidecar.read_text())
+        sidecar.unlink()
+    except (OSError, ValueError):
+        return code
+    if result.get("peak_bytes") is None:
+        return code
+    log_peak({"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
+              "cwd": record["cwd"], "command": record["command"], "peak_bytes": result["peak_bytes"],
+              "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
+              "oom_kill": result.get("oom_kill", 0)})
+    if not result.get("oom_kill"):
+        return code
+    peak = fmt_size(result["peak_bytes"])
+    if not limit:
+        print(f"gate: {text} lost a process to the out-of-memory killer (peak {peak}); the host ran out of memory.",
+              file=sys.stderr)
+        return code
+    more = f"{math.ceil(limit * 1.25 / 2**30)}G"
+    rerun = (f"gate job --mem {more} {record['name']} {shlex.quote(text)}" if record["pool"] == "job"
+             else f"gate run --mem {more} {shlex.quote(text)}")
+    print(f"gate: {text} was stopped at the {fmt_size(limit)} memory limit (peak {peak}). "
+          f"Rerun with `{rerun}` or a narrower command.", file=sys.stderr)
+    return MEM_KILLED
+
+
+def log_peak(entry: dict) -> None:
+    """Append one JSON line to memory.jsonl; past MEM_LOG_MAX bytes the older half is dropped."""
+    path = STATE / "memory.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.write(json.dumps(entry) + "\n")
+        stream.flush()
+        if stream.tell() > MEM_LOG_MAX:
+            stream.seek(0)
+            lines = stream.readlines()
+            stream.seek(0)
+            stream.truncate()
+            stream.writelines(lines[len(lines) // 2:])
+
+
+def percentile(ordered: list[int], share: float) -> int:
+    return ordered[max(0, math.ceil(share * len(ordered)) - 1)]
+
+
+def mem_report(args: argparse.Namespace) -> int:
+    groups: dict[tuple[str, str], list[dict]] = {}
+    try:
+        lines = (STATE / "memory.jsonl").read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry.get("peak_bytes"), int):
+            groups.setdefault((entry.get("cwd", ""), entry.get("command", "")), []).append(entry)
+    if not groups:
+        print(f"No memory peaks logged on {HOST} yet. Gated runs record one each on Linux, in {STATE}/memory.jsonl.")
+        return 0
+    rows = []
+    for (cwd, command), entries in groups.items():
+        peaks = sorted(entry["peak_bytes"] for entry in entries)
+        killed = sum(1 for entry in entries if entry.get("oom_kill"))
+        rows.append((percentile(peaks, 0.95), percentile(peaks, 0.5), peaks[-1], len(peaks), killed, cwd, command))
+    print(f"Memory peaks of gated runs on {HOST} (runs, p50, p95, max, directory, command):")
+    for p95, p50, top, count, killed, cwd, command in sorted(rows, reverse=True)[:args.top]:
+        note = f"  [{killed} OOM-killed]" if killed else ""
+        where = cwd.replace(str(HOME), "~", 1) if cwd.startswith(str(HOME)) else cwd
+        print(f"  {count:>5} {fmt_size(p50):>6} {fmt_size(p95):>6} {fmt_size(top):>6}  {where}  {command[:70]}{note}")
+    return 0
 
 
 def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None) -> int | None:
@@ -756,14 +1014,18 @@ def job(args: argparse.Namespace) -> int:
     if held_by_ancestor():
         argv = command_argv(command)
         os.execvp(argv[0], argv)
-    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, "--", *command]
+    mem = ["--mem", str(args.mem)] if args.mem else []
+    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, *mem,
+             "--", *command]
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
                         "--slice=gate-background.slice",
                         "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
                         "--", *inner], check=True)
-        print(f"Started {unit} in gate-background.slice (low CPU weight). It waits for the background slot.\n"
+        limit = run_limit(settings(), "job", args.mem)
+        cap = f", memory limit {fmt_size(limit)}" if limit else ""
+        print(f"Started {unit} in gate-background.slice (low CPU weight{cap}). It waits for the background slot.\n"
               f"Follow:  journalctl --user -u {unit} -f\nStop:    systemctl --user stop {unit}")
         return 0
     log = STATE / "jobs" / f"{args.name}.log"
@@ -782,7 +1044,8 @@ def status(args: argparse.Namespace) -> int:
     held = leases()
     if args.json:
         now = time.time()
-        held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg)} for lease in held]
+        held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg),
+                 "mem_bytes": lease_memory(lease)} for lease in held]
         print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
                           "overloaded": overloads(snap, cfg, "heavy")}, indent=2))
         return 0
@@ -834,6 +1097,12 @@ gate uninstall
 ```
 
 On Linux it also wrote `~/.config/systemd/user/gate.slice` and `gate-background.slice`, which give gated work a low CPU weight. `gate uninstall` leaves them; they do nothing when unused.
+
+Memory (Linux only; macOS ignores all of it), in `~/.config/resource-gate/config.json`:
+
+- `"mem_enforce": false` (the default) applies no memory limit anywhere. Set it back to false to stop the `gate job` limit (`mem.job`, default 8G, OOMPolicy=stop) and `--mem` limits; runs already started keep theirs.
+- `"mem": {"admit_gb": {"heavy": 0, "job": 0}}` turns off the free-memory reserve checked before admitting a run (defaults 4 and 8 GB).
+- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory, read by `gate mem-report`); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
 
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
 Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
@@ -933,9 +1202,11 @@ def main() -> int:
     p.add_argument("--max-wait", type=float)
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
+    p.add_argument("--mem", type=mem_size, help="memory limit for this run (e.g. 10G); also reserved at admission")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("job")
+    p.add_argument("--mem", type=mem_size, help="memory limit for this job (e.g. 10G); also reserved at admission")
     p.add_argument("name")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=job)
@@ -949,6 +1220,13 @@ def main() -> int:
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=status)
+    p = sub.add_parser("mem-report")
+    p.add_argument("--top", type=int, default=30)
+    p.set_defaults(func=mem_report)
+    p = sub.add_parser("inscope")  # internal: runs inside a gated scope, see low_priority
+    p.add_argument("sidecar")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p.set_defaults(func=inscope)
     for name in ("off", "on"):
         p = sub.add_parser(name)
         p.add_argument("reason", nargs="*")

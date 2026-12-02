@@ -2729,3 +2729,68 @@ A waiter touches its marker on every poll. Queue order skips any waiter whose
 marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
+
+## Gate memory: reserve, job limit and observed peaks (Linux)
+
+On 2026-12-02 mmc-bot (8 CPUs, 32 GB, no swap) was OOM-killed: a background
+`gate job` running Blender grew to 9.7 GB while four heavy slots (`npm test`,
+`tsc`, 1 to 3 GB per worker) ran. The gate checked memory only as a share at
+admission and counted slots, not memory. Everything below is Linux only; on
+macOS the gate behaves as before.
+
+Admission now also needs free memory per new run: `MemAvailable` from
+`/proc/meminfo` must be at least `mem.admit_gb.<pool>` (defaults `heavy` 4,
+`job` 8 GB; other pools 0), or the `--mem` size when one is given. The reason
+reads `memory 3.1 GB available (a new heavy run reserves 4 GB,
+mem.admit_gb.heavy)` in the usual refusal with holders and options. It is one
+more reason in `overloads`, so waiters keep waiting on it, the hook's advice
+and `gate status` report it, and the existing 10% check still applies.
+
+`gate run` now starts its command in the scope under a small wrapper
+(`resource-gate.py inscope SIDECAR -- CMD`). The wrapper writes the scope's
+cgroup path to `~/.local/state/resource-gate/scopes/<gate pid>.json`, runs the
+command, and after it exits writes `memory.peak` (or, on kernels before 5.19,
+the highest `memory.current` it sampled each second) and the `oom_kill` count
+from `memory.events`. The scope's cgroup is removed as soon as its last
+process exits, so these numbers can only be read from inside it. The gate
+appends `{ts, host, pool, terminal, cwd, command, peak_bytes, duration_s,
+exit, limit_bytes, oom_kill}` to `memory.jsonl` in the state directory
+(trimmed to its newer half past 4 MB). `gate mem-report` prints runs, p50,
+p95 and max peak per directory and command, highest p95 first. `gate status`
+adds each lease's `memory.current` as a column (and `mem_bytes` in `--json`).
+Heavy runs are only observed.
+
+`gate job` scopes can be limited: with `"mem_enforce": true` in
+`config.json`, the job's scope gets `MemoryMax=mem.job` (default 8G),
+`MemoryHigh` at 7/8 of that and `OOMPolicy=stop`. `mem_enforce` defaults to
+false and no host has it on. `--mem SIZE` on `gate run` or `gate job` sets the
+limit for that run (only while `mem_enforce` is on) and is always the
+admission reserve. If systemd refuses `OOMPolicy` for a scope (before v253),
+the limit applies without it; if it refuses the limit, the run goes ahead
+unlimited with a warning. When a run ends with `oom_kill > 0` under a limit,
+the gate prints this (with the `gate job --mem 10G NAME` form for jobs) and
+exits 76:
+
+```text
+gate: npm test was stopped at the 8G memory limit (peak 8G). Rerun with `gate run --mem 10G 'npm test'` or a narrower command.
+```
+
+The suggested size is the limit plus 25%, rounded up to whole GB. An OOM kill
+without a limit, from the host's OOM killer, is reported and keeps the
+command's exit code.
+
+The wrapper outlives the command so it can read the numbers: a scope stopped
+by `OOMPolicy=stop` sends SIGTERM to every process, and the wrapper forwards
+it instead of dying. Like `gate run` itself it forwards SIGINT, SIGTERM and
+SIGHUP to the command.
+
+A `gate job`'s command previously ran in a scope in `gate.slice`, because the
+inner `gate run` created its scope there; only the waiting gate process sat in
+`gate-background.slice`. Job scopes now go to `gate-background.slice`, where
+the docs above already placed them.
+
+Tested with fakes for `/proc/meminfo`, `/proc/self/cgroup`, the cgroup files
+and `systemd-run` (a recording stub and a shell script that runs the command
+after `--`), in `tests/test_resource_gate.py`. Not yet run on a Linux host:
+the real `memory.peak` path, `OOMPolicy` on the bots' systemd versions, and a
+real limit kill.
