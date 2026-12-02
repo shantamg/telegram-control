@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -213,6 +214,22 @@ class GateProcessTest(unittest.TestCase):
             process.communicate(timeout=60)
             self.assertEqual(process.returncode, 0)
         self.assertEqual(log.read_text().split(), ["older", "newer"])
+
+    def test_a_stopped_waiter_does_not_hold_the_line(self):
+        log = Path(self.directory.name) / "order"
+        holder = self.hold_slot("2")
+        stopped = self.waiter("stopped", log)
+        self.await_status("wait:heavy")
+        os.kill(stopped.pid, signal.SIGSTOP)
+        newer = self.waiter("newer", log)
+        try:
+            holder.wait()
+            newer.communicate(timeout=gate.STALE_WAIT_S + 30)
+            self.assertEqual((newer.returncode, log.read_text().split()), (0, ["newer"]))
+        finally:
+            os.kill(stopped.pid, signal.SIGCONT)
+            stopped.kill()
+            stopped.communicate()
 
     def test_waiter_keeps_its_place_across_a_gate_update(self):
         home = Path(self.directory.name) / "home"

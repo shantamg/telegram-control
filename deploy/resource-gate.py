@@ -212,9 +212,21 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     return fd, []
 
 
+STALE_WAIT_S = 30
+
+
+def polling(pid: int) -> bool:
+    """A waiter touches its marker every poll; one that stopped (suspended, hung) must not hold the line."""
+    try:
+        return time.time() - (STATE / f"wait-{pid}.json").stat().st_mtime < STALE_WAIT_S
+    except OSError:
+        return False
+
+
 def queue_reasons(pool: str, pid: int) -> list[str]:
     """Waiters are admitted oldest first, so a request is refused while anyone older waits for the pool."""
-    waiting = sorted((lease for lease in leases() if lease["pool"] == f"wait:{pool}"),
+    waiting = sorted((lease for lease in leases() if lease["pool"] == f"wait:{pool}"
+                      and (lease["pid"] == pid or polling(lease["pid"]))),
                      key=lambda lease: (lease["started"], lease["pid"]))
     pids = [lease["pid"] for lease in waiting]
     ahead = pids.index(pid) if pid in pids else len(pids)
@@ -689,6 +701,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
                 os.environ["GATE_WAIT_SINCE"] = repr(record["started"])
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
+            marker.touch()  # heartbeat: a stopped waiter stops touching and loses its place (queue_reasons)
             fd, reasons = admit(pool, record, cfg)
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)

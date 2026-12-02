@@ -2724,3 +2724,8 @@ marked `LONG` in `gate status` and in refusals, which name a long holder first
 in the `hc send` option. `gate status --json` adds `age_s` and `long` to each
 lease; no existing key changed. A timed-out waiter no longer lists its own
 marker among the holders, and ages under a minute print in seconds.
+
+A waiter touches its marker on every poll. Queue order skips any waiter whose
+marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
+hung loses its place instead of blocking everyone behind it. When it resumes,
+its next touch puts it back at its original position.
