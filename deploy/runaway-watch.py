@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Notice a process group that is eating this host's memory or disk, say who started it, and stop it
-before the host runs out (stopping only when enforcement is switched on).
+"""Notice a process group that is eating this host's memory or disk and say who started it. A memory runaway
+is stopped before the host runs out (only when enforcement is switched on); disk pressure is only reported.
 
 runaway-watch run [--config PATH]       the daemon (systemd: deploy/runaway-watch@.service)
 runaway-watch once [--config PATH]      one scan: print host signals and the unit table, act on nothing
@@ -9,7 +9,7 @@ runaway-watch check-config [PATH]       validate a config file and print the set
 Report-only by default: with `enforce_signals` and `enforce_hold` off it logs and messages what it WOULD
 do. Thresholds, stages and the reasoning behind them are in docs/runaway-watch.md.
 Inputs are /proc, /sys/fs/cgroup, the gate's state directory and this program's own config only; text read
-from agents, leases or logs is shown (redacted), never acted on.
+from agents or leases is shown (redacted), never acted on. Log files are named, never read.
 """
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ import shutil
 import signal
 import socket
 import stat as statmod
-import struct
 import subprocess
 import sys
 import tempfile
@@ -52,14 +51,15 @@ STAGE = {NOTICE: "NOTICE", WARN: "WARN", STOP: "STOP"}
 INF = float("inf")
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 CONFIG_MAX_BYTES = 64 * 1024
-POSTGRES_PORT = 5432  # always checked; postgres_ports only adds ports
-POSTGRES_CLIENTS = {"postgres", "postmaster", "psql", "pg_dump", "pg_dumpall", "pg_restore", "pgbench", "pg_basebackup"}
+LEASE_MAX_BYTES = 16 * 1024
+HOLD_MAX_BYTES = 4 * 1024
+OFFENDERS_MAX_BYTES = 256 * 1024
 
 # ---------------------------------------------------------------- config
 
 # name: (default, type, low, high). Lists hold strings (or ints for ports); bounds apply to their length.
 SCHEMA: dict[str, tuple] = {
-    "enforce_signals": (False, bool, None, None),   # SIGTERM/SIGKILL/SIGSTOP/SIGCONT for real
+    "enforce_signals": (False, bool, None, None),   # SIGTERM, then SIGKILL, to a memory runaway for real
     "enforce_hold": (False, bool, None, None),      # write the gate hold flag for real
     "coordinator": ("", str, 0, 64),                # hc terminal for escalations; "" = log only
     "hc_command": ("hc", str, 1, 200),
@@ -75,7 +75,7 @@ SCHEMA: dict[str, tuple] = {
     "fast_window_min": (5, float, 1, 30),
     "fast_slope_gb_min": (0.5, float, 0.05, 50),
     "fast_r2": (0.8, float, 0.5, 1),
-    "startup_grace_min": (10, float, 0, 120),       # a new unit's first minutes are startup, not growth
+    "startup_grace_min": (5, float, 0, 120),        # a new unit's first minutes are startup, not growth
     "runaway_size_pct": (15, float, 1, 90),
     "runaway_projection_min": (60, float, 5, 600),
     "notice_projection_min": (120, float, 10, 1440),
@@ -87,8 +87,7 @@ SCHEMA: dict[str, tuple] = {
     "thrash_skip_psi_full_avg10": (20, float, 5, 100),
     "max_cached_table_s": (300, float, 30, 3600),
     "disk_path": ("/", str, 1, 200),
-    "stop_disk_free_gb": (3, float, 0.5, 1000),
-    "resume_disk_free_gb": (5, float, 0.5, 1000),
+    "stop_disk_free_gb": (3, float, 0.5, 1000),     # below this: a STOP-level disk report and the gate hold
     "disk_writer_min_mb_s": (2, float, 0.1, 10000),
     "term_grace_s": (10, float, 1, 120),
     "min_stop_interval_s": (60, float, 10, 3600),
@@ -99,15 +98,13 @@ SCHEMA: dict[str, tuple] = {
     "repeat_factor": (0.5, float, 0.1, 1),
     "owner_idle_min": (10, float, 1, 1440),
     "message_repeat_min": (30, float, 1, 1440),
-    "log_tail_lines": (20, int, 0, 100),
     "protected": ([], list, 0, 100),
     "agent_names": (["claude", "codex"], list, 1, 20),
-    "postgres_ports": ([], list, 0, 10),            # extra ports; 5432 is always checked
     "du_dirs": ([], list, 0, 20),
     "du_interval_min": (10, float, 1, 1440),
 }
 DEFAULTS = {key: spec[0] for key, spec in SCHEMA.items()}
-# Never stopped or paused, whatever the config says. Matched against the command name and argv[0]/argv[1] basenames.
+# Never stopped, whatever the config says. Matched against the command name and argv[0]/argv[1] basenames.
 BUILTIN_PROTECTED = ["sshd", "sshd-session", "sshd:*", "tailscaled", "systemd", "systemd-*", "(sd-pam)", "journald",
                      "postgres", "postmaster", "postgres:*", "hc", "herdr", "herdr-*", "tmux", "tmux:*", "claude",
                      "codex", "gate", "resource-gate.py", "runaway-watch", "runaway-watch.py", "init", "dbus-daemon"]
@@ -137,24 +134,19 @@ def validate(raw: object) -> list[str]:
             if not isinstance(value, str) or not (low <= len(value) <= high) or "\0" in value:
                 problems.append(f"{key} must be a string of {low}..{high} characters")
         elif kind is list:
-            item = int if key == "postgres_ports" else str
             if not isinstance(value, list) or not (low <= len(value) <= high) or not all(
-                    isinstance(v, item) and not isinstance(v, bool) for v in value):
-                problems.append(f"{key} must be a list of {low}..{high} {item.__name__}s")
-            elif item is str and not all(0 < len(v) <= 200 for v in value):
+                    isinstance(v, str) for v in value):
+                problems.append(f"{key} must be a list of {low}..{high} strings")
+            elif not all(0 < len(v) <= 200 for v in value):
                 problems.append(f"{key} entries must be 1..200 characters")
     merged = {**DEFAULTS, **raw} if not problems else DEFAULTS
     if not problems:
         if merged["coordinator"] and not TERMINAL.fullmatch(merged["coordinator"]):
             problems.append("coordinator must be an hc terminal name (letters, digits, _ . : @ / -)")
-        if merged["resume_disk_free_gb"] < merged["stop_disk_free_gb"]:
-            problems.append("resume_disk_free_gb must be at least stop_disk_free_gb")
         if merged["light_tick_s"] > merged["full_tick_s"]:
             problems.append("light_tick_s must not exceed full_tick_s")
         if merged["warn_projection_min"] > merged["notice_projection_min"]:
             problems.append("warn_projection_min must not exceed notice_projection_min")
-        if not all(0 < p < 65536 for p in merged["postgres_ports"]):
-            problems.append("postgres_ports must be TCP ports")
     return problems
 
 
@@ -204,6 +196,42 @@ def load_config(path: Path) -> tuple[dict, list[str]]:
     return dict(DEFAULTS), problems
 
 
+def read_state_file(path: Path, limit: int) -> bytes | None:
+    """At most `limit` bytes of a regular file, opened without following a symlink or blocking (a FIFO or device
+    is refused, not waited on). None for anything else: missing, oversized, odd or unreadable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        if not statmod.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, limit + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return data if len(data) <= limit else None
+
+
+def read_state_json(path: Path, limit: int):
+    data = read_state_file(path, limit)
+    if data is None:
+        return None
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+
+
+def epoch(value) -> float | None:
+    """A JSON timestamp as a float, or None unless it is a finite number in a sane range (checked before float())."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 1e11:
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
 # ---------------------------------------------------------------- privacy
 
 SENSITIVE = r"[A-Za-z0-9_.-]*(?:token|secret|key|password|passwd|auth|credential|cookie|session)[A-Za-z0-9_.-]*"
@@ -222,7 +250,7 @@ REDACTIONS = [
 ]
 SENSITIVE_NAME = re.compile(r"(?i)token|secret|key|password|passwd|auth|credential|cookie|session")
 PASSWORD_SHORT_OPTION = {"mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump"}  # -pSECRET
-LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # candidates; _long_secret decides
 HEX = re.compile(r"[0-9a-fA-F]{32,}")
 
 
@@ -239,8 +267,18 @@ def _random_looking(text: str) -> bool:
     return upper and lower
 
 
+def _base64_with_separators(run: str) -> bool:
+    """36+ characters of base64 with '/' or '+' in it and no digits (a path starts with / or ~, or is one case)."""
+    core = run.strip("=")
+    return (len(run) >= 36 and ("+" in core or "/" in core) and not any(c.isdigit() for c in core)
+            and any(c.isupper() for c in core) and any(c.islower() for c in core)
+            and ("+" in core or not run.startswith(("/", "~"))))
+
+
 def _long_secret(match: re.Match) -> str:
     run = match.group(0)
+    if _base64_with_separators(run):
+        return "[REDACTED]"
     if "/" not in run:
         return "[REDACTED]" if _random_looking(run) else run
     parts = run.split("/")
@@ -281,11 +319,11 @@ def redact_argv(argv) -> str:
     return " ".join(out)
 
 
-CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def printable(text: str) -> str:
-    """No NULs or terminal control characters in anything handed to hc send."""
+    """No NULs or C0/C1 control characters (CSI is U+009B) in anything handed to hc send; newline and tab stay."""
     return CONTROL.sub("", text)
 
 
@@ -303,7 +341,8 @@ def terminal_from_environ(raw: bytes) -> str:
 
 class P:
     """One process as seen in one scan."""
-    __slots__ = ("pid", "ppid", "comm", "state", "cpu", "start", "uid", "rss", "cmdline", "cgroup", "terminal", "wbytes")
+    __slots__ = ("pid", "ppid", "comm", "state", "cpu", "start", "uid", "rss", "cmdline", "cgroup", "terminal", "wbytes",
+                 "inexact")  # inexact: argv boundaries are unknown (macOS ps), so only argv[0] may be shown
 
     def __init__(self, **fields):
         for name in self.__slots__:
@@ -320,8 +359,10 @@ class P:
         return names
 
     def command(self) -> str:
-        """The command line, already redacted."""
-        return redact_argv(self.cmdline) if self.cmdline else f"[{self.comm}]"
+        """The command line, redacted argument by argument; just the executable when argv boundaries are unknown."""
+        if not self.cmdline:
+            return f"[{self.comm}]"
+        return redact(os.path.basename(self.cmdline[0])) if self.inexact else redact_argv(self.cmdline)
 
 
 class Host:
@@ -341,7 +382,6 @@ class ProcFS:
     def __init__(self, proc: str | Path = "/proc", cgroup: str | Path = "/sys/fs/cgroup"):
         self.proc, self.cgroot = Path(proc), Path(cgroup)
         self.statvfs = os.statvfs
-        self.unix_peers = unix_peers
         self.cache: dict[tuple, tuple] = {}
 
     def _text(self, *parts) -> str:
@@ -435,38 +475,6 @@ class ProcFS:
                 continue
         return targets
 
-    def socket_inodes(self, pid: int) -> set[int]:
-        return {int(t[8:-1]) for t in self.fd_targets(pid) if t.startswith("socket:[") and t.endswith("]")}
-
-    def tcp_inodes(self, pid: int, ports: set[int]) -> set[int]:
-        """Inodes of this process's network namespace TCP sockets with a local or remote port in `ports`."""
-        found = set()
-        for name in ("tcp", "tcp6"):
-            try:
-                lines = self._text(pid, "net", name).splitlines()[1:]
-            except FileNotFoundError:
-                continue
-            for line in lines:
-                fields = line.split()
-                if len(fields) > 9 and {int(fields[1].rsplit(":", 1)[1], 16), int(fields[2].rsplit(":", 1)[1], 16)} & ports:
-                    found.add(int(fields[9]))
-        return found
-
-    def unix_paths_of(self, pid: int) -> dict[int, str]:
-        """Unix sockets of pid's network namespace (/proc/<pid>/net/unix), inode -> bound path ("" if unnamed)."""
-        paths = {}
-        for line in self._text(pid, "net", "unix").splitlines()[1:]:
-            fields = line.split(None, 7)
-            if len(fields) >= 7:
-                paths[int(fields[6])] = fields[7].strip() if len(fields) > 7 else ""
-        return paths
-
-    def netns(self, pid) -> str:
-        return os.readlink(self.proc / str(pid) / "ns" / "net")
-
-    def maps(self, pid: int) -> str:
-        return self._text(pid, "maps")
-
     def boot_time(self) -> float:
         if not hasattr(self, "_boot"):
             self._boot = 0.0
@@ -474,23 +482,6 @@ class ProcFS:
                 if line.startswith("btime "):
                     self._boot = float(line.split()[1])
         return self._boot
-
-    def fd_devices(self, pid: int) -> set[int]:
-        """Devices of the regular files pid has open (deleted-but-open included)."""
-        base = self.proc / str(pid) / "fd"
-        devices = set()
-        for name in os.listdir(base):
-            try:
-                info = os.stat(base / name)
-            except OSError:
-                continue
-            if statmod.S_ISREG(info.st_mode):
-                devices.add(info.st_dev)
-        return devices
-
-    @staticmethod
-    def device(path: str) -> int:
-        return os.stat(path).st_dev
 
     def current(self, pid: int) -> P | None:
         """The process now at pid, read fresh (for re-verification right before a signal)."""
@@ -544,54 +535,12 @@ class ProcFS:
         return procs
 
 
-def parse_unix_diag(data: bytes) -> dict[int, int]:
-    """Netlink SOCK_DIAG_BY_FAMILY replies for AF_UNIX -> {socket inode: peer inode}. Raises on a netlink error."""
-    peers, offset = {}, 0
-    while offset + 16 <= len(data):
-        length, kind = struct.unpack_from("=IH", data, offset)
-        if length < 16:
-            break
-        if kind == 3:  # NLMSG_DONE
-            peers[-1] = -1
-            break
-        if kind == 2:  # NLMSG_ERROR
-            raise OSError("netlink sock_diag error")
-        body = data[offset + 16:offset + length]
-        if len(body) >= 16:
-            inode = struct.unpack_from("=I", body, 4)[0]
-            at = 16
-            while at + 4 <= len(body):
-                attr_len, attr_type = struct.unpack_from("=HH", body, at)
-                if attr_len < 4:
-                    break
-                if attr_type == 2 and attr_len >= 8:  # UNIX_DIAG_PEER
-                    peers[inode] = struct.unpack_from("=I", body, at + 4)[0]
-                at += (attr_len + 3) & ~3
-        offset += (length + 3) & ~3
-    return peers
-
-
-def unix_peers() -> dict[int, int]:
-    """Every AF_UNIX socket's peer inode, via netlink sock_diag (what `ss -x` shows), stdlib only."""
-    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 4)  # NETLINK_SOCK_DIAG
-    try:
-        sock.settimeout(2)
-        request = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 0xFFFFFFFF, 0, 4, 0xFFFFFFFF, 0xFFFFFFFF)
-        sock.sendto(struct.pack("=IHHII", 16 + len(request), 20, 0x301, 1, 0) + request, (0, 0))
-        peers: dict[int, int] = {}
-        while -1 not in peers:
-            peers.update(parse_unix_diag(sock.recv(1 << 16)))
-        del peers[-1]
-        return peers
-    finally:
-        sock.close()
-
-
 # ---------------------------------------------------------------- reading the host (macOS, report-only)
 
 class MacFS:
     """macOS has no cgroups, PSI or pidfds: memory level from the kernel, processes from ps, attribution by
-    ancestry only. The watchdog never signals or holds on a Mac."""
+    ancestry only. ps loses argv boundaries, so only the executable name is ever reported. The watchdog never
+    signals or holds on a Mac."""
 
     platform = "darwin"
 
@@ -620,7 +569,7 @@ class MacFS:
                 argv = tuple(parts[5].split())
                 procs[pid] = P(pid=pid, ppid=int(parts[1]), comm=os.path.basename(argv[0]) if argv else "",
                                state=parts[4][:1], cpu=0, start=0, uid=int(parts[2]), rss=int(parts[3]) * 1024,
-                               cmdline=argv, cgroup="", terminal="", wbytes=None)
+                               cmdline=argv, cgroup="", terminal="", wbytes=None, inexact=True)
         return procs
 
     def cgroup_bytes(self, path):
@@ -631,16 +580,6 @@ class MacFS:
 
     def fd_targets(self, pid):
         return []
-
-    def socket_inodes(self, pid):
-        return set()
-
-    def fd_devices(self, pid):
-        return set()
-
-    @staticmethod
-    def device(path):
-        return os.stat(path).st_dev
 
     def boot_time(self):
         return 0.0
@@ -718,10 +657,9 @@ class Messenger:
             self.thread = threading.Thread(target=self._loop, name="hc-send", daemon=True)
             self.thread.start()
 
-    def send(self, terminal: str, text: str, tail=None, fallback: tuple | None = None) -> None:
-        """`tail` is a callable giving log lines, appended in the sender thread (owner messages only)."""
+    def send(self, terminal: str, text: str, fallback: tuple | None = None) -> None:
         try:
-            self.queue.put_nowait((terminal, text, tail, fallback))
+            self.queue.put_nowait((terminal, text, fallback))
         except queue.Full:
             self.dropped += 1
 
@@ -745,14 +683,7 @@ class Messenger:
             self.deliver(item)
 
     def deliver(self, item: tuple) -> None:
-        terminal, text, tail, fallback = item
-        if tail:
-            try:
-                lines = tail()
-            except Exception:  # a log we cannot read is simply left out
-                lines = []
-            if lines:
-                text += "\nLast lines of its log (redacted):\n" + "\n".join(lines)
+        terminal, text, fallback = item
         if self.dropped:
             text += f"\n({self.dropped} earlier messages were dropped: the send queue was full.)"
             self.dropped = 0
@@ -799,16 +730,13 @@ def minutes(value: float) -> str:
     return f"{int(value // 60)}h{int(value % 60):02d}m" if value >= 60 else f"{value:.0f} min"
 
 
-def write_json_atomic(path: Path, data, durable: bool = False) -> None:
-    """Write via a temp file and rename; `durable` also fsyncs the file and its directory."""
+def write_json_atomic(path: Path, data) -> None:
+    """Write via a temp file and rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, staged = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump(data, stream)
-            stream.flush()
-            if durable:
-                os.fsync(stream.fileno())
         os.replace(staged, path)
     except BaseException:
         try:
@@ -816,12 +744,6 @@ def write_json_atomic(path: Path, data, durable: bool = False) -> None:
         except OSError:
             pass
         raise
-    if durable:
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
 
 
 def signature(cmdline: tuple[str, ...]) -> str:
@@ -836,10 +758,8 @@ class Offenders:
 
     def __init__(self, path: Path, cfg: dict):
         self.path, self.cfg = path, cfg
-        try:
-            self.entries = [e for e in json.loads(path.read_text()) if isinstance(e, dict)]
-        except (OSError, ValueError, TypeError):
-            self.entries = []
+        rows = read_state_json(path, OFFENDERS_MAX_BYTES)
+        self.entries = [e for e in rows if isinstance(e, dict)] if isinstance(rows, list) else []
 
     def _count(self, who: str, sig: str, now: float) -> int:
         horizon = now - self.cfg["repeat_window_h"] * 3600
@@ -877,7 +797,6 @@ class Unit:
         self.slope = self.r2 = 0.0
         self.window_min = 0.0
         self.factor = 1.0
-        self.write_rate = 0.0
         self.stage = 0
         self.runaway = False
         self.proj = INF
@@ -927,7 +846,6 @@ class Watchdog:
         self.term_activity: dict[str, tuple[int, float]] = {}
         self.live_terminals: set[str] = set()
         self.pending: list[dict] = []
-        self.paused: list[dict] = []
         self.last_stop = -INF
         self.holding = False
         self.hold_written = -INF
@@ -937,9 +855,7 @@ class Watchdog:
         self.du_next = 0.0
         self.du_thread: threading.Thread | None = None
         self.offenders = Offenders(self.own_state / "offenders.json", cfg)
-        if self.enforce_signals:
-            self.adopt_paused()
-        self.clear_hold(self.gate_state / HOLD_NAME)  # a hold left by a previous run starts over (enforce_hold only)
+        self.adopt_hold()
 
     # ------------------------------------------------ host signals, every light tick
 
@@ -951,7 +867,6 @@ class Watchdog:
         else:
             self.psi_high_since = None
         self.reap_pending(now)
-        self.resume_paused(now)
 
     # ------------------------------------------------ unit table, every full tick
 
@@ -975,7 +890,6 @@ class Watchdog:
         self.last_full = now
         self.messenger.ensure_running()
         self.track_terminals(now)
-        self.check_paused_by_hand()
         self.maybe_du(now)
 
     def is_agent(self, p: P) -> bool:
@@ -1039,20 +953,19 @@ class Watchdog:
         for path in paths:
             if path.name.startswith("wait-"):
                 continue
-            try:
-                raw = json.loads(path.read_text())
-                pid = int(raw["pid"])
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
+            raw = read_state_json(path, LEASE_MAX_BYTES)
             if not isinstance(raw, dict) or str(raw.get("pool", "")).startswith("wait:"):
                 continue
+            pid, started = raw.get("pid"), epoch(raw.get("started"))
+            if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 22 or started is None:
+                continue  # a lease without a sane pid and start time is skipped
             terminal = str(raw.get("terminal") or "")
+            slot = raw.get("slot")
             leases[pid] = {
-                "pool": str(raw.get("pool", ""))[:20], "slot": raw.get("slot") if isinstance(raw.get("slot"), int) else None,
+                "pool": str(raw.get("pool", ""))[:20],
+                "slot": slot if isinstance(slot, int) and not isinstance(slot, bool) and 0 <= slot < 1000 else None,
                 "pid": pid, "terminal": terminal if TERMINAL.fullmatch(terminal) else "",
-                "name": str(raw.get("name", ""))[:60], "command": redact(str(raw.get("command", ""))[:200]),
-                "cwd": str(raw.get("cwd", ""))[:200],
-                "started": float(raw["started"]) if isinstance(raw.get("started"), (int, float)) else None,
+                "name": str(raw.get("name", ""))[:60], "started": started,
             }
         return leases
 
@@ -1061,11 +974,13 @@ class Watchdog:
         return boot + p.start / CLK_TCK if boot and p.start is not None else None
 
     def lease_trusted(self, lease: dict, holder: P) -> bool:
-        """The holder pid must be the process that wrote the lease: started this boot, before the lease's time."""
+        """The holder pid must be the process that wrote the lease: started this boot, and no later than 1 s after
+        the lease's time (clock-tick rounding). Unverifiable means untrusted: ownership then comes from the
+        environment or ancestry instead."""
         started, boot, holder_start = lease["started"], self.fs.boot_time(), self.started_at(holder)
-        if started is None or not boot or holder_start is None:
+        if not boot or holder_start is None:
             return False
-        return started >= boot and holder_start <= started + 5
+        return started >= boot and holder_start <= started + 1
 
     def lease_for(self, pid: int, leases: dict[int, dict]) -> dict | None:
         cur, steps = self.procs.get(pid), 0
@@ -1131,7 +1046,6 @@ class Watchdog:
                 if p.wbytes is not None:
                     writes_now[(pid, p.start)] = p.wbytes
                     unit.writes[pid] = max(p.wbytes - self.prev_writes.get((pid, p.start), p.wbytes), 0)
-            unit.write_rate = sum(unit.writes.values()) / interval if interval else 0.0
             units[key] = unit
         self.prev_writes = writes_now
         self.units = units
@@ -1141,24 +1055,28 @@ class Watchdog:
             self.classify_growth(unit, now, ram)
 
     def track_processes(self, now: float) -> None:
-        """RSS history per process (pid + start time), for processes big enough to explain a unit's growth."""
+        """RSS history per process *in its unit*: keyed by pid, start time and unit, for processes big enough to
+        explain a unit's growth. A history is dropped the first scan its key is missing, so a process that changes
+        unit (or leaves and comes back) starts from a new baseline: growth only counts time spent in that unit."""
         seen = set()
-        for p in self.procs.values():
-            key = (p.pid, p.start)
-            hist = self.proc_hist.get(key)
-            if hist is None:
-                if p.rss < 32 * 2 ** 20:
-                    continue
-                hist = self.proc_hist[key] = collections.deque(maxlen=self.samples)
-            hist.append((now, p.rss))
-            seen.add(key)
+        for unit in self.units.values():
+            for pid in unit.members:
+                p = self.procs[pid]
+                key = (p.pid, p.start, unit.key)
+                hist = self.proc_hist.get(key)
+                if hist is None:
+                    if p.rss < 32 * 2 ** 20:
+                        continue
+                    hist = self.proc_hist[key] = collections.deque(maxlen=self.samples)
+                hist.append((now, p.rss))
+                seen.add(key)
         for key in [k for k in self.proc_hist if k not in seen]:
             del self.proc_hist[key]
 
-    def process_growth(self, p: P, now: float, window: float) -> int:
-        """How much this process (this pid and start time) grew over the `window` seconds up to its latest sample
-        (the unit table may be cached while the host thrashes)."""
-        hist = self.proc_hist.get((p.pid, p.start))
+    def process_growth(self, p: P, unit: Unit, window: float) -> int:
+        """How much this process grew inside `unit` over the `window` seconds up to its latest sample (the unit
+        table may be cached while the host thrashes)."""
+        hist = self.proc_hist.get((p.pid, p.start, unit.key))
         if not hist:
             return 0
         last = hist[-1][0]
@@ -1271,8 +1189,9 @@ class Watchdog:
                 unit, target = max(candidates, key=lambda ut: (ut[0].leak, evidence.get(ut[0].growth, 0), ut[0].slope))
                 self.stop(unit, target, now, critical)
                 self.last_stop = now
-        self.update_hold(self.host_level >= WARN, now, runaways)
-        self.evaluate_disk(now)
+        disk = self.disk_reasons()
+        self.update_hold((self.host_reasons if self.host_level >= WARN else []) + disk, now, runaways)
+        self.evaluate_disk(now, bool(disk))
 
     # ------------------------------------------------ reporting
 
@@ -1282,8 +1201,8 @@ class Watchdog:
         return last is None or (not key.startswith("notice") and now - last >= self.cfg["message_repeat_min"] * 60)
 
     def deliver(self, unit: Unit, key: str, compose, coordinator_too: bool, now: float) -> None:
-        """Owner (with its log tail) and/or coordinator (never a log tail); everything is also logged.
-        `compose` builds the text only once the report is due, so a suppressed report costs nothing."""
+        """Owner and/or coordinator; everything is also logged. `compose` builds the text only once the report is
+        due, so a suppressed report costs nothing."""
         if not self.due(unit, key, now):
             return
         unit.sent[key] = now
@@ -1296,9 +1215,7 @@ class Watchdog:
                             "text": text})
         fallback = (coordinator, text) if coordinator and coordinator != terminal else None
         if terminal:
-            # The tail goes to the owner only; a coordinator never gets one, even when it is the owner.
-            tail = self.log_tail(unit) if terminal != coordinator else None
-            self.messenger.send(terminal, text, tail=tail, fallback=None if coordinator_too or not reachable else fallback)
+            self.messenger.send(terminal, text, fallback=None if coordinator_too or not reachable else fallback)
         if coordinator and coordinator != terminal and (coordinator_too or not reachable):
             self.messenger.send(coordinator, text)
 
@@ -1314,9 +1231,11 @@ class Watchdog:
             what += f", gate scope {unit.cgroup.rsplit('/', 1)[-1]} ({count} process{'es' if count != 1 else ''})"
         if lease:
             slot = f"{lease['pool']}-{lease['slot']}" if lease["slot"] else lease["pool"]
-            age = f", started {minutes((now - lease['started']) / 60)} ago" if lease["started"] else ""
-            what += f"; gate lease {slot} '{lease['name']}'{age}"
+            what += f"; gate lease {slot} '{redact(lease['name'])}', started {minutes((now - lease['started']) / 60)} ago"
         what += f"; owner {owner.get('terminal') or 'none'} (via {owner['via']})."
+        if lease and lease["pool"] == "job" and JOB_NAME.fullmatch(lease["name"]):
+            what += (f" Log: {self.gate_state / 'jobs' / (lease['name'] + '.log')} "
+                     f"(or journalctl --user -u gate-job-{lease['name']}).")
         growth = (f", {unit.growth} {unit.slope * 3600 / GB:.2f} GB/h over {unit.window_min:g} min (R² {unit.r2:.2f})"
                   if unit.growth else ", not growing")
         psi = ""
@@ -1343,16 +1262,16 @@ class Watchdog:
                 "`gate status` shows room.")
 
     def report_unit(self, unit: Unit, stage: int, now: float, proj: float) -> None:
-        if stage == WARN:
-            head = "memory is running out and this unit is growing (" + ("; ".join(self.host_reasons) or unit.growth) + ")"
-        elif unit.leak:
-            head = "this unit has grown steadily for an hour and is a suspected leak"
-        else:
-            head = f"this unit keeps growing ({unit.growth}) toward memory exhaustion"
-        head = f"runaway-watch on {HOST}: {STAGE[stage]} - {head}."
-        self.deliver(unit, f"{STAGE[stage].lower()}:mem",
-                     lambda: "\n".join([head, *self.describe(unit, now, proj), "Nothing has been stopped. " + self.rerun_hint()]),
-                     coordinator_too=stage >= WARN, now=now)
+        def compose() -> str:
+            if stage == WARN:
+                head = "memory is running out and this unit is growing (" + ("; ".join(self.host_reasons) or unit.growth) + ")"
+            elif unit.leak:
+                head = "this unit has grown steadily for an hour and is a suspected leak"
+            else:
+                head = f"this unit keeps growing ({unit.growth}) toward memory exhaustion"
+            return "\n".join([f"runaway-watch on {HOST}: {STAGE[stage]} - {head}.", *self.describe(unit, now, proj),
+                              "Nothing has been stopped. " + self.rerun_hint()])
+        self.deliver(unit, f"{STAGE[stage].lower()}:mem", compose, coordinator_too=stage >= WARN, now=now)
 
     def report_unstoppable(self, unit: Unit, now: float, why_not: str) -> None:
         key = "stop:unexplained" if why_not.startswith("no stoppable process") else "stop:unstoppable"
@@ -1372,7 +1291,7 @@ class Watchdog:
             reasons = sorted({self.protected(p) or "gone" for p in members})
             return None, f"everything in it is protected ({', '.join(reasons)})"
         window = unit.window_min * 60
-        grown = {p.pid: self.process_growth(p, now, window) for p in eligible}
+        grown = {p.pid: self.process_growth(p, unit, window) for p in eligible}
         best = max(eligible, key=lambda p: grown[p.pid])
         needed = 0.5 * unit.slope * window
         if grown[best.pid] <= 0 or grown[best.pid] < needed:
@@ -1381,44 +1300,41 @@ class Watchdog:
         return best, ""
 
     def stop(self, unit: Unit, target: P, now: float, reasons: list[str]) -> None:
-        targets = [target]
-        enforced = self.enforce_signals
-        signalled, dropped = [], []
+        enforced, grace = self.enforce_signals, self.cfg["term_grace_s"]
+        signalled = False
         if enforced:
-            for p in targets:
-                fd = self.signaller.open_verified(p)
-                if fd is None:
-                    dropped.append(p.pid)
-                    self.log("signal dropped: process exited or its pid now names another process", pid=p.pid)
-                    continue
-                if self.signaller.send(fd, signal.SIGTERM):
-                    self.pending.append({"fd": fd, "pid": p.pid, "observed": p, "deadline": now + self.cfg["term_grace_s"]})
-                    signalled.append(p.pid)
-                else:
-                    self.signaller.close(fd)
+            fd = self.signaller.open_verified(target)
+            if fd is None:
+                self.log("signal dropped: process exited or its pid now names another process", pid=target.pid)
+            elif self.signaller.send(fd, signal.SIGTERM):
+                self.pending.append({"fd": fd, "pid": target.pid, "observed": target, "deadline": now + grace})
+                signalled = True
+            else:
+                self.signaller.close(fd)
         count = 0
         if not unit.recorded:
             unit.recorded = True
             count = self.offenders.record(unit.who, unit.sig, now, "enforce" if enforced else "report-only")
-        pids = " ".join(str(p.pid) for p in targets)
-        if enforced:
-            action = (f"Sent SIGTERM to pid {' '.join(map(str, signalled)) or '(none)'}; SIGKILL follows in "
-                      f"{self.cfg['term_grace_s']:g} s if still running.")
-            if dropped:
-                action += f" Not signalled (exited or pid reused): {' '.join(map(str, dropped))}."
-        else:
-            action = (f"WOULD send SIGTERM to pid {pids}, then SIGKILL after {self.cfg['term_grace_s']:g} s. "
-                      "Nothing was stopped: enforcement is off.")
-        lines = [f"runaway-watch on {HOST}: STOP{self.mode(enforced)} - {'; '.join(reasons)}.", action,
-                 *self.describe(unit, now)]
-        if count >= self.cfg["repeat_count"]:
-            lines.append(f"Repeat offender: this command from {unit.who} reached STOP {count} times in "
-                         f"{self.cfg['repeat_window_h']:g} h; its growth and size thresholds are scaled by "
-                         f"{self.cfg['repeat_factor']:g} from now on.")
-        lines.append(self.rerun_hint())
-        self.events.append({"t": now, "kind": "stop-action", "unit": unit.key, "targets": [p.pid for p in targets],
-                            "enforced": enforced, "signalled": signalled, "repeat": count})
-        self.deliver(unit, "stop:mem", lambda: "\n".join(lines), coordinator_too=True, now=now)
+        self.events.append({"t": now, "kind": "stop-action", "unit": unit.key, "targets": [target.pid],
+                            "enforced": enforced, "signalled": [target.pid] if signalled else [], "repeat": count})
+
+        def compose() -> str:
+            if not enforced:
+                action = (f"WOULD send SIGTERM to pid {target.pid}, then SIGKILL after {grace:g} s. "
+                          "Nothing was stopped: enforcement is off.")
+            elif signalled:
+                action = f"Sent SIGTERM to pid {target.pid}; SIGKILL follows in {grace:g} s if it is still the same process."
+            else:
+                action = f"Did not signal pid {target.pid}: it exited or its pid now names another process."
+            lines = [f"runaway-watch on {HOST}: STOP{self.mode(enforced)} - {'; '.join(reasons)}.", action,
+                     *self.describe(unit, now)]
+            if count >= self.cfg["repeat_count"]:
+                lines.append(f"Repeat offender: this command from {unit.who} reached STOP {count} times in "
+                             f"{self.cfg['repeat_window_h']:g} h; its growth and size thresholds are scaled by "
+                             f"{self.cfg['repeat_factor']:g} from now on.")
+            lines.append(self.rerun_hint())
+            return "\n".join(lines)
+        self.deliver(unit, "stop:mem", compose, coordinator_too=True, now=now)
 
     def same_process(self, observed: P) -> tuple[P | None, str]:
         """Re-read pid now: (fresh process, "") if it is still the observed image and still signallable."""
@@ -1458,23 +1374,33 @@ class Watchdog:
             lines.append(f"  {u.size / GB:5.1f}  {rate}   {u.who[:12]:<12} {u.root.pid:<8} {u.root.command()[:60]}")
         return "\n".join(lines)
 
-    def update_hold(self, pressure: bool, now: float, runaways: list[Unit]) -> None:
+    def adopt_hold(self) -> None:
+        """A hold left by an earlier run is not cleared at startup. When enforcing, it is adopted: refreshed while
+        pressure lasts, cleared after the usual calm period. Report-only leaves it to expire."""
+        hold = read_state_json(self.gate_state / HOLD_NAME, HOLD_MAX_BYTES)
+        if self.enforce_hold and isinstance(hold, dict) and hold.get("set_by") == "runaway-watch":
+            self.holding = True
+
+    def update_hold(self, pressure: list[str], now: float, runaways: list[Unit]) -> None:
         path = self.gate_state / HOLD_NAME
         if pressure:
             self.calm_since = None
-            reason = "; ".join(self.host_reasons)[:200] or "host memory pressure"
+            reason = "; ".join(pressure)[:200]
             if not self.holding:
                 self.holding = True
                 if self.enforce_hold:
-                    self.write_hold(path, reason, now)
-                verb = "Holding" if self.enforce_hold else "WOULD hold"
+                    error = self.write_hold(path, reason, now)
+                    outcome = f"hold FAILED: {error}" if error else "hold set"
+                else:
+                    outcome = "would hold (report-only)"
                 cause = ("A runaway is being handled separately." if runaways else
-                         "No unit is a runaway right now, so nothing is being stopped.")
-                text = (f"runaway-watch on {HOST}: {verb} new gate admissions{self.mode(self.enforce_hold)} - {reason}. "
-                        f"{cause} The hold clears after {self.cfg['hold_clear_after_s']:g} s below the warning level, "
-                        f"or by itself at expiry.\nUnits by size:\n{self.hold_table()}")
-                self.events.append({"t": now, "kind": "hold", "enforced": self.enforce_hold, "text": text})
-                self.log("hold", enforced=self.enforce_hold, reason=reason)
+                         "No unit is a memory runaway right now, so nothing is being stopped.")
+                text = (f"runaway-watch on {HOST}: {outcome} - {reason}. A hold only affects new gate admissions; "
+                        f"running work is untouched. {cause} It clears after {self.cfg['hold_clear_after_s']:g} s "
+                        f"below the warning level, or by itself at expiry.\nUnits by size:\n{self.hold_table()}")
+                self.events.append({"t": now, "kind": "hold", "enforced": self.enforce_hold, "outcome": outcome,
+                                    "text": text})
+                self.log("hold", outcome=outcome, reason=reason)
                 if self.cfg["coordinator"]:
                     self.messenger.send(self.cfg["coordinator"], text)
             elif self.enforce_hold and now - self.hold_written >= 60:
@@ -1487,69 +1413,77 @@ class Watchdog:
                 self.events.append({"t": now, "kind": "hold-cleared", "enforced": self.enforce_hold})
                 self.log("hold cleared", enforced=self.enforce_hold)
                 if self.cfg["coordinator"]:
-                    self.messenger.send(self.cfg["coordinator"], f"runaway-watch on {HOST}: memory pressure eased; "
+                    self.messenger.send(self.cfg["coordinator"], f"runaway-watch on {HOST}: pressure eased; "
                                         f"{'hold cleared' if self.enforce_hold else 'the hold WOULD clear now'}.")
 
-    def write_hold(self, path: Path, reason: str, now: float) -> None:
+    def write_hold(self, path: Path, reason: str, now: float) -> str | None:
+        """Write (or refresh) the hold flag; None on success, else what went wrong. Retried after 60 s."""
+        self.hold_written = now
         try:
             write_json_atomic(path, {"reason": reason, "until": now + self.cfg["hold_ttl_s"], "set_by": "runaway-watch",
                                      "set_at": now, "host": HOST})
-            self.hold_written = now
+            return None
         except OSError as exc:
-            self.log("could not write the hold flag", error=str(exc))
+            error = f"{type(exc).__name__}: {exc.strerror or exc}"[:200]
+            self.log("could not write the hold flag", error=error)
+            return error
 
     def clear_hold(self, path: Path) -> None:
         if not self.enforce_hold:
             return
-        try:
-            if json.loads(path.read_text()).get("set_by") == "runaway-watch":
+        hold = read_state_json(path, HOLD_MAX_BYTES)
+        if isinstance(hold, dict) and hold.get("set_by") == "runaway-watch":
+            try:
                 path.unlink()
-        except (OSError, ValueError, AttributeError):
-            pass
+            except OSError:
+                pass
 
-    # ------------------------------------------------ disk (SIGSTOP the writer, R5)
+    # ------------------------------------------------ disk (report-only)
 
-    def top_writer(self) -> tuple[Unit, P, float] | None:
-        """The process with the highest recent write rate (protected or not), its unit and bytes/s."""
+    def disk_reasons(self) -> list[str]:
+        free, limit = self.host.disk_free, self.cfg["stop_disk_free_gb"]
+        return [f"disk {self.cfg['disk_path']} has {gb(free)} free (under {limit:g} GB)"] if free < limit * GB else []
+
+    def top_writers(self, count: int = 3) -> list[tuple[Unit, P, float]]:
+        """The processes with the highest recent write_bytes rate (at least disk_writer_min_mb_s), highest first."""
         if not self.write_interval:
-            return None
-        best = None
-        for unit in self.units.values():
-            for pid, written in unit.writes.items():
-                if pid in self.procs and (best is None or written > best[2]):
-                    best = (unit, self.procs[pid], written)
-        if best is None:
-            return None
-        rate = best[2] / self.write_interval
-        return (best[0], best[1], rate) if rate >= self.cfg["disk_writer_min_mb_s"] * 2 ** 20 else None
+            return []
+        rows = [(unit, self.procs[pid], written / self.write_interval) for unit in self.units.values()
+                for pid, written in unit.writes.items() if pid in self.procs]
+        rows = [row for row in rows if row[2] >= self.cfg["disk_writer_min_mb_s"] * 2 ** 20]
+        return sorted(rows, key=lambda row: row[2], reverse=True)[:count]
 
-    def evaluate_disk(self, now: float) -> None:
+    def evaluate_disk(self, now: float, critical: bool) -> None:
+        """Report which process looks like the writer. Nothing is ever signalled for disk: write_bytes counts writes
+        to every filesystem, so the top writer is evidence, not proof. The hold (update_hold) is the only action."""
         c, host = self.cfg, self.host
-        critical = host.disk_free < c["stop_disk_free_gb"] * GB
         # Write rates and the fill-rate fit change only with the unit table, so an unchanged candidate is not
         # reassessed every light tick; crossing the stop line always is.
         assessed = (self.table_at, critical)
         if assessed == self.disk_assessed:
             return
         self.disk_assessed = assessed
-        found = self.top_writer()
-        if found is None:
-            return
-        unit, writer, rate = found
-        if critical:
-            if not any(item["unit"] == unit.key for item in self.paused):
-                self.pause(unit, writer, rate, now)
+        writers = self.top_writers()
+        if not writers:
             return
         result = fit(self.disk_hist, now, c["sustained_window_min"] * 60)
         loss = -result[0] if result and result[0] < 0 else 0.0
         proj = host.disk_free / loss / 60 if loss else INF
-        if proj < c["notice_projection_min"]:
-            stage = WARN if proj < c["warn_projection_min"] else NOTICE
-            self.deliver(unit, f"{STAGE[stage].lower()}:disk", lambda: "\n".join([
-                f"runaway-watch on {HOST}: {STAGE[stage]} - disk {c['disk_path']} has {gb(host.disk_free)} free and is "
-                f"filling at {loss * 3600 / GB:.1f} GB/h (full in {minutes(proj)}); pid {writer.pid} writes the most "
-                f"({rate / 2 ** 20:.0f} MB/s).", *self.describe(unit, now), self.directories(unit), "Nothing has been paused."]),
-                coordinator_too=stage >= WARN, now=now)
+        stage = STOP if critical else WARN if proj < c["warn_projection_min"] else NOTICE if proj < c["notice_projection_min"] else 0
+        if not stage:
+            return
+        unit = writers[0][0]
+
+        def compose() -> str:
+            filling = f", filling at {loss * 3600 / GB:.1f} GB/h (full in {minutes(proj)})" if loss else ""
+            named = ", ".join(f"pid {p.pid} ({p.command()[:80]}) {rate / 2 ** 20:.0f} MB/s" for _, p, rate in writers)
+            return "\n".join([
+                f"runaway-watch on {HOST}: {STAGE[stage]} - disk {c['disk_path']} has {gb(host.disk_free)} free{filling}.",
+                f"Top writers: {named}. This is evidence, not proof: write_bytes counts writes to every filesystem.",
+                *self.describe(unit, now), self.directories(unit),
+                "Nothing is paused or deleted; free space by hand." + (
+                    " New gate admissions are held while space is short." if critical else "")])
+        self.deliver(unit, f"{STAGE[stage].lower()}:disk", compose, coordinator_too=stage >= WARN, now=now)
 
     def directories(self, unit: Unit) -> str:
         counts: collections.Counter = collections.Counter()
@@ -1567,199 +1501,7 @@ class Watchdog:
         du = "; ".join(f"{d} {gb(size)}" for d, (_, size) in sorted(self.du_sizes.items()))
         return f"Open files in: {redact(top)}." + (f" Configured directories: {du}." if du else "")
 
-    def pause_refusal(self, writer: P) -> str | None:
-        """Why this writer must not be paused, or None. Unsure always means a reason."""
-        reason = self.protected(writer)
-        if reason:
-            return f"the top writer, pid {writer.pid}, is {reason}"
-        try:
-            if self.fs.device(self.cfg["disk_path"]) not in self.fs.fd_devices(writer.pid):
-                return (f"cannot tie pid {writer.pid}'s writes to {self.cfg['disk_path']}: it has no file open on that "
-                        "filesystem")
-        except OSError as exc:
-            return f"cannot tie pid {writer.pid}'s writes to {self.cfg['disk_path']} ({type(exc).__name__})"
-        return self.postgres_link(writer)
-
-    def postgres_link(self, p: P) -> str | None:
-        """Why pausing p could freeze postgres or a client of it (R5), or None. Fails closed.
-
-        A connection opened between this check and the SIGSTOP is not caught; that window is a few
-        milliseconds, and a process that has ever looked like a client (libpq loaded, psql and friends)
-        is refused outright."""
-        ports = {POSTGRES_PORT, *self.cfg["postgres_ports"]}
-        try:
-            if p.names() & POSTGRES_CLIENTS:
-                return f"pid {p.pid} is postgres or a postgres client"
-            if "libpq" in self.fs.maps(p.pid):
-                return f"pid {p.pid} has libpq loaded (a postgres client)"
-            inodes = self.fs.socket_inodes(p.pid)
-            if not inodes:
-                return None
-            if inodes & self.fs.tcp_inodes(p.pid, ports):  # read in p's own network namespace
-                return f"pid {p.pid} has a TCP connection on port {'/'.join(map(str, sorted(ports)))}"
-            unix = self.fs.unix_paths_of(p.pid)
-            own = [inode for inode in inodes if inode in unix]
-            if not own:
-                return None
-            if self.fs.netns(p.pid) != self.fs.netns("self"):
-                return f"pid {p.pid} has unix sockets in another network namespace, whose peers cannot be checked"
-            for inode in own:
-                if ".s.PGSQL." in unix[inode]:
-                    return f"pid {p.pid} holds the postgres socket {unix[inode]}"
-            unnamed = [inode for inode in own if unix[inode] == ""]
-            if unnamed:
-                peers = self.fs.unix_peers()
-                for inode in unnamed:
-                    path = unix.get(peers.get(inode, -1))
-                    if path is None:
-                        return f"pid {p.pid} has a unix socket whose peer is unresolved"
-                    if ".s.PGSQL." in path:
-                        return f"pid {p.pid} is connected to postgres through {path}"
-        except Exception as exc:
-            return f"could not rule out a postgres connection ({type(exc).__name__})"
-        return None
-
-    def pause(self, unit: Unit, writer: P, rate: float, now: float) -> None:
-        c = self.cfg
-        head = (f"runaway-watch on {HOST}: disk {c['disk_path']} has {gb(self.host.disk_free)} free (under "
-                f"{c['stop_disk_free_gb']:g} GB) and pid {writer.pid} is writing {rate / 2 ** 20:.0f} MB/s.")
-        why_not = self.pause_refusal(writer)
-        enforced = self.enforce_signals
-        fd = None
-        if not why_not and enforced:
-            # Record the intent durably first, so a crash after SIGSTOP still knows what to resume.
-            entry = {"pid": writer.pid, "start": writer.start, "cmdline": list(writer.cmdline), "unit": unit.key,
-                     "terminal": unit.who}
-            try:
-                self.persist_paused([*self.paused_rows(), entry])
-            except OSError as exc:
-                why_not = f"could not record the pause in {self.own_state / 'paused.json'} ({exc.strerror or exc})"
-            else:
-                fd = self.signaller.open_verified(writer)
-                if fd is None or not self.signaller.send(fd, signal.SIGSTOP):
-                    if fd is not None:
-                        self.signaller.close(fd)
-                    fd = None
-                    why_not = f"pid {writer.pid} exited or changed before it could be paused"
-                    self.save_paused()
-        if why_not:
-            self.events.append({"t": now, "kind": "pause-refused", "unit": unit.key, "why": why_not})
-            self.paused.append({"fd": None, "pid": None, "unit": unit.key, "would": True})  # do not retry each tick
-            self.deliver(unit, "stop:disk-refused", lambda: "\n".join([
-                head, f"Not paused: {why_not}. Free space by hand; the watchdog never deletes files.",
-                *self.describe(unit, now), self.directories(unit)]), coordinator_too=True, now=now)
-            return
-        if enforced:
-            self.paused.append({"fd": fd, "pid": writer.pid, "start": writer.start, "cmdline": list(writer.cmdline),
-                                "unit": unit.key, "terminal": unit.who})
-            verb = f"Paused pid {writer.pid} (SIGSTOP)"
-        else:
-            self.paused.append({"fd": None, "pid": None, "unit": unit.key, "would": True})
-            verb = f"WOULD pause pid {writer.pid} (SIGSTOP) (report-only)"
-        resume = (f"Resume by hand: kill -CONT {writer.pid}. The watchdog {'resumes' if enforced else 'would resume'} it "
-                  f"by itself once {c['disk_path']} has more than {c['resume_disk_free_gb']:g} GB free. Nothing is lost "
-                  "while paused and no file is deleted.")
-        self.events.append({"t": now, "kind": "pause-action", "unit": unit.key, "targets": [writer.pid], "enforced": enforced})
-        self.deliver(unit, "stop:disk", lambda: "\n".join([head, verb + ".", resume, *self.describe(unit, now),
-                                                            self.directories(unit)]), coordinator_too=True, now=now)
-
-    def resume_if_safe(self, item: dict) -> bool:
-        """SIGCONT only a process that is still the one paused and still stopped."""
-        fresh = self.fs.current(item["pid"])
-        if (fresh is None or fresh.start != item["start"] or list(fresh.cmdline) != list(item["cmdline"])
-                or fresh.state not in ("T", "t")):
-            self.log("resume skipped: no longer the stopped process that was paused", pid=item["pid"])
-            return False
-        return self.signaller.send(item["fd"], signal.SIGCONT)
-
-    def resume_paused(self, now: float) -> None:
-        if not self.paused or self.host.disk_free < self.cfg["resume_disk_free_gb"] * GB:
-            return
-        for item in self.paused:
-            if item.get("fd") is not None and self.enforce_signals:
-                resumed = self.resume_if_safe(item)
-                self.signaller.close(item["fd"])
-                if resumed:
-                    self.log("resumed after disk space returned", pid=item["pid"])
-                    who = item.get("terminal") if item.get("terminal") not in ("", "unowned") else self.cfg["coordinator"]
-                    if who:
-                        self.messenger.send(who, f"runaway-watch on {HOST}: disk space is back; resumed pid {item['pid']} (SIGCONT).")
-            self.events.append({"t": now, "kind": "resume", "unit": item["unit"], "enforced": item.get("fd") is not None})
-        self.paused = []
-        self.save_paused()
-
-    def check_paused_by_hand(self) -> None:
-        """An owner who ran kill -CONT took it back; stop tracking it."""
-        keep = []
-        for item in self.paused:
-            p = self.procs.get(item["pid"]) if item.get("pid") else None
-            if item.get("fd") is not None and (p is None or p.start != item["start"] or p.state not in ("T", "t")):
-                self.signaller.close(item["fd"])
-                continue
-            keep.append(item)
-        if len(keep) != len(self.paused):
-            self.paused = keep
-            self.save_paused()
-
-    def paused_rows(self) -> list[dict]:
-        return [{k: item[k] for k in ("pid", "start", "cmdline", "unit", "terminal")} for item in self.paused
-                if item.get("fd") is not None]
-
-    def persist_paused(self, rows: list[dict]) -> None:
-        write_json_atomic(self.own_state / "paused.json", rows, durable=True)
-
-    def save_paused(self) -> None:
-        if not self.enforce_signals:
-            return
-        try:
-            self.persist_paused(self.paused_rows())
-        except OSError as exc:
-            self.log("could not update paused.json", error=str(exc))
-
-    def adopt_paused(self) -> None:
-        """After a restart (enforcing only), keep resuming what this watchdog paused: each record must still be
-        the same process (pid, start time, cmdline) and still stopped. Anything else is dropped."""
-        try:
-            rows = json.loads((self.own_state / "paused.json").read_text())
-        except (OSError, ValueError):
-            return
-        for row in rows if isinstance(rows, list) else []:
-            try:
-                observed = P(pid=int(row["pid"]), start=int(row["start"]), cmdline=tuple(row["cmdline"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            fresh = self.fs.current(observed.pid)
-            if fresh is None or fresh.state not in ("T", "t"):
-                continue
-            fd = self.signaller.open_verified(observed)
-            if fd is not None:
-                self.paused.append({"fd": fd, "pid": observed.pid, "start": observed.start, "cmdline": list(observed.cmdline),
-                                    "unit": str(row.get("unit", "")), "terminal": str(row.get("terminal", ""))})
-        self.save_paused()
-
     # ------------------------------------------------ logs, du, shutdown
-
-    def log_tail(self, unit: Unit):
-        """A callable for the sender thread: last lines of the gate job's log, redacted. Owner messages only."""
-        lease = unit.owner.get("lease")
-        lines = self.cfg["log_tail_lines"]
-        if not lease or lease["pool"] != "job" or not JOB_NAME.fullmatch(lease["name"]) or not lines:
-            return None
-        name, jobs = lease["name"], self.gate_state / "jobs"
-
-        def tail() -> list[str]:
-            path = jobs / f"{name}.log"
-            if path.is_file():
-                with open(path, "rb") as stream:
-                    stream.seek(max(0, path.stat().st_size - 64 * 1024))
-                    text = stream.read().decode("utf-8", "replace").splitlines()[-lines:]
-            else:
-                result = subprocess.run(["journalctl", "--user", "-u", f"gate-job-{name}", "-n", str(lines),
-                                         "--no-pager", "-o", "cat"], capture_output=True, text=True, timeout=5)
-                text = result.stdout.splitlines()[-lines:]
-            return [redact(line)[:300] for line in text]
-
-        return tail
 
     def maybe_du(self, now: float) -> None:
         if not self.cfg["du_dirs"] or now < self.du_next or (self.du_thread and self.du_thread.is_alive()):
@@ -1783,15 +1525,6 @@ class Watchdog:
     def shutdown(self) -> None:
         for item in self.pending:
             self.signaller.close(item["fd"])
-        resume = self.enforce_signals and self.host and self.host.disk_free >= self.cfg["stop_disk_free_gb"] * GB
-        for item in self.paused:
-            if item.get("fd") is not None:
-                if resume:
-                    self.resume_if_safe(item)
-                self.signaller.close(item["fd"])
-        if resume:
-            self.paused = []
-            self.save_paused()
 
 
 # ---------------------------------------------------------------- service plumbing

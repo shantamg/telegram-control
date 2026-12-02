@@ -1,9 +1,10 @@
 # runaway-watch
 
-`deploy/runaway-watch.py` watches memory and disk growth on a Linux bot, says
-which agent started the work that is growing, and, only when enforcement is
-switched on, stops a clear runaway before the host runs out. It is one
-stdlib-only Python file. It ships **report-only**: with `enforce_signals` and
+`deploy/runaway-watch.py` watches memory and disk growth on a Linux bot and
+says which agent started the work that is growing. Only when enforcement is
+switched on, it stops a clear memory runaway before the host runs out. Disk
+pressure is only ever reported, plus the gate hold. It is one stdlib-only
+Python file. It ships **report-only**: with `enforce_signals` and
 `enforce_hold` off (the defaults), it logs and messages what it WOULD do and
 changes nothing.
 
@@ -17,8 +18,15 @@ server also ran.
 
 Its only inputs are `/proc`, `/sys/fs/cgroup`, the gate's state directory
 (`~/.local/state/resource-gate/`) and its own config. It treats text from
-agents, gate leases and logs as data to show (redacted). It never acts on
-that text.
+agents and gate leases as data to show (redacted). It never acts on that
+text. Log files are named in reports, never read.
+
+Every state file (gate leases, the hold flag, its own `offenders.json`) is
+read the same way. The reader opens it without following symlinks and
+without blocking. It accepts only a regular file, and reads a bounded number
+of bytes (leases 16 KB, the hold 4 KB). A FIFO, symlink, oversized or
+malformed file is skipped. A lease needs an integer `pid` and a `started`
+that is a finite number in a sane range, checked before it is converted.
 
 | Every 5 s (light tick) | Every 30 s (full tick) |
 | --- | --- |
@@ -38,9 +46,11 @@ cgroup. Its size is the summed RSS plus swap.
 1. a gate scope: the gate lease (`~/.local/state/resource-gate/*.json`) whose
    holder pid is an ancestor of the scope, and that lease's terminal. The
    lease is trusted only if its holder is the process that wrote it: the
-   lease's `started` is after boot (`btime`) and no earlier than the holder's
-   own start time (5 s slack). A lease left by a recycled pid is ignored;
-   attribution falls through to the next rule;
+   lease's `started` is after boot (`btime`), and the holder started no more
+   than 1 s after it (clock-tick rounding). A lease left by a recycled pid,
+   or one that cannot be verified, is ignored, and attribution falls through
+   to the next rule. Since reports carry no log contents, the residual risk
+   of a wrong lease is only a wrong owner name;
 2. `HC_TERMINAL_ID` from the process's own `/proc/<pid>/environ`;
 3. the nearest `claude` or `codex` ancestor's `HC_TERMINAL_ID`;
 4. otherwise unowned (uid and redacted command).
@@ -51,11 +61,16 @@ Each unit's history (one sample per full tick) is fitted by least squares
 over three windows. The repeat-offender factor `f` is 1, or 0.5 after two
 stops of the same terminal and command within 24 h.
 
-A new unit's first `startup_grace_min` (10 min) is startup, not growth. Those
-samples are left out of every fit. A test run whose workers take 5 or 6
-minutes to come up is therefore never "growing". A unit already running when
-the watchdog starts is dated from its process start time, so it gets no
-grace.
+A new unit's first `startup_grace_min` (5 min) is startup, not growth. Those
+samples are left out of every fit, so a test run whose workers take a few
+minutes to come up is not "growing". A unit already running when the
+watchdog starts is dated from its process start time, so it gets no grace.
+
+The grace delays the fast path. The earliest a new unit can be a fast-growth
+stop target is about 9.5 min after it appears: the 5 min grace, then a
+5-minute fast window that the fit accepts once it covers all but 1.5 full
+ticks (45 s), rounded up to the next full tick. `SecondReviewTest` pins this
+at 570 s. The host-level hold still applies during that time.
 
 | Growth class | Condition |
 | --- | --- |
@@ -89,8 +104,10 @@ not growing, so they are never flagged.
   by strength of evidence: an hour-long steady leak first, then 10-minute
   growth, then the fast path, then slope.
   - The target is one process: the eligible member that grew most over the
-    unit's qualifying window. Growth is tracked per pid and start time, so a
-    recycled pid starts from zero.
+    unit's qualifying window. Growth is tracked per pid, start time and
+    unit. A recycled pid, or a live process that moves into another unit (or
+    leaves and comes back), starts from a new baseline, so only growth while
+    continuously in that unit counts.
   - That process must explain at least half of the unit's growth. If none
     does (for example, the growth is in a protected child), nothing is
     killed: the unit is reported and new admissions are held.
@@ -103,28 +120,22 @@ not growing, so they are never flagged.
   pressure lasts and removes the flag after 2 min below WARN. It sends the
   coordinator one report with the unit table. The hold is also set while a
   runaway is being handled.
-- **Disk.** When free space on `disk_path` is under 3 GB, the watchdog looks
-  at the single process with the highest recent `write_bytes` rate (at least
-  2 MB/s). Only that pid is paused with SIGSTOP, and only if all of these
-  hold:
-  - it may be signalled (it is not protected);
-  - it has a regular file open on the same filesystem as `disk_path`
-    (`st_dev` of its `/proc/<pid>/fd` targets);
-  - it passes the postgres checks below.
-
-  `write_bytes` is per process, not per filesystem, so the open-file check
-  ties the writes to the full disk. When any check fails, it reports and
-  pauses nothing. It never falls back to another process.
-  - Nothing is lost while a process is paused, and no file is ever deleted.
-  - It is resumed with SIGCONT once free space is above 5 GB, but only if
-    the pid is still the same process (start time and cmdline) and still
-    stopped. A process resumed by hand is dropped from the list.
-  - Before free space gets that low, the owner gets a NOTICE or WARN with
-    the fill rate. The disk candidate is reassessed only when the unit table
-    changes or free space crosses the stop line, not every 5 s.
+- **Disk is report-only.** Nothing is ever signalled, paused or deleted for
+  disk. Free space on `disk_path` is fitted over 10 min.
+  - When the projected time to full is under 2 h (NOTICE) or 30 min (WARN),
+    or free space is under `stop_disk_free_gb` (3 GB, STOP), the watchdog
+    reports the top writers by `/proc/<pid>/io` `write_bytes` rate (at least
+    2 MB/s, up to three) to the top writer's owner. WARN and STOP also go to
+    the coordinator.
+  - The report says this is evidence, not proof: `write_bytes` counts writes
+    to every filesystem, not just `disk_path`.
+  - Under 3 GB free, the gate hold is set as for memory pressure (with
+    `enforce_hold`).
   - Every disk report lists the writer's open directories, including
     deleted-but-open files such as Chrome's `/dev/shm`, and, if configured,
     `du` of `du_dirs` run every 10 min at idle IO priority.
+  - The disk candidate is reassessed only when the unit table changes or
+    free space crosses the stop line, not every 5 s.
 
 ### Safety rules in the code
 
@@ -137,34 +148,16 @@ not growing, so they are never flagged.
   exec'd another program during the grace period, such as an agent, is not
   killed.
 - **Report-only really is.** With `enforce_signals` off, nothing is ever
-  signalled. That includes a pause left in `paused.json` by an earlier
-  enforcing run: such pauses are adopted only when enforcing, and only if
-  each pid is still the same process and still stopped. `once` builds an
-  observe-only watchdog with no adoption, no hold changes and no signals.
-- **Pauses are recorded before they happen.** The pause is written to
-  `~/.local/state/runaway-watch/paused.json` (atomic rename plus `fsync` of
-  the file and its directory) before the SIGSTOP. If that write fails, the
-  pause is declined. A restart therefore always knows what to resume. The
-  resume command in the report lists only the pid actually paused.
-- **SIGSTOP and postgres (R5).** It never pauses:
-  - postgres itself, or a process that looks like a client of it: `psql`,
-    `pg_dump`, `pg_restore`, `pgbench` and the like by name, or anything
-    with `libpq` in `/proc/<pid>/maps` (psycopg, ruby-pg, and so on);
-  - a process with a TCP socket on port 5432 (always checked;
-    `postgres_ports` can only add ports), read from the target's own network
-    namespace (`/proc/<pid>/net/tcp*`);
-  - a process with a unix socket bound to, or connected to, `.s.PGSQL.*`,
-    read from `/proc/<pid>/net/unix`. Socket peers come from netlink
-    `sock_diag`, the data `ss -x` shows, read with the stdlib. A peer it
-    cannot resolve, unix sockets in a different network namespace (whose
-    peers netlink cannot see from here), or any error means it declines and
-    reports instead.
-
-  A pure-JavaScript client such as node `pg` loads no library, so it is
-  caught only through its socket. A connection opened in the milliseconds
-  between the check and the SIGSTOP is not caught. Every pause report says
-  how to resume: `kill -CONT <pid>`, and that the watchdog resumes it by
-  itself.
+  signalled. `once` builds an observe-only watchdog with no hold changes and
+  no signals.
+- **The hold says what happened.** The hold report states its real outcome:
+  `hold set`, `would hold (report-only)`, or `hold FAILED: <error>` (a failed
+  write is retried every 60 s). It also says that a hold only affects new
+  gate admissions; running work is untouched.
+- **A hold survives a restart.** A hold left by an earlier run is not
+  cleared at startup. When enforcing, it is adopted: refreshed while the
+  pressure lasts, and cleared after 2 min of calm. Report-only leaves it to
+  expire.
 - **Protected.** `sshd`, `tailscaled`, `systemd*`, `journald`, `postgres`,
   `hc`, `herdr*`, `tmux`, `claude` and `codex` processes and their direct
   shells, the gate, the watchdog and its ancestors, kernel threads, every
@@ -176,7 +169,9 @@ not growing, so they are never flagged.
 Each report gives:
 
 - what: pid, redacted command, cwd, gate scope and lease, owner and how it
-  was found;
+  was found, and for a gate job the path of its log
+  (`~/.local/state/resource-gate/jobs/<name>.log`, or the `journalctl`
+  command). The log's contents are never read or sent;
 - why: size and percentage of RAM, slope, window and R², headroom, PSI,
   projected exhaustion;
 - the peak size;
@@ -191,7 +186,7 @@ for 10 min, or fails to receive it. Everything is logged to the journal.
 
 - From `/proc/<pid>/environ` only `HC_TERMINAL_ID` is kept. The rest is
   discarded at once and never logged.
-- Commands and log lines are redacted before they leave the process.
+- Commands are redacted before they leave the process.
   Commands are redacted one argument at a time before joining, so a value
   with spaces in it (`--password 'two words'`, `API_TOKEN=a b c`) is hidden
   whole. Redacted forms:
@@ -202,16 +197,20 @@ for 10 min, or fails to receive it. Everything is logged to the journal.
   - `user:pass@` in URLs;
   - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens, and JWTs;
   - hex strings of 32 or more characters, and mixed-case base64 strings of
-    32 or more characters, with or without digits.
+    32 or more characters, with or without digits;
+  - mixed-case strings of 36 or more base64 characters that contain `/` or
+    `+` and no digits. A run that starts with `/` or `~` and has no `+` is
+    kept as a path.
+
+  On macOS, `ps` loses argument boundaries, so reports show only the
+  executable name.
 - The repeat-offender record (`~/.local/state/runaway-watch/offenders.json`)
   stores a 16-character SHA-256 id of the command shape, never its
   arguments.
-- NUL and terminal control characters are stripped from every message. The
+- NUL and every C0 and C1 control character except newline and tab
+  (including U+009B, the one-byte CSI) are stripped from every message. The
   sender thread survives any error in one message, and the main loop
   restarts it if it ever dies.
-- The last 20 lines of a gate job's log (its `jobs/<name>.log`, or
-  `journalctl --user -u gate-job-<name>`) go to the owner terminal only,
-  never to the coordinator.
 
 ## Privilege (R6)
 
@@ -293,20 +292,18 @@ sudo systemctl disable --now runaway-watch@ubuntu.service
 sudo rm /etc/systemd/system/runaway-watch@.service && sudo systemctl daemon-reload
 sudo rm -r /usr/local/lib/runaway-watch /etc/runaway-watch
 rm -f ~ubuntu/.local/state/resource-gate/hold.flag          # the gate also ignores it once expired
-cat ~ubuntu/.local/state/runaway-watch/paused.json          # only with enforce_signals: kill -CONT each pid listed
 rm -r ~ubuntu/.local/state/runaway-watch
 ```
 
-A clean stop resumes anything it paused if disk space allows. Until `until`
-passes, a hold can also be lifted by deleting `hold.flag`, and `gate off`
-bypasses everything.
+Until `until` passes, a hold can also be lifted by deleting `hold.flag`, and
+`gate off` bypasses everything.
 
 ## macOS
 
 It stays report-only. There are no cgroups, PSI or pidfds. Headroom is
 `kern.memorystatus_level` × `hw.memsize`, processes come from `ps`, and
-owners come from ancestry only, because the environment is not read. Writes
-are not measured, signals and holds are never enabled, and `once` works. A
+owners come from ancestry only, because the environment is not read. Reports
+show only each command's executable name. Writes are not measured, signals and holds are never enabled, and `once` works. A
 launchd agent is not shipped. To try it, run `runaway-watch.py run --config
 <path>` from a LaunchAgent with `KeepAlive`.
 
@@ -324,33 +321,25 @@ cover:
 - PID reuse aborting the signal;
 - environ reduced to `HC_TERMINAL_ID`;
 - redaction;
-- no log tail to the coordinator;
-- the SIGSTOP refusal over TCP and unix sockets, and failing closed;
-- pause and resume;
+- disk reports with no signal even when enforcing, the top writers in order,
+  and no pause machinery left in the source;
 - protected processes;
 - repeat offenders;
-- invalid configs;
-- the netlink parser.
+- invalid configs.
 
-`ReviewRegressionTest` adds one regression test per finding of the
-independent review of PR #33. Each was written first and seen failing:
-- SIGKILL aborted after an exec;
-- report-only and `once` never adopting or resuming, and resume only while
-  still stopped;
-- writer attribution: per pid, filesystem, no fallback;
-- the postgres guard: 5432 always checked, the target's namespace,
-  unresolved peers, libpq;
-- the target must explain the unit's growth;
-- growth history keyed by pid and start time;
-- a startup ramp never outranking a leak;
-- redaction of argv values with spaces, digit-less base64 and JWTs;
-- opaque repeat ids;
-- the durable pause intent;
-- recycled lease holders;
-- no tail to a coordinator that owns the unit;
-- control characters, and a sender thread that survives errors;
-- no expensive work on suppressed reports;
-- a symlinked or oversized config.
+`ReviewRegressionTest` keeps the regression tests for the first review's
+findings that still apply. `SecondReviewTest` adds one per fix from the
+second review, each written first and seen failing:
+- growth history restarting when a live pid changes unit;
+- FIFO, symlinked, oversized and malformed state files skipped without
+  stalling;
+- a prior hold left to expire or be reassessed;
+- digit-less base64 with `/` or `+`, and the macOS executable-only command;
+- the 1 s lease allowance;
+- the hold outcome text;
+- stop text built only when sent;
+- C1 controls;
+- the startup grace and the time to the first fast-path target.
 
 `tests/test_resource_gate.py` covers the hold. Admission, the hook and
 `check spawn` refuse while it is current. Waiters keep waiting and are
@@ -379,7 +368,7 @@ It produces:
 | --- | --- | --- |
 | NOTICE to t1 (Blender's owner) | 02:17:30 | Blender passes 3.2 GB (10% of RAM) with more than 60 min of R² ≈ 1 growth |
 | WARN to t1 and the coordinator, and the WOULD-hold report | 06:59:40 | the last jest run takes headroom under 5% of RAM and PSI `full avg60` over 10%; Blender is projected to exhaust memory in 71 min, so it is not yet a runaway |
-| STOP (would) of pid 2001, Blender's scope | 07:00:00 | headroom 1.0 GB, Blender projected to exhaust it in 43 min |
+| STOP (would) of pid 2001, Blender | 07:00:00 | headroom 1.0 GB, Blender projected to exhaust it in 43 min |
 
 The replay checks that nothing else is ever flagged or targeted.
 
@@ -389,5 +378,5 @@ produces NOTICE 02:17:30, WARN and WOULD-hold 07:00:20, and WOULD-STOP
 07:01:45. Blender is still the only target, and no test run is ever counted
 as growing.
 
-Not verified: a run on a real bot. No real pidfd signal, netlink dump,
-cgroup or `hc send` has been exercised by these tests.
+Not verified: a run on a real bot. No real pidfd signal, cgroup or `hc send`
+has been exercised by these tests.

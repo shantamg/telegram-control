@@ -2746,8 +2746,9 @@ critical. When the host is under pressure but nothing is a runaway, it never
 kills; instead it holds gate admissions.
 
 Enforcement is two config switches, both off: `enforce_signals` (SIGTERM, then
-SIGKILL, through a verified pidfd; SIGSTOP and SIGCONT for disk writers, never
-for a process connected to postgres) and `enforce_hold`. With them off, it
+SIGKILL, to one memory-runaway process, through a verified pidfd) and
+`enforce_hold`. Disk pressure is only reported: it names the top writers as
+evidence, not proof, and sets the hold. With them off, it
 logs and `hc send`s what it WOULD do. It runs as a system unit with
 `User=ubuntu`, so systemd can give it `OOMScoreAdjust=-1000`, `Nice=-5` and
 realtime IO, but it has no more power than the agents it watches. Design,
@@ -2761,28 +2762,31 @@ The file is not `*.json`, so `leases()`, including an older installed gate,
 never reads it as a lease. The read is bounded to 4 KB, from a regular file
 opened without following symlinks, and fails open on any error.
 
-An independent review of the first version found 9 high and 5 medium issues.
-All were fixed, each with a regression test written first:
-- the SIGKILL after the grace period re-verifies identity and protection;
-- report-only never adopts or resumes a pause;
-- only the one pid writing to the full filesystem is paused, never a
-  fallback;
-- the postgres guard always checks 5432, reads the target's network
-  namespace, declines unresolved peers, and refuses libpq clients;
-- a stop target must explain the unit's growth;
-- a startup grace keeps test-run ramps from outranking a leak;
-- argv redaction happens before joining, and repeat ids are opaque;
-- the pause intent is written durably before SIGSTOP;
-- lease holders are verified against the lease time;
-- a coordinator never gets a log tail;
-- the sender survives bad messages;
-- suppressed reports do no work;
-- the config is read through one descriptor opened without following
-  symlinks.
+Two independent reviews shaped the current version.
+- The first found 9 high and 5 medium issues, each fixed with a regression
+  test written first. Examples: the SIGKILL after the grace period
+  re-verifies identity and protection; a stop target must explain the unit's
+  growth; a startup grace keeps test-run ramps from outranking a leak; argv
+  is redacted before joining; repeat ids are opaque; the config is read
+  through one descriptor opened without following symlinks.
+- After the second review, the scope was reduced rather than patched
+  further:
+  - disk pressure became report-only, which removed SIGSTOP and SIGCONT, the
+    pause records and their recovery, the postgres, libpq and unix-peer
+    guard, and the netlink parser;
+  - log tails were removed from messages, which now give the job log's path;
+  - per-process growth is keyed by unit as well as pid and start time;
+  - every state file goes through one bounded, non-blocking, no-follow
+    reader;
+  - a prior hold is no longer cleared at startup;
+  - the hold report states its real outcome;
+  - lease trust allows 1 s;
+  - C1 controls are stripped;
+  - the startup grace is 5 min.
 
 Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
 3.9, against fake `/proc`, cgroup, PSI and meminfo trees. In the outage
 replay, the owner gets a NOTICE at 02:17:30. At 06:59:40 a WARN goes to the
 owner and coordinator, along with a WOULD-hold, when the last jest run pushes
-headroom under 5% of RAM. At 07:00:00 the watchdog would stop Blender's scope,
-and only that scope. It has not run on a bot.
+headroom under 5% of RAM. At 07:00:00 the watchdog would stop Blender (pid
+2001), and nothing else. It has not run on a bot.
