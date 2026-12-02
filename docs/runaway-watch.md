@@ -1,0 +1,280 @@
+# runaway-watch (observe and log only)
+
+`deploy/runaway-watch.py` watches memory and disk growth on a Linux bot, says
+which agent started the work that is growing, and writes what it sees to its
+log. That is all it does. It never signals or pauses a process, writes a
+file, starts a process or sends a message. Its one output is one JSON object
+per line on stdout, which systemd puts in the journal. It is one stdlib-only
+Python file.
+
+It exists because of the 2026-12-02 mmc-bot outage (8 CPUs, 32 GB, no swap).
+Between 07:00 and 07:08 the host stopped answering at load 214. The kernel
+OOM-killed a `gate job` Blender at 9.7 GB, which had grown about 1.4 GB/h for
+seven hours, while four heavy gate runs and an ungated 3 GB ts-node dev
+server also ran.
+
+This is stage 1: see what it would flag on real hosts before anything acts on
+it. Enforcement (stopping a runaway, holding the gate, messaging the owner)
+is kept on a separate branch for later and is not part of this program.
+
+## What it reads
+
+Its only inputs are `/proc`, `/sys/fs/cgroup`, the gate's lease files
+(`~/.local/state/resource-gate/*.json`, read only) and its own config. Text
+from agents and leases is logged redacted and never acted on. Log files are
+named in events, never read.
+
+| Every 5 s (light tick) | Every 30 s (full tick) |
+| --- | --- |
+| `MemAvailable + SwapFree` (headroom), memory and IO PSI, free space on `disk_path` | every process: stat, status (RSS + swap), cgroup, `write_bytes`; cmdline and `HC_TERMINAL_ID` once per process image |
+
+Lease files are opened without following symlinks and without blocking. Only
+a regular file of at most 16 KB is read. A FIFO, symlink, oversized or
+malformed file is skipped. A lease needs an integer `pid` and a `started`
+that is a finite number in a sane range, checked before it is converted.
+
+**Units.** A process in a gate scope (`*.scope` or `*.service` directly under
+`gate.slice` or `gate-background.slice`) belongs to that scope. Its size is
+the cgroup's `memory.current` minus page cache, plus shmem and swap. Any
+other process belongs to the tree below the nearest boundary: an agent (its
+direct child starts the unit, so one test run with many workers is one
+unit), pid 1, `systemd`, tmux, Herdr, `hc`, `sshd`, a change of user, or a
+change of cgroup. A tree's size is the summed RSS plus swap of its processes.
+Pages shared between them (forked workers, shared libraries) are counted
+more than once. PSS from `smaps_rollup` would fix that, but reading it walks
+every page table of every process every 30 s and takes each process's
+memory-map lock, which is not cheap on a host that is already thrashing. So
+each event carries `size_basis` saying which measure was used.
+
+**Owner**, in order:
+
+1. a gate scope: the gate lease whose holder pid is an ancestor of the scope,
+   and that lease's terminal. The lease is trusted only if its `started` is
+   after boot and its holder started no more than 1 s after it. A lease left
+   by a recycled pid, or one that cannot be verified, is ignored;
+2. `HC_TERMINAL_ID` from the process's own `/proc/<pid>/environ` (nothing
+   else from the environment is kept);
+3. the nearest `claude` or `codex` ancestor's `HC_TERMINAL_ID`;
+4. otherwise unowned (with the uid).
+
+## What it flags
+
+Each unit's history (one sample per full tick) is fitted by least squares
+over three windows. A new unit's first `startup_grace_min` (5 min) is left
+out of every fit, so a test run whose workers take a few minutes to come up
+is not "growing". A unit already running when the observer starts is dated
+from its process start time.
+
+| Growth class | Condition |
+| --- | --- |
+| steady leak | slope >= 0.5 GB/h over a full 60 min window, R² >= 0.9, size >= 10% RAM |
+| sustained growth | slope > 1 GB/h over a full 10 min window, R² > 0.8, and the last 5 min still above half that |
+| fast growth | slope > 0.5 GB/min over 5 min, R² >= 0.8, and the last 2.5 min still above half that |
+
+Size alone never qualifies. `growth` in an event names the shortest window
+that qualified, and `leak_fit` is added when the 60-minute leak fit also
+holds.
+
+- **Projected exhaustion.** For the host, headroom divided by the summed
+  slopes of the growing units. For one unit, headroom divided by its own
+  slope.
+- **Runaway** means all three of: the unit is growing; it is larger than 15%
+  of RAM, or its own slope exhausts the host within 60 min; and the
+  projected exhaustion is under 60 min.
+
+| Host level | Condition |
+| --- | --- |
+| critical | headroom < 5% of RAM, or memory PSI `full avg10` > 30% for 20 s |
+| warn | projected exhaustion < 30 min, or memory PSI `full avg60` > 10% |
+
+| Event | Condition |
+| --- | --- |
+| `notice` | a unit with a steady leak, or growing with projected exhaustion < 2 h |
+| `warn` | a growing unit, and projected exhaustion < 30 min or the host at warn or critical |
+| `would-stop` | a runaway while the host is critical. Every such unit gets one, ranked by evidence: steady leak, then sustained, then fast growth, then slope (`rank` of `of`) |
+| `host-warn`, `host-critical` | the host level, its reasons and the ten largest units |
+| `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB) |
+| `scan-skipped` | memory PSI `full avg10` >= 20%: the full scan is skipped and the cached unit table used for up to 5 min |
+| `tick-failed` | an exception in one tick (the observer carries on) |
+| `started` | at startup, with any config problems |
+
+A `would-stop` names the one process it would have chosen (`target`): the
+eligible member that grew most over the unit's qualifying window, if that
+explains at least half of the unit's growth. Growth is tracked per pid,
+start time and unit, so a recycled pid or a process that changes unit starts
+from a new baseline. Agents, their shells, other users' processes, kernel
+threads and the protected names (`sshd`, `tailscaled`, `systemd*`,
+`journald`, `postgres`, `hc`, `herdr*`, `tmux`, `claude`, `codex`, the gate,
+the observer, and the config's `protected` patterns) are never named. When
+nothing qualifies, `no_target` says why.
+
+Disk events list the top writers by `/proc/<pid>/io` `write_bytes` rate (at
+least 2 MB/s, up to three) and their open directories, including
+deleted-but-open files such as Chrome's `/dev/shm`. `write_bytes` counts
+writes to every filesystem, so this is evidence, not proof, and the event
+says so.
+
+## How often it logs
+
+- The same event for the same unit (or the host) at most once every
+  `event_repeat_min` (30 min).
+- At most `max_events_per_hour` (60) events in any hour, across the host.
+  Events over the cap are dropped. The next event that is logged carries
+  `suppressed_events`, the number of distinct events held back.
+- An event's fields (command lines, cwd, open files) are read and redacted
+  only when the event is actually logged.
+
+The outage replay below produces 14 lines in seven hours.
+
+## Event fields and privacy
+
+Unit events carry `unit`, `unit_kind`, `pid` and `command` of the unit's
+root, `cwd`, `owner` and `owner_via`, `size_bytes`, `peak_bytes`, `pct_ram`,
+`size_basis`, `growth`, `slope_gb_h`, `window_min`, `r2`,
+`projected_exhaustion_min`, and the host's memory and PSI. A gate-scope unit
+adds `lease` (pool, slot, job name, age) and, for a `gate job`, the path of
+its log and its `journalctl` command.
+
+- Every command line is clipped before it is redacted: each argument to 256
+  characters and the whole to 4 KB, cutting back to the last space so a cut
+  never leaves the head of a token. Any other text is clipped to 4 KB. So
+  redaction costs under a millisecond whatever an agent puts in its argv
+  (the earlier version took 114 s on a 100 KB argument).
+- Redaction works one argument at a time before joining, so a value with
+  spaces in it is hidden whole. It hides:
+  - `name=value`, `name: value` and `--flag value` where the name contains
+    token, secret, key, password, passwd, auth, credential, cookie or
+    session;
+  - secrets given to well-known tools, as separate arguments or inside a
+    `bash -c` string: `curl -u user:pw` (and `--user`, `-U`,
+    `--proxy-user`), `sshpass -p`, `docker login -p`/`--password`,
+    `redis-cli -a`, `openssl … pass:…` and `-k`, `mysql -pPW`, and
+    `echo PW | sudo -S` (or `printf … | sudo --stdin`);
+  - Bearer and Basic credentials, and `user:pass@` (or `:pass@`) in URLs;
+  - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens, and JWTs;
+  - hex strings of 32 or more characters, mixed-case base64 strings of 32 or
+    more characters, and digit-less mixed-case runs of 32 or more with `/`
+    or `+` in them (a run that starts with `/` or `~` and has no `+` is kept
+    as a path).
+- A gate job's log path is given only when its job name passes redaction
+  unchanged.
+- Lines are written with `json.dumps(ensure_ascii=True)`, so control
+  characters arrive escaped and every event is exactly one line.
+
+## Service unit
+
+`deploy/runaway-watch@.service` is a system unit with `User=%i`, enabled as
+`runaway-watch@ubuntu`. Run as `ubuntu`, it can read the agents' `/proc`
+entries; other users' processes are visible but never named as targets.
+
+- `ExecStart=/usr/bin/python3 -I …`: isolated mode ignores `PYTHON*`
+  variables and the user's site-packages, and does not put the script's
+  directory first on the import path.
+- `OOMScoreAdjust=-1000` and `Nice=-5` are applied by the system manager
+  before it switches user, so the observer outlives the pressure it reports.
+  They are safe here only because it starts no child process that could
+  inherit them; the tests check the source cannot start one.
+- `MemoryMax=256M` bounds the observer itself, and `LimitCORE=0` means a
+  crash never writes a core dump of memory that held command lines.
+- `Type=notify` with `WatchdogSec=60`: it reports ready and pings the
+  watchdog over the notify socket (stdlib `socket`), so a hung tick restarts
+  it.
+- No listener, `NoNewPrivileges`, `ProtectSystem=full` and related
+  hardening. It needs no `XDG_RUNTIME_DIR` and no user session.
+
+The code and config are root-owned (`/usr/local/lib/runaway-watch/`,
+`/etc/runaway-watch/config.json`). The config is opened once without
+following symlinks; that descriptor is checked (regular file, at most 64 KB,
+owned by root or the service user, not group- or world-writable) and then
+read. Its contents are checked against a schema with bounds. Any problem
+means the built-in defaults, and the `started` event lists the problems.
+
+## Install (not done by this change)
+
+On each bot, from a checkout:
+
+```sh
+sudo install -D -o root -g root -m 0755 deploy/runaway-watch.py /usr/local/lib/runaway-watch/runaway-watch.py
+sudo install -D -o root -g root -m 0644 deploy/runaway-watch@.service /etc/systemd/system/runaway-watch@.service
+sudo install -D -o root -g root -m 0644 deploy/runaway-watch.example.json /etc/runaway-watch/config.json
+sudo -u ubuntu /usr/bin/python3 -I /usr/local/lib/runaway-watch/runaway-watch.py check-config
+sudo -u ubuntu /usr/bin/python3 -I /usr/local/lib/runaway-watch/runaway-watch.py once | jq   # one scan
+sudo systemctl daemon-reload
+sudo systemctl enable --now runaway-watch@ubuntu.service
+```
+
+## Reading its log
+
+```sh
+journalctl -u runaway-watch@ubuntu -o cat | jq
+journalctl -u runaway-watch@ubuntu -o cat -f | jq 'select(.event != "started")'
+journalctl -u runaway-watch@ubuntu -o cat --since today \
+  | jq -c 'select(.event == "would-stop") | {t: (.t | todate), unit, owner, target, no_target, reasons}'
+```
+
+`-o cat` prints only the message, which is the JSON object. If Python ever
+prints a traceback outside a tick, `jq -R 'fromjson? // empty'` skips the
+non-JSON lines.
+
+## Undo
+
+```sh
+sudo systemctl disable --now runaway-watch@ubuntu.service
+sudo systemctl reset-failed runaway-watch@ubuntu.service    # clears a failed state; harmless if none
+sudo rm /etc/systemd/system/runaway-watch@.service
+sudo systemctl daemon-reload
+sudo rm -r /usr/local/lib/runaway-watch /etc/runaway-watch
+```
+
+It leaves nothing else behind: no state files, no gate changes.
+
+## Other platforms
+
+It runs on Linux only. Elsewhere, `run` and `once` print one `unsupported`
+event and exit with status 2.
+
+## Verification
+
+`tests/test_runaway_watch.py` builds fake `/proc`, `/sys/fs/cgroup`, PSI and
+meminfo trees on disk and runs the real parsers against them. Every event
+goes through the real stdout logger. It covers:
+
+- attribution order, grouping, lease trust and hostile lease files;
+- steady tsc, postgres and dev servers never flagged; the 10%-of-RAM leak
+  notice;
+- pressure with no runaway: a `host-critical` event and no `would-stop`;
+- `would-stop` naming one process, every candidate in the same tick in
+  order of evidence, protected processes never named, a target that must
+  explain the growth, the startup grace (first fast-path target 570 s after
+  a unit appears) and a startup ramp never outranking a leak;
+- disk events with the writers in order;
+- the per-unit and per-hour caps, and fields built only for logged events;
+- redaction, including the tools above, and a 128 KB argument (several
+  pathological shapes) costing under 50 ms;
+- config validation, the unit file's settings, and a source scan: the
+  module contains no `subprocess`, `os.kill`, `pidfd`, `send_signal`,
+  `hold.flag`, `mkstemp`, `os.replace`, `.unlink(`, file writes or write
+  flags, and `hc` only as a process name to recognise;
+- no token-shaped literal in the test file (fixtures are built at runtime).
+
+**Outage replay** (`OutageReplayTest`, revision R1). The trace runs from
+00:00 to 07:08:50 in 5 s steps:
+
+- Blender grows linearly from 0.4 GB at 00:12 to 9.7 GB at 07:08;
+- four agents, Herdr, postgres at 1.3 GB, and the ungated ts-node at 3.0 GB;
+- a gated tsc at 2.4 GB from 05:40, and gated jest runs at 06:15, 06:35 and
+  06:58;
+- `MemAvailable` reaching about 0 at 07:08, and memory PSI driven by
+  headroom.
+
+| Event | Time | Cause |
+| --- | --- | --- |
+| `notice` for Blender (owner t1) | 02:17:30 | Blender passes 3.2 GB (10% of RAM) with more than 60 min of R² ≈ 1 growth |
+| `warn` for Blender, and `host-critical` | 06:59:40 | the last jest run takes headroom under 5% of RAM; Blender is projected to exhaust memory in 71 min, so it is not yet a runaway |
+| `would-stop` naming pid 2001, Blender | 07:00:00 | headroom 1.0 GB, Blender projected to exhaust it in 43 min |
+
+Nothing else is ever flagged or named. With each jest run's workers started
+90 s apart, the times are 02:17:30, 07:00:20 and 07:01:45, and no test run
+is counted as growing.
+
+Not verified: a run on a real bot.

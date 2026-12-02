@@ -1,0 +1,1123 @@
+import base64
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "deploy/runaway-watch.py"
+UNIT_FILE = ROOT / "deploy/runaway-watch@.service"
+SPEC = importlib.util.spec_from_file_location("runaway_watch", SOURCE)
+rw = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(rw)
+
+GB = rw.GB
+UID = os.getuid()
+USER = f"/user.slice/user-{UID}.slice/user@{UID}.service"
+APP = f"{USER}/app.slice/herdr.service"
+GATE = f"{USER}/gate.slice"
+
+T0 = 1_800_000_000.0
+BOOT = T0 - 1_000_000  # process start ticks (pid*10, 100 Hz) land shortly after boot
+
+
+def scope(name):
+    return f"{GATE}/{name}.scope"
+
+
+def unit_key(name):
+    return "scope:" + scope(name)
+
+
+class FakeHost:
+    """A fake /proc, /sys/fs/cgroup, PSI and meminfo tree on disk, read by the real ProcFS."""
+
+    def __init__(self, root: Path, total_gb=32):
+        self.proc, self.cg = root / "proc", root / "cgroup"
+        (self.proc / "pressure").mkdir(parents=True)
+        self.cg.mkdir()
+        (self.proc / "stat").write_text(f"cpu  1 2 3 4\nbtime {int(BOOT)}\n")
+        self.disk = root / "disk"
+        (self.disk / "out").mkdir(parents=True)
+        self.total = int(total_gb * GB)
+        self.disk_free = 50 * GB
+        self.fs = rw.ProcFS(self.proc, self.cg)
+        self.fs.statvfs = lambda _path: SimpleNamespace(f_bavail=self.disk_free // 4096, f_frsize=4096,
+                                                        f_blocks=200 * GB // 4096)
+        self.memory(self.total // 2)
+        self.pressure()
+        self.state = {}
+
+    def memory(self, available, swap_free=0):
+        (self.proc / "meminfo").write_text(
+            f"MemTotal: {self.total // 1024} kB\nMemFree: 0 kB\nMemAvailable: {max(int(available), 0) // 1024} kB\n"
+            f"SwapTotal: {swap_free // 1024} kB\nSwapFree: {swap_free // 1024} kB\n")
+
+    def pressure(self, full10=0.0, full60=0.0, io10=0.0, io60=0.0):
+        for kind, (a10, a60) in (("memory", (full10, full60)), ("io", (io10, io60))):
+            (self.proc / "pressure" / kind).write_text(
+                f"some avg10={a10:.2f} avg60={a60:.2f} avg300=0.00 total=0\n"
+                f"full avg10={a10:.2f} avg60={a60:.2f} avg300=0.00 total=0\n")
+
+    def add(self, pid, ppid, comm, cmdline, rss=0, uid=UID, env=None, cgroup=APP, start=None, cpu=0, wbytes=0,
+            state="S"):
+        directory = self.proc / str(pid)
+        (directory / "fd").mkdir(parents=True, exist_ok=True)
+        env = env or {}
+        (directory / "environ").write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in env.items()))
+        (directory / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in cmdline))
+        (directory / "cgroup").write_text(f"0::{cgroup}\n")
+        if not (directory / "cwd").is_symlink():
+            os.symlink(f"/home/ubuntu/work/{comm}", directory / "cwd")
+        self.state[pid] = {"ppid": ppid, "comm": comm, "start": start if start is not None else pid * 10, "cpu": cpu,
+                           "state": state, "uid": uid, "rss": int(rss), "wbytes": wbytes}
+        self._stat(pid)
+        self._status(pid)
+        self._io(pid)
+
+    def _stat(self, pid):
+        s = self.state[pid]
+        rest = [s["state"], s["ppid"], *[0] * 9, s["cpu"], 0, *[0] * 6, s["start"], *[0] * 10]
+        (self.proc / str(pid) / "stat").write_text(f"{pid} ({s['comm']}) {' '.join(map(str, rest))}\n")
+
+    def _status(self, pid):
+        s = self.state[pid]
+        (self.proc / str(pid) / "status").write_text(
+            f"Name:\t{s['comm']}\nUid:\t{s['uid']}\t{s['uid']}\t{s['uid']}\t{s['uid']}\n"
+            f"VmRSS:\t{s['rss'] // 1024} kB\nVmSwap:\t0 kB\n")
+
+    def _io(self, pid):
+        (self.proc / str(pid) / "io").write_text(f"rchar: 0\nwchar: 0\nread_bytes: 0\nwrite_bytes: {self.state[pid]['wbytes']}\n")
+
+    def set(self, pid, **changes):
+        if "rss" in changes:
+            changes["rss"] = int(changes["rss"])
+        self.state[pid].update(changes)
+        if {"rss", "uid"} & changes.keys():
+            self._status(pid)
+        if {"start", "cpu", "state", "ppid", "comm"} & changes.keys():
+            self._stat(pid)
+        if "wbytes" in changes:
+            self._io(pid)
+
+    def set_cmdline(self, pid, cmdline):
+        (self.proc / str(pid) / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in cmdline))
+
+    def cgroup_memory(self, path, size, file_cache=0):
+        directory = self.cg / path.lstrip("/")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "memory.current").write_text(f"{int(size + file_cache)}\n")
+        (directory / "memory.stat").write_text(f"anon {int(size)}\nfile {int(file_cache)}\nshmem 0\n")
+
+    def move(self, pid, cgroup):
+        (self.proc / str(pid) / "cgroup").write_text(f"0::{cgroup}\n")
+
+    def disk_file(self, pid, fd, name):
+        """An open regular file on the pressured filesystem."""
+        target = self.disk / "out" / name
+        target.write_bytes(b"x")
+        os.symlink(str(target), self.proc / str(pid) / "fd" / str(fd))
+
+
+class Harness:
+    """An observer over a FakeHost. Every event goes through the real stdout logger into `lines`."""
+
+    def __init__(self, test, cfg=None, total_gb=32):
+        self.dir = tempfile.TemporaryDirectory()
+        test.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.host = FakeHost(root, total_gb)
+        self.gate_state = root / "gate-state"
+        self.gate_state.mkdir()
+        self.lines = []
+        self.cfg = {**rw.DEFAULTS, "disk_path": str(self.host.disk), **(cfg or {})}
+        self.wd = self.build()
+        self.host.add(1, 0, "systemd", ["/sbin/init"], uid=0, cgroup="/init.scope")
+        self.host.add(400, 1, "systemd", ["/usr/lib/systemd/systemd", "--user"], cgroup=f"{USER}/init.scope")
+        self.host.add(500, 400, "herdr-core", ["herdr-core", "serve"], rss=0.2 * GB)
+
+    def build(self):
+        return rw.Observer(self.cfg, self.host.fs, self.emit, gate_state=self.gate_state, pid=99999)
+
+    def emit(self, record):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rw.stdout_log(record)
+        self.lines.extend(out.getvalue().splitlines())
+
+    def agent(self, pid, terminal, comm="claude", rss=0.6 * GB):
+        self.host.add(pid, 500, comm, [comm, "--dangerously-skip-permissions"], rss=rss, env={"HC_TERMINAL_ID": terminal})
+
+    def lease(self, name, pid, terminal, pool="heavy", slot=1, job="run", command="npm test", started=None):
+        if started is None:  # written by the holder just after it started
+            started = BOOT + self.host.state[pid]["start"] / 100 + 1
+        (self.gate_state / f"{name}.json").write_text(json.dumps(
+            {"pool": pool, "slot": slot, "pid": pid, "terminal": terminal, "name": job, "command": command,
+             "cwd": "/home/ubuntu/work", "started": started}))
+
+    def run(self, start, end, step=30, full_every=30, before=None, full=True):
+        t, next_full = start, start
+        while t < end:
+            if before:
+                before(t)
+            self.wd.light_tick(t)
+            if full and t >= next_full:
+                self.wd.full_tick(t)
+                next_full += full_every
+            self.wd.evaluate(t)
+            t += step
+
+    def events(self, kind=None, unit=None):
+        return [e for e in self.wd.events if (kind is None or e["event"] == kind) and (unit is None or e.get("unit") == unit)]
+
+    def output(self):
+        return "\n".join(self.lines)
+
+
+# Every fake credential is assembled at runtime, so no literal in this file has a token's shape for push
+# protection or a secret scanner to find (test_no_literal_in_this_file_has_a_token_shape checks this file).
+LOWER = "abcdefghijklmnopqrstuvwxyz"
+UPPER = LOWER.upper()
+MIXED = "".join(u + l for u, l in zip(UPPER, LOWER))  # AaBbCc...
+FAKE_BEARER = LOWER[:6] + "1234567890" + LOWER[-3:]
+FAKE_GITHUB = "gh" + "p_" + LOWER + "0123"
+FAKE_AWS_KEY_ID = "AK" + "IA" + UPPER[:16]
+FAKE_OPENAI = "s" + "k-" + "proj-" + LOWER[:22]
+FAKE_SLACK = "xo" + "xb-" + "123456789012-" + LOWER[:10]
+FAKE_BASE64 = base64.b64encode(b"secret-that-is-long-enough-to-matter\xd1").decode()
+FAKE_HEX = hashlib.sha256(b"fixture").hexdigest()
+FAKE_COOKIE = FAKE_HEX[:16]
+FAKE_SESSION = FAKE_HEX[16:24]
+FAKE_API_KEY = "sek" + "rit-value-1"
+FAKE_STRIPE_LIKE = "tok" + "_live_" + "98765"
+FAKE_DIGITLESS = MIXED[:34]
+FAKE_PADDED_B64 = base64.b64encode(b"BaselineSecretValueAbcdef").decode()
+FAKE_JWT = ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
+                    for part in (b'{"alg":"HS256"}', b'{"sub":"x"}', b"BaselineSecretValueAbcdef"))
+FAKE_DIGITLESS_SECRET = "/".join([MIXED[:10], MIXED[10:22] + "+" + MIXED[22:32], MIXED[32:37]])  # 40, no digits
+FAKE_SLASHED_32 = MIXED[:15] + "/" + MIXED[15:31]  # 32 characters, no digits
+PW = "hunter" + "2"
+
+
+class RedactionTest(unittest.TestCase):
+    CASES = [
+        (f"curl -H 'Authorization: Bearer {FAKE_BEARER}' https://x", FAKE_BEARER),
+        (f"psql postgres://admin:{PW}@db.internal:5432/app", PW),
+        (f"redis-cli -u redis://:{PW}@cache:6379", PW),
+        (f"node app.js --api-key {FAKE_API_KEY}", FAKE_API_KEY),
+        (f"node app.js --token={FAKE_STRIPE_LIKE}", FAKE_STRIPE_LIKE),
+        (f"GITHUB_TOKEN={FAKE_GITHUB} npm publish", FAKE_GITHUB),
+        (f"export AWS_ACCESS_KEY_ID={FAKE_AWS_KEY_ID}", FAKE_AWS_KEY_ID),
+        (f"key in log {FAKE_AWS_KEY_ID} here", FAKE_AWS_KEY_ID),
+        (f"OPENAI {FAKE_OPENAI} used", FAKE_OPENAI),
+        (f"slack {FAKE_SLACK} posted", FAKE_SLACK),
+        ('{"password": "pa ss word"}', "pa ss word"),
+        (f"session_id: {FAKE_SESSION}", FAKE_SESSION),
+        (f"blob {FAKE_BASE64} end", FAKE_BASE64),
+        (f"hash {FAKE_HEX}", FAKE_HEX[:32]),
+        (f"cookie=SID={FAKE_COOKIE}; Path=/", FAKE_COOKIE),
+    ]
+    KEPT = [
+        "node /home/ubuntu/Software/telegram-control-runaway-watch/node_modules/.bin/jest --runInBand",
+        "blender -b /home/ubuntu/renders/scene-2026-12-02.blend -o /tmp/out_####",
+        "npx tsc --noEmit -p tsconfig.json",
+        "docker run -p 8080:80 nginx",
+        "curl --user-agent probe https://x",
+        "echo done | tee log.txt",
+    ]
+
+    def test_secrets_are_redacted(self):
+        for text, secret in self.CASES:
+            with self.subTest(text=text):
+                out = rw.redact(text)
+                self.assertNotIn(secret, out)
+                self.assertIn("[REDACTED]", out)
+
+    def test_ordinary_commands_survive(self):
+        for text in self.KEPT:
+            with self.subTest(text=text):
+                self.assertEqual(rw.redact(text), text)
+                self.assertEqual(rw.redact_argv(text.split(" ")), text)
+
+    def test_secrets_given_to_well_known_tools_are_redacted_as_argv_and_inside_shell_strings(self):
+        """S1-6: curl -u, sshpass -p, docker login -p, redis-cli -a, openssl pass:, mysql -p, echo | sudo -S."""
+        commands = [
+            f"curl -u admin:{PW} https://x",
+            f"curl -s -uadmin:{PW} https://x",
+            f"curl --user=admin:{PW} https://x",
+            f"sshpass -p {PW} ssh host",
+            f"sshpass -p{PW} ssh host",
+            f"docker login -u me -p {PW} registry.example",
+            f"docker login --password={PW} registry.example",
+            f"redis-cli -h cache -a {PW} ping",
+            f"openssl enc -aes256 -pass pass:{PW} -in f",
+            f"openssl rsa -passin pass:{PW} -in key.pem",
+            f"mysql -uroot -p{PW} app",
+            f"echo {PW} | sudo -S apt-get update",
+            f"printf '%s\\n' {PW} | sudo --stdin true",
+        ]
+        for command in commands:
+            # A pipe exists only inside a shell string, so `echo x | sudo -S` is checked there alone.
+            forms = [["bash", "-c", f"cd /srv && {command} && echo ok"]] + ([] if "|" in command else [command.split(" ")])
+            for argv in forms:
+                with self.subTest(argv=argv):
+                    out = rw.redact_argv(argv)
+                    self.assertNotIn(PW, out)
+                    self.assertIn("[REDACTED]", out)
+
+    def test_argv_values_with_spaces_are_redacted_before_joining(self):
+        for argv, secret in ((["curl", "--password", "two words here"], "words here"),
+                             (["env", "API_TOKEN=a b c", "node", "x.js"], "a b c"),
+                             (["mysql", "-psecret pass"], "secret pass"),
+                             (["tool", "--client-secret", "--looks-like-a-flag value"], "looks-like")):
+            with self.subTest(argv=argv):
+                out = rw.redact_argv(argv)
+                self.assertNotIn(secret, out)
+                self.assertIn("[REDACTED]", out)
+        self.assertEqual(rw.redact_argv(["npx", "jest", "--runInBand"]), "npx jest --runInBand")
+
+    def test_base64_without_digits_is_redacted(self):
+        for token in (FAKE_DIGITLESS, FAKE_PADDED_B64, FAKE_JWT):
+            self.assertNotIn(token[:20], rw.redact(f"x {token} y"), token)
+        for token in (FAKE_DIGITLESS_SECRET, FAKE_SLASHED_32):
+            with self.subTest(length=len(token)):
+                for text in (rw.redact(f"x {token} y"), rw.redact_argv(["tool", token])):
+                    self.assertNotIn(token[10:20], text)
+                    self.assertIn("[REDACTED]", text)
+
+
+class ClipTest(unittest.TestCase):
+    """S1-4: each argument is cut to 256 characters and the command line to 4 KB before any redaction."""
+
+    def test_a_128_kb_argument_costs_under_50_ms(self):
+        big = 128 * 1024
+        shapes = {
+            "one long word": "a" * big,
+            "dotted": "a." * (big // 2),
+            "sensitive names": "--token-" * (big // 8),
+            "repeated curl": "curl -u " * (big // 8),
+            "repeated echo": "echo x " * (big // 7),
+            "mixed case": MIXED * (big // len(MIXED)),
+        }
+        rw.redact_argv(["warm", "up"])
+        for name, arg in shapes.items():
+            for argv in (["node", arg], ["bash", "-c", arg], ["x"] + [arg[:300]] * 400):
+                with self.subTest(shape=name, argc=len(argv)):
+                    start = time.perf_counter()
+                    out = rw.redact_argv(argv)
+                    elapsed = time.perf_counter() - start
+                    self.assertLess(elapsed, 0.05)
+                    self.assertLess(len(out), rw.ARGV_MAX_CHARS + 2048)
+            with self.subTest(shape=name, text=True):
+                start = time.perf_counter()
+                rw.redact(arg)
+                self.assertLess(time.perf_counter() - start, 0.05)
+
+    def test_a_cut_never_leaves_the_head_of_a_token(self):
+        arg = "x " * 120 + FAKE_GITHUB + " tail"  # the token straddles the 256-character cut
+        out = rw.redact_argv(["bash", "-c", arg])
+        self.assertNotIn(FAKE_GITHUB[:6], out)
+        self.assertTrue(out.endswith("[...]"))
+        self.assertEqual(rw.clip_argv(["a" * 300]), ["[...]"])
+        self.assertEqual(rw.clip_argv(["ok", "fine"]), ["ok", "fine"])
+        argv = rw.clip_argv(["y" * 200] * 100)
+        self.assertEqual(argv[-1], "[...]")
+        self.assertLessEqual(sum(len(a) + 1 for a in argv), rw.ARGV_MAX_CHARS + 6)
+
+    def test_labels_are_built_only_for_logged_events(self):
+        h = Harness(self)
+        h.agent(1000, "t1")
+        for pid in range(1100, 1160):
+            h.host.add(pid, 1000, "node", ["node", "worker.js", "--id", str(pid)], rss=0.01 * GB)
+        calls = []
+        real = rw.redact_argv
+        rw.redact_argv = lambda argv: calls.append(argv) or real(argv)
+        self.addCleanup(setattr, rw, "redact_argv", real)
+        h.run(T0, T0 + 600)
+        self.assertEqual(list(h.wd.events), [])
+        self.assertEqual(calls, [])
+
+
+class EnvironTest(unittest.TestCase):
+    def test_only_the_terminal_id_is_kept(self):
+        h = Harness(self)
+        h.host.add(700, 500, "node", ["node", "server.js"], rss=0.3 * GB,
+                   env={"SECRET_TOKEN": PW, "HC_TERMINAL_ID": "t7", "DATABASE_URL": "postgres://u:pw@x/db"})
+        self.assertEqual(h.host.fs.terminal(700), "t7")
+        h.wd.light_tick(T0)
+        h.wd.full_tick(T0)
+        h.wd.evaluate(T0)
+        dump = json.dumps([h.lines, list(h.wd.events), [p.terminal for p in h.wd.procs.values()],
+                           list(h.host.fs.cache.values())], default=str)
+        self.assertNotIn(PW, dump)
+        self.assertNotIn("DATABASE_URL", dump)
+        self.assertEqual(h.wd.procs[700].terminal, "t7")
+
+    def test_a_terminal_id_that_could_be_an_option_is_dropped(self):
+        self.assertEqual(rw.terminal_from_environ(b"A=1\0HC_TERMINAL_ID=--force\0"), "")
+        self.assertEqual(rw.terminal_from_environ(b"HC_TERMINAL_ID=t3\0B=2\0"), "t3")
+
+
+def gated_jest(h):
+    """Agent tAgent's gate run (holder 3000) of a 1 GB jest in scope run-r3001 whose own environment says tEnv."""
+    h.agent(2900, "tAgent")
+    h.host.add(2905, 2900, "bash", ["/bin/bash"])
+    h.host.add(3000, 2905, "python3", ["python3", "/x/resource-gate.py", "run", "x"])
+    h.host.add(3001, 3000, "node", ["node", "jest"], rss=GB, cgroup=scope("run-r3001"), env={"HC_TERMINAL_ID": "tEnv"})
+    return BOOT + h.host.state[3000]["start"] / 100
+
+
+class AttributionTest(unittest.TestCase):
+    def test_order_lease_then_environ_then_agent_then_unowned(self):
+        h = Harness(self)
+        h.agent(2900, "tAgent")
+        h.host.add(2905, 2900, "bash", ["/bin/bash", "-c", "gate run npm test"], env={"HC_TERMINAL_ID": "tAgent"})
+        h.host.add(3000, 2905, "python3", ["python3", "/x/resource-gate.py", "run", "npm test"], env={"HC_TERMINAL_ID": "tAgent"})
+        h.host.add(3001, 3000, "node", ["node", "jest"], rss=1 * GB, cgroup=scope("run-r3001"), env={"HC_TERMINAL_ID": "tEnv"})
+        h.lease("heavy-1", 3000, "tLease")
+        # A scope whose lease names no terminal falls through to the process's own environment.
+        h.host.add(3010, 2905, "python3", ["python3", "/x/resource-gate.py", "run", "x"])
+        h.host.add(3011, 3010, "node", ["node", "vitest"], rss=0.5 * GB, cgroup=scope("run-r3011"), env={"HC_TERMINAL_ID": "tEnv2"})
+        h.lease("heavy-2", 3010, "", slot=2)
+        h.host.add(3100, 2900, "bash", ["/bin/bash", "-c", "npm run dev"])
+        h.host.add(3101, 3100, "node", ["node", "dev.js"], rss=1 * GB, env={"HC_TERMINAL_ID": "tOwn"})
+        h.host.add(3200, 2900, "bash", ["/bin/bash", "-c", "npx jest"])
+        h.host.add(3201, 3200, "node", ["node", "jest"], rss=0.5 * GB)
+        for worker in (3202, 3203, 3204):
+            h.host.add(worker, 3201, "node", ["node", "jest-worker"], rss=0.7 * GB)
+        h.host.add(3301, 400, "node", ["node", "orphan.js"], rss=0.4 * GB)
+        h.wd.light_tick(T0)
+        h.wd.full_tick(T0)
+        by_pid = {u.root.pid: u for u in h.wd.units.values()}
+        self.assertEqual((by_pid[3001].owner["terminal"], by_pid[3001].owner["via"]), ("tLease", "gate lease"))
+        self.assertEqual(by_pid[3001].kind, "scope")
+        self.assertEqual((by_pid[3011].owner["terminal"], by_pid[3011].owner["via"]), ("tEnv2", "its environment"))
+        self.assertEqual(by_pid[3011].owner["lease"]["pool"], "heavy")
+        self.assertEqual(by_pid[3100].owner["terminal"], "tAgent")  # the dev server's root is the agent's shell
+        self.assertEqual(h.wd.attribute(3101, h.wd.read_leases())["via"], "its environment")
+        self.assertEqual(h.wd.attribute(3101, {})["terminal"], "tOwn")
+        self.assertEqual((by_pid[3200].owner["terminal"], by_pid[3200].owner["via"]), ("tAgent", "agent ancestor claude pid 2900"))
+        self.assertEqual(sorted(by_pid[3200].members), [3200, 3201, 3202, 3203, 3204])  # one test run, many workers
+        self.assertAlmostEqual(by_pid[3200].size / GB, 0.5 + 3 * 0.7, places=3)
+        self.assertEqual(by_pid[3301].owner["terminal"], "")
+        self.assertTrue(by_pid[3301].owner["via"].startswith("unowned"))
+
+    def test_scope_size_excludes_page_cache(self):
+        h = Harness(self)
+        h.host.add(3001, 500, "blender", ["blender", "-b", "x.blend"], rss=5 * GB, cgroup=scope("run-r3001"))
+        h.host.cgroup_memory(scope("run-r3001"), 2 * GB, file_cache=6 * GB)
+        h.wd.light_tick(T0)
+        h.wd.full_tick(T0)
+        self.assertEqual(h.wd.units[unit_key("run-r3001")].size, 2 * GB)
+
+    def test_a_lease_whose_holder_pid_was_recycled_is_not_trusted(self):
+        h = Harness(self)
+        holder_start = gated_jest(h)
+        h.lease("heavy-1", 3000, "tLease", started=holder_start - 3600)  # written before this process existed
+        h.lease("heavy-2", 3000, "tOld", started=BOOT - 3600)  # from before the last boot
+        h.wd.light_tick(T0)
+        h.wd.full_tick(T0)
+        unit = h.wd.units[unit_key("run-r3001")]
+        self.assertEqual((unit.owner["terminal"], unit.owner["via"]), ("tEnv", "its environment"))
+
+    def test_a_lease_is_trusted_only_if_written_at_most_one_second_before_its_holder_started(self):
+        for offset, owner in ((-1.5, "tEnv"), (-0.5, "tLease")):
+            with self.subTest(offset=offset):
+                h = Harness(self)
+                holder_start = gated_jest(h)
+                h.lease("heavy-1", 3000, "tLease", started=holder_start + offset)
+                h.wd.light_tick(T0)
+                h.wd.full_tick(T0)
+                self.assertEqual(h.wd.units[unit_key("run-r3001")].owner["terminal"], owner)
+
+    def test_state_files_that_would_stall_or_crash_are_skipped(self):
+        h = Harness(self)
+        gated_jest(h)
+        os.mkfifo(h.gate_state / "stall.json")
+        outside = Path(h.dir.name) / "outside.json"
+        outside.write_text(json.dumps({"pid": 3000, "terminal": "tLink", "started": T0}))
+        os.symlink(outside, h.gate_state / "link.json")
+        (h.gate_state / "big.json").write_text(json.dumps({"pid": 3000, "terminal": "tBig", "started": T0,
+                                                           "pad": "x" * 100000}))
+        for name, started in (("digits", "1" * 400), ("nan", "NaN"), ("bool", "true"), ("text", '"5"'),
+                              ("huge", "1e400")):
+            (h.gate_state / f"{name}.json").write_text(f'{{"pid": 3000, "terminal": "t{name}", "started": {started}}}')
+        owners = []
+
+        def work():
+            h.wd = h.build()
+            h.wd.light_tick(T0)
+            h.wd.full_tick(T0)
+            owners.append(h.wd.units[unit_key("run-r3001")].owner)
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertTrue(owners, "stalled on a FIFO")
+        self.assertEqual(owners[0]["terminal"], "tEnv")
+
+
+def leaky(h, pid, terminal, gb_per_hour, start_gb, t_start, cgroup=None, cmd=("blender", "-b", "scene.blend")):
+    """Register a process (in a gate scope when `cgroup`) whose memory grows linearly; returns an updater."""
+    h.host.add(pid, 500 if cgroup is None else pid - 1, cmd[0], list(cmd), rss=start_gb * GB, cgroup=cgroup or APP,
+               env={"HC_TERMINAL_ID": terminal})
+
+    def update(t):
+        size = (start_gb + gb_per_hour * max(t - t_start, 0) / 3600) * GB
+        h.host.set(pid, rss=size)
+        if cgroup:
+            h.host.cgroup_memory(cgroup, size)
+    update(t_start)
+    return update
+
+
+def runaway(test, cfg=None, cmd=("blender", "-b", "scene.blend")):
+    """A 6 GB/h scope leak (pid 2001, owner t1, gate job `render`) that becomes a STOP-level runaway ~50 min in."""
+    h = Harness(test, cfg)
+    h.agent(1000, "t1")
+    h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "gate job render"])
+    h.host.add(2000, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "--pool", "job", "--name", "render"])
+    h.lease("job-1", 2000, "t1", pool="job", job="render", command="blender -b scene.blend")
+    update = leaky(h, 2001, "t1", 6.0, 4.0, T0, cgroup=scope("run-r2001"), cmd=cmd)
+
+    def before(t):
+        update(t)
+        h.host.memory(h.host.total - 22 * GB - h.host.state[2001]["rss"])
+    return h, before
+
+
+class GrowthTest(unittest.TestCase):
+    def test_steady_tsc_postgres_and_dev_server_are_never_flagged(self):
+        h = Harness(self)
+        h.agent(1100, "t2")
+        h.host.add(1105, 1100, "bash", ["/bin/bash", "-c", "gate run 'npx tsc'"])
+        h.host.add(1110, 1105, "python3", ["python3", "/x/resource-gate.py", "run", "npx tsc"])
+        h.host.add(1111, 1110, "node", ["node", "tsc", "--noEmit"], rss=2.4 * GB, cgroup=scope("run-r1111"))
+        h.lease("heavy-1", 1110, "t2", command="npx tsc --noEmit")
+        h.host.add(200, 1, "postgres", ["/usr/lib/postgresql/16/bin/postgres", "-D", "/var/lib/postgresql"],
+                   rss=1.3 * GB, uid=113, cgroup="/system.slice/postgresql@16-main.service")
+        h.host.add(1311, 500, "node", ["node", "ts-node", "src/server.ts"], rss=3 * GB, env={"HC_TERMINAL_ID": "t4"})
+        noise = random.Random(7)
+        h.host.memory(4 * GB)  # tight but steady
+
+        def before(t):
+            h.host.cgroup_memory(scope("run-r1111"), (2.4 + noise.uniform(-0.05, 0.05)) * GB)
+            h.host.set(1311, rss=(3 + noise.uniform(-0.05, 0.05)) * GB)
+            h.host.set(200, rss=(1.3 + noise.uniform(-0.02, 0.02)) * GB)
+        h.run(T0, T0 + 3 * 3600, before=before)
+        self.assertEqual(list(h.wd.events), [])
+        self.assertEqual(h.lines, [])
+        self.assertTrue(all(u.growth is None for u in h.wd.units.values()))
+
+    def test_a_steady_leak_is_noticed_once_it_is_ten_percent_of_ram_with_an_hour_of_fit(self):
+        h = Harness(self)
+        h.agent(1000, "t1")
+        update = leaky(h, 1500, "t1", 1.4, 1.0, T0)
+        h.run(T0, T0 + 3 * 3600, before=update)
+        notices = h.events("notice")
+        # 3.2 GB (10% of 32 GB) is reached after 1.57 h; the fit has had its hour by then.
+        self.assertAlmostEqual((notices[0]["t"] - T0) / 3600, 2.2 / 1.4, delta=0.02)
+        self.assertEqual(notices[0]["owner"], "t1")
+        self.assertEqual(notices[0]["leak_fit"]["window_min"], 60)
+        self.assertAlmostEqual(notices[0]["leak_fit"]["slope_gb_h"], 1.4, delta=0.05)
+        # Repeated at most once per event_repeat_min (30 min) while it lasts.
+        gaps = [b["t"] - a["t"] for a, b in zip(notices, notices[1:])]
+        self.assertTrue(gaps)
+        self.assertTrue(all(gap >= 1800 for gap in gaps), gaps)
+        self.assertEqual(len(h.lines), len(h.wd.events))
+
+    def test_a_tree_units_size_carries_the_shared_page_caveat(self):
+        """S1-9: smaps_rollup PSS is not cheap to read every 30 s, so the log says RSS double-counts shared pages."""
+        h = Harness(self)
+        h.agent(1000, "t1")
+        update = leaky(h, 1500, "t1", 1.4, 3.0, T0)
+        h.run(T0, T0 + 3600 + 120, before=update)
+        notice = h.events("notice")[0]
+        self.assertEqual(notice["unit_kind"], "tree")
+        self.assertIn("counted more than once", notice["size_basis"])
+        self.assertNotIn("smaps", SOURCE.read_text())
+
+    def test_process_growth_is_keyed_by_pid_and_start_time(self):
+        h, before = runaway(self)
+        h.run(T0, T0 + 1800, before=before)
+        h.host.set(2001, start=777777)  # same pid, new process: its growth history starts over
+        h.wd.full_tick(T0 + 1800)
+        unit = h.wd.units[unit_key("run-r2001")]
+        self.assertEqual(h.wd.process_growth(h.wd.procs[2001], unit, 600), 0)
+
+    def test_growth_history_restarts_whenever_a_live_pid_changes_unit(self):
+        h, before = runaway(self)
+        h.run(T0, T0 + 1800, before=before)
+        first = h.wd.units[unit_key("run-r2001")]
+        self.assertGreater(h.wd.process_growth(h.wd.procs[2001], first, 600), 0.5 * GB)
+        h.host.move(2001, scope("run-r2002"))  # carries its 7 GB into another scope
+        h.run(T0 + 1800, T0 + 1900, before=before)
+        moved = h.wd.units[unit_key("run-r2002")]
+        self.assertLess(h.wd.process_growth(h.wd.procs[2001], moved, 600), 0.2 * GB)  # only growth since the move
+        h.host.move(2001, scope("run-r2001"))  # and back: the old baseline is gone too
+        h.wd.full_tick(T0 + 1900)
+        back = h.wd.units[unit_key("run-r2001")]
+        self.assertEqual(h.wd.process_growth(h.wd.procs[2001], back, 600), 0)
+
+
+class HostPressureTest(unittest.TestCase):
+    def test_pressure_without_a_runaway_logs_the_host_and_names_no_target(self):
+        h = Harness(self)
+        for pid, terminal in ((1000, "t1"), (1100, "t2"), (1200, "t3")):
+            h.agent(pid, terminal)
+            h.host.add(pid + 5, pid, "bash", ["/bin/bash", "-c", "gate run npm test"])
+            h.host.add(pid + 10, pid + 5, "python3", ["python3", "/x/resource-gate.py", "run", "npm test"])
+            h.host.add(pid + 11, pid + 10, "node", ["node", "jest"], rss=3 * GB, cgroup=scope(f"run-r{pid + 11}"))
+            h.host.cgroup_memory(scope(f"run-r{pid + 11}"), 3 * GB)
+            h.lease(f"heavy-{pid}", pid + 10, terminal)
+        h.host.memory(1 * GB)  # 3% of RAM: STOP level
+        h.host.pressure(full10=45, full60=25)
+        h.run(T0, T0 + 600, step=5)
+        self.assertEqual(h.events("would-stop"), [])
+        critical = h.events("host-critical")
+        self.assertEqual(len(critical), 1)  # once per 30 min, not every 5 s
+        self.assertTrue(any("under 5% of RAM" in reason for reason in critical[0]["reasons"]))
+        self.assertEqual(sorted(row["pid"] for row in critical[0]["units"] if row["command"] == "node jest"),
+                         [1011, 1111, 1211])
+
+
+class WouldStopTest(unittest.TestCase):
+    def test_a_runaway_is_logged_as_would_stop_naming_one_process(self):
+        h, before = runaway(self)
+        jobs = h.gate_state / "jobs"
+        jobs.mkdir()
+        (jobs / "render.log").write_text("\n".join([f"frame {i} done" for i in range(30)]
+                                                   + [f"export API_TOKEN={FAKE_COOKIE} # oops"]) + "\n")
+        h.run(T0, T0 + 3600, before=before)
+        stops = h.events("would-stop")
+        self.assertEqual(len(stops), 1)  # once per unit per 30 min
+        stop = stops[0]
+        self.assertEqual(stop["target"]["pid"], 2001)
+        self.assertEqual(stop["target"]["command"], "blender -b scene.blend")
+        self.assertEqual((stop["rank"], stop["of"]), (1, 1))
+        self.assertEqual(stop["owner"], "t1")
+        self.assertEqual(stop["lease"]["name"], "render")
+        self.assertEqual(stop["log"], str(jobs / "render.log"))  # the path, never the contents
+        self.assertNotIn("frame", h.output())
+        self.assertNotIn(FAKE_COOKIE, h.output())
+
+    def test_every_would_stop_candidate_is_logged_in_order_of_evidence(self):
+        """S1-10: all candidates in the tick, not just the first."""
+        h, before = runaway(self)
+        h.agent(1100, "t2")
+        h.host.add(3000, 1100, "python3", ["python3", "/x/resource-gate.py", "run", "x"])
+        second = leaky(h, 3001, "t2", 3.0, 4.0, T0, cgroup=scope("run-r3001"), cmd=("python3", "train.py"))
+
+        def both(t):
+            before(t)
+            second(t)
+            h.host.memory(h.host.total - 18 * GB - h.host.state[2001]["rss"] - h.host.state[3001]["rss"])
+        h.run(T0, T0 + 3600, step=5, before=both)
+        stops = h.events("would-stop")
+        first = [e for e in stops if e["t"] == stops[0]["t"]]
+        self.assertEqual([(e["rank"], e["of"], e["target"]["pid"]) for e in first], [(1, 2, 2001), (2, 2, 3001)])
+
+    def test_agents_their_shells_and_protected_names_are_never_named(self):
+        h = Harness(self, {"protected": ["important-daemon"]})
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "python3 leak.py"])
+        h.host.add(1006, 1005, "python3", ["python3", "leak.py"], rss=1 * GB)
+        growers = {
+            1000: lambda t: h.host.set(1000, rss=(1 + 3 * (t - T0) / 3600) * GB),        # the agent itself
+            1005: lambda t: h.host.set(1005, rss=(0.1 + 3 * (t - T0) / 3600) * GB),      # its shell
+            1006: lambda t: h.host.set(1006, rss=(1 + 6 * (t - T0) / 3600) * GB),        # the real leaf
+        }
+        h.host.add(1500, 500, "important-daemon", ["important-daemon"], rss=6 * GB, env={"HC_TERMINAL_ID": "t9"})
+        growers[1500] = lambda t: h.host.set(1500, rss=(6 + 6 * (t - T0) / 3600) * GB)
+
+        def before(t):
+            for grow in growers.values():
+                grow(t)
+            h.host.memory(0.04 * h.host.total)
+        h.run(T0, T0 + 1800, step=10, before=before)
+        stops = h.events("would-stop")
+        self.assertEqual({e["target"]["pid"] for e in stops if "target" in e}, {1006})
+        self.assertTrue(any(e.get("no_target", "").startswith("everything in it is protected") for e in stops))
+        for pid in (1000, 1005, 1500, 500, 400):
+            self.assertIsNotNone(h.wd.protected(h.wd.procs[pid]), pid)
+
+    def test_postgres_and_other_users_are_protected(self):
+        h = Harness(self)
+        pg = rw.P(pid=200, ppid=1, comm="postgres", uid=UID, cmdline=("/usr/lib/postgresql/16/bin/postgres",))
+        other = rw.P(pid=300, ppid=1, comm="node", uid=UID + 1, cmdline=("node",))
+        backend = rw.P(pid=201, ppid=200, comm="postgres", uid=UID, cmdline=("postgres: app app 127.0.0.1(5555) idle",))
+        for p in (pg, other, backend):
+            self.assertIsNotNone(h.wd.protected(p))
+
+    def test_a_target_must_explain_the_units_growth(self):
+        h = Harness(self, {"protected": ["important-daemon"]})
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "python3 runner.py"])
+        h.host.add(1006, 1005, "python3", ["python3", "runner.py"], rss=0.5 * GB)
+        h.host.add(1007, 1006, "important-daemon", ["important-daemon"], rss=6 * GB)
+
+        def before(t):
+            h.host.set(1007, rss=(6 + 6 * (t - T0) / 3600) * GB)
+            h.host.memory(0.04 * h.host.total)
+        h.run(T0, T0 + 1800, step=10, before=before)
+        stops = h.events("would-stop")
+        self.assertTrue(stops)
+        self.assertFalse(any("target" in e for e in stops))
+        self.assertIn("no stoppable process explains its growth", stops[0]["no_target"])
+
+    def test_a_startup_ramp_never_outranks_a_steady_leak(self):
+        h = Harness(self)
+        h.agent(1000, "t1")
+        h.agent(1100, "t2")
+        blender = leaky(h, 2001, "t1", 1.4, 6.0, T0 - 3 * 3600, cgroup=scope("run-r2001"))
+        h.host.add(1110, 1100, "python3", ["python3", "/x/resource-gate.py", "run", "npm test"])
+        ramp_start = T0 + 3600
+
+        def before(t):
+            blender(t)
+            if t >= ramp_start and 1111 not in h.host.state:
+                h.host.add(1111, 1110, "node", ["node", "jest"], cgroup=scope("run-r1111"))
+            ramp = 3.0 * min(max(t - ramp_start, 0) / 300, 1.0) if t >= ramp_start else 0.0
+            if t >= ramp_start:
+                h.host.set(1111, rss=ramp * GB)
+                h.host.cgroup_memory(scope("run-r1111"), ramp * GB)
+            used = 20 * GB + h.host.state[2001]["rss"] + ramp * GB
+            h.host.memory(h.host.total - used)
+        h.run(T0 - 3 * 3600, T0 + 3600 + 1200, before=before)
+        self.assertNotIn(unit_key("run-r1111"), {e.get("unit") for e in h.events() if e["event"] in ("warn", "would-stop")})
+        stops = h.events("would-stop")
+        self.assertTrue(stops)
+        self.assertEqual({e["target"]["pid"] for e in stops}, {2001})
+
+    def test_startup_grace_is_five_minutes_and_bounds_the_first_fast_target(self):
+        self.assertEqual(rw.DEFAULTS["startup_grace_min"], 5)
+        h = Harness(self)
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "gate run python3 fast.py"])
+        h.host.add(1010, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "python3 fast.py"])
+        born = T0 + 600
+
+        def before(t):
+            h.host.memory(0.03 * h.host.total)
+            if t >= born:
+                if 1011 not in h.host.state:
+                    h.host.add(1011, 1010, "python3", ["python3", "fast.py"], cgroup=scope("run-r1011"))
+                size = (t - born) / 60 * GB  # 1 GB/min from the moment it appears
+                h.host.set(1011, rss=size)
+                h.host.cgroup_memory(scope("run-r1011"), size)
+        h.run(T0, T0 + 1800, step=5, before=before)
+        first = h.events("would-stop")[0]["t"] - born
+        # grace 300 s + a covered 5-min fast window (less 1.5 full ticks of slack) = 9.5 min
+        self.assertEqual(first, 570)
+
+    def test_the_log_path_is_given_only_when_redaction_left_the_job_name_alone(self):
+        for job, hinted in (("render", True), (FAKE_HEX[:32], False)):
+            with self.subTest(hinted=hinted):
+                h = Harness(self)
+                h.agent(1000, "t1")
+                h.host.add(1005, 1000, "bash", ["/bin/bash"])
+                h.host.add(2000, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "--pool", "job"])
+                h.lease("job-1", 2000, "t1", pool="job", job=job)
+                update = leaky(h, 2001, "t1", 1.4, 3.5, T0, cgroup=scope("run-r2001"))
+                h.run(T0, T0 + 2 * 3600, before=update)
+                notice = h.events("notice")[0]
+                self.assertEqual("log" in notice, hinted)
+                self.assertNotIn(FAKE_HEX[:32], h.output())
+
+
+def disk_writer(test, cfg=None):
+    """Owner t1's `node dump.js` (pid 1006) writes 50 MB/s, with a file open on the disk and a deleted /dev/shm file."""
+    h = Harness(test, cfg)
+    h.agent(1000, "t1")
+    h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "node dump.js"])
+    h.host.add(1006, 1005, "node", ["node", "dump.js"], rss=0.3 * GB)
+    os.symlink("/dev/shm/chrome-blob (deleted)", h.host.proc / "1006/fd/7")
+    h.host.disk_file(1006, 8, "big.bin")
+
+    def before(t):
+        h.host.set(1006, wbytes=int((t - T0) * 50 * 2 ** 20))
+    return h, before
+
+
+class DiskTest(unittest.TestCase):
+    def test_low_disk_names_the_writers_as_evidence(self):
+        h, before = disk_writer(self)
+        h.host.add(1007, 1005, "node", ["node", "logs.js"], rss=0.1 * GB)
+
+        def both(t):
+            before(t)
+            h.host.set(1007, wbytes=int((t - T0) * 10 * 2 ** 20))
+        h.host.disk_free = 2 * GB
+        h.run(T0, T0 + 120, before=both)
+        events = h.events("disk-critical")
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual([w["pid"] for w in event["writers"]], [1006, 1007])
+        self.assertAlmostEqual(event["writers"][0]["mb_s"], 50, delta=1)
+        self.assertIn("evidence, not proof", event["writers_note"])
+        self.assertIn("/dev/shm/ (deleted files) (1)", event["open_directories"])
+        self.assertIn(str(h.host.disk / "out") + "/ (1)", event["open_directories"])
+        self.assertEqual(event["owner"], "t1")
+
+    def test_a_filling_disk_is_assessed_only_when_the_table_changes(self):
+        h, before = disk_writer(self)
+        free = {"v": 30 * GB}
+
+        def filling(t):
+            before(t)
+            free["v"] -= 30 * 2 ** 20 * 5  # 30 MB/s
+            h.host.disk_free = int(free["v"])
+        calls = []
+        real = h.host.fs.fd_targets
+        h.host.fs.fd_targets = lambda pid: calls.append(pid) or real(pid)
+        h.run(T0, T0 + 600, step=5, before=filling)
+        self.assertEqual([e["event"] for e in h.events() if e["event"].startswith("disk-")], ["disk-warn"])
+        self.assertLessEqual(len(calls), 3)
+
+
+class RateLimitTest(unittest.TestCase):
+    def test_the_same_event_for_the_same_unit_is_logged_at_most_once_per_window(self):
+        h = Harness(self, {"event_repeat_min": 30})
+        wd = h.wd
+        self.assertTrue(wd.report(T0, "warn", "u1", lambda: {}))
+        self.assertFalse(wd.report(T0 + 1799, "warn", "u1", lambda: 1 / 0))  # not even built
+        self.assertTrue(wd.report(T0 + 10, "notice", "u1", lambda: {}))   # another kind
+        self.assertTrue(wd.report(T0 + 10, "warn", "u2", lambda: {}))     # another unit
+        self.assertTrue(wd.report(T0 + 1800, "warn", "u1", lambda: {}))
+
+    def test_the_host_logs_at_most_max_events_per_hour_and_counts_what_it_held_back(self):
+        h = Harness(self, {"max_events_per_hour": 5})
+        wd = h.wd
+        logged = [wd.report(T0 + i, "warn", f"u{i}", lambda: {}) for i in range(12)]
+        self.assertEqual(logged, [True] * 5 + [False] * 7)
+        self.assertEqual(len(h.lines), 5)
+        self.assertTrue(wd.report(T0 + 3600.5, "warn", "u99", lambda: {}))
+        self.assertEqual(json.loads(h.lines[-1])["suppressed_events"], 7)
+        self.assertNotIn("suppressed_events", json.loads(h.lines[0]))
+
+    def test_a_runaway_hour_stays_within_the_caps(self):
+        h, before = runaway(self)
+        h.run(T0, T0 + 4 * 3600, step=5, before=before)
+        per_key = {}
+        for e in h.events():
+            per_key.setdefault((e["event"], e.get("unit")), []).append(e["t"])
+        for key, times in per_key.items():
+            self.assertTrue(all(b - a >= 1800 for a, b in zip(times, times[1:])), key)
+        for e in h.events():
+            in_hour = [x for x in h.events() if e["t"] - 3600 < x["t"] <= e["t"]]
+            self.assertLessEqual(len(in_hour), rw.DEFAULTS["max_events_per_hour"])
+
+
+class OutputTest(unittest.TestCase):
+    def test_each_event_is_one_json_line(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rw.stdout_log({"event": "x", "command": "a\x1b[31mb\nc\u009bd"})
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertNotRegex(lines[0], "[\x00-\x1f\x7f-\x9f]")
+        self.assertEqual(json.loads(lines[0])["command"], "a\x1b[31mb\nc\u009bd")
+
+    def test_every_logged_event_is_redacted_json(self):
+        h, before = runaway(self, cmd=("blender", "-b", "scene.blend", "--api-key", FAKE_API_KEY))
+        h.run(T0, T0 + 3600, before=before)
+        self.assertTrue(h.lines)
+        for line in h.lines:
+            record = json.loads(line)
+            self.assertIn("event", record)
+            self.assertIn("host", record)
+        self.assertNotIn(FAKE_API_KEY, h.output())
+        self.assertIn("--api-key [REDACTED]", h.output())
+
+    def test_off_linux_it_says_so_and_exits(self):
+        if rw.LINUX:
+            self.skipTest("Linux")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rw.once(SimpleNamespace(config="/nonexistent"))
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["event"], "unsupported")
+
+
+class ConfigTest(unittest.TestCase):
+    def write(self, data, mode=0o600):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "config.json"
+        path.write_text(data if isinstance(data, str) else json.dumps(data))
+        os.chmod(path, mode)
+        return path
+
+    def test_invalid_configs_fall_back_to_defaults(self):
+        cases = {
+            "bad type": {"leak_r2": "high"},
+            "out of bounds": {"stop_headroom_pct": 0},
+            "unknown key": {"enforce_signals": True},
+            "removed key": {"coordinator": "akasha-master"},
+            "inconsistent": {"warn_projection_min": 200, "notice_projection_min": 100},
+            "float for int": {"max_events_per_hour": 2.5},
+            "nan": '{"leak_r2": NaN}',
+            "not json": "{leak_r2: 1",
+            "not an object": "[1, 2]",
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                cfg, problems = rw.load_config(self.write(data))
+                self.assertTrue(problems)
+                self.assertEqual(cfg, rw.DEFAULTS)
+
+    def test_no_enforcement_or_messaging_keys_exist(self):
+        for key in rw.DEFAULTS:
+            self.assertNotRegex(key, r"enforce|hold|coordinator|hc_|term_grace|stop_interval|du_")
+
+    def test_writable_config_is_refused(self):
+        cfg, problems = rw.load_config(self.write({"leak_r2": 0.95}, mode=0o666))
+        self.assertIn("writable", problems[0])
+        self.assertEqual(cfg, rw.DEFAULTS)
+
+    def test_valid_and_missing_configs(self):
+        cfg, problems = rw.load_config(self.write({"max_events_per_hour": 20, "protected": ["x"]}))
+        self.assertEqual(problems, [])
+        self.assertEqual(cfg["max_events_per_hour"], 20)
+        cfg, problems = rw.load_config(Path("/nonexistent/runaway-watch.json"))
+        self.assertEqual((cfg, problems), (rw.DEFAULTS, []))
+
+    def test_defaults_and_the_example_are_valid(self):
+        self.assertEqual(rw.validate(dict(rw.DEFAULTS)), [])
+        example = json.loads((ROOT / "deploy/runaway-watch.example.json").read_text())
+        self.assertEqual(rw.validate(example), [])
+
+    def test_config_must_be_a_regular_file_opened_without_following_links(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        real = Path(directory.name) / "real.json"
+        real.write_text(json.dumps({"leak_r2": 0.95}))
+        os.chmod(real, 0o600)
+        link = Path(directory.name) / "config.json"
+        os.symlink(real, link)
+        cfg, problems = rw.load_config(link)
+        self.assertTrue(problems)
+        self.assertEqual(cfg, rw.DEFAULTS)
+        big = Path(directory.name) / "big.json"
+        big.write_text('{"protected": [' + ",".join(['"x"'] * 100) + "]" + " " * 70000 + "}")
+        os.chmod(big, 0o600)
+        cfg, problems = rw.load_config(big)
+        self.assertTrue(problems)
+
+
+class ObserveOnlyTest(unittest.TestCase):
+    """The source can only observe: nothing in it can signal, start a process, message or write a file."""
+
+    def test_the_source_has_no_way_to_act(self):
+        source = SOURCE.read_text()
+        for word in ("subprocess", "os.kill", "pidfd", "send_signal", "hold.flag", "mkstemp", "os.replace",
+                     ".unlink(", "killpg", "os.system", "os.exec", "os.spawn", "os.fork", "popen", "Popen",
+                     ".write_text(", ".write_bytes(", "os.write(", "rename", "XDG_RUNTIME_DIR"):
+            with self.subTest(word=word):
+                self.assertFalse(word in source, word)
+        self.assertNotRegex(source, r"open\([^)]*['\"][wax]b?\+?['\"]")
+        self.assertNotRegex(source, r"O_(WRONLY|RDWR|CREAT|TRUNC|APPEND)")
+
+    def test_hc_appears_only_as_a_process_name_to_recognise(self):
+        """`hc` is a manager that cuts process trees into units and a name never to target; it is never run."""
+        source = SOURCE.read_text()
+        self.assertEqual(source.count('"hc", '), 2)
+        for line in source.splitlines():
+            if '"hc", ' in line:
+                self.assertTrue(line.startswith(("MANAGERS = [", "BUILTIN_PROTECTED = [")) or line.startswith(" " * 21), line)
+        self.assertNotRegex(source.replace('"hc", ', ""), r"\bhc\b")
+
+    def test_the_unit_file(self):
+        text = UNIT_FILE.read_text()
+        settings = {}
+        for line in text.splitlines():
+            if "=" in line and not line.startswith("#"):
+                key, _, value = line.partition("=")
+                settings.setdefault(key, value)
+        self.assertTrue(settings["ExecStart"].startswith("/usr/bin/python3 -I "), settings["ExecStart"])
+        self.assertEqual(settings["LimitCORE"], "0")
+        self.assertEqual(settings["MemoryMax"], "256M")
+        for gone in ("MemoryMin", "CPUWeight", "IOSchedulingClass", "IOSchedulingPriority"):
+            self.assertNotIn(gone, settings)
+        self.assertNotIn("XDG_RUNTIME_DIR", text)
+        self.assertIn("OOMScoreAdjust", settings)  # it starts no child that could inherit these
+        self.assertIn("Nice", settings)
+
+
+class TokenShapeTest(unittest.TestCase):
+    def test_no_literal_in_this_file_has_a_token_shape(self):
+        text = Path(__file__).read_text()
+        for shape in (r"AKIA[0-9A-Z]{16}", r"gh[pousr]_[A-Za-z0-9]{20,}", r"\bsk-[A-Za-z0-9_-]{16,}",
+                      r"xox[abposr]-[A-Za-z0-9-]{10,}", r"eyJ[A-Za-z0-9_-]{8,}\.", r"\b[0-9a-f]{32,}\b",
+                      r"(?<![\w/.~-])(?=[\w+/]*[A-Z])(?=[\w+/]*[a-z])[A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2}",
+                      r"tok_live_\w+"):
+            with self.subTest(shape=shape):
+                self.assertEqual(re.findall(shape, text), [])
+
+
+def clock(hhmm: str) -> float:
+    parts = [int(x) for x in hhmm.split(":")]
+    return parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
+
+
+def hhmmss(seconds: float) -> str:
+    seconds = int(round(seconds))
+    return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+class OutageReplayTest(unittest.TestCase):
+    """2026-12-02 mmc-bot (8 CPU, 32 GB, no swap), revision R1, replayed into the event log.
+
+    Blender (gate job `render`, terminal t1) grows linearly from 0.4 GB at 00:12 to 9.7 GB at 07:08.
+    Ordinary load: four agents (0.6 GB each), Herdr, postgres 1.3 GB, an ungated ts-node dev server
+    3.0 GB, a steady gated tsc 2.4 GB from 05:40, and gated jest runs of 3.0 GB at 06:15, 3.5 GB at 06:35 and
+    3.0 GB at 06:58 (admitted while the gate still saw 10% available; each ramps up, then jitters).
+    Unattributed base memory is set so MemAvailable reaches ~0 at 07:08. Memory PSI follows headroom.
+    """
+
+    MIDNIGHT = T0
+    START, END = clock("00:00"), clock("07:08:50")
+
+    def replay(self, staggered=False):
+        """Run the trace; with `staggered`, each jest run starts 4 workers 90 s apart, plateauing after 5.5 min."""
+        h = Harness(self)
+        midnight = self.MIDNIGHT
+        noise = random.Random(20261202)
+        agents = {1000: "t1", 1100: "t2", 1200: "t3", 1300: "t4"}
+        for pid, terminal in agents.items():
+            h.agent(pid, terminal, comm="codex" if pid == 1200 else "claude")
+        h.host.add(200, 1, "postgres", ["/usr/lib/postgresql/16/bin/postgres", "-D", "/var/lib/postgresql/16/main"],
+                   rss=1.3 * GB, uid=113, cgroup="/system.slice/postgresql@16-main.service")
+        h.host.add(1310, 1300, "bash", ["/bin/bash", "-c", "npm run dev"], rss=0.005 * GB)
+        h.host.add(1311, 1310, "node", ["node", "node_modules/.bin/ts-node", "src/server.ts"], rss=3.0 * GB)
+        # Blender: gate job service -> gate run -> transient scope.
+        h.host.add(2000, 400, "python3", ["python3", "/x/resource-gate.py", "run", "--wait", "--pool", "job", "--name", "render",
+                                          "--", "blender", "-b", "scene.blend"],
+                   cgroup=f"{USER}/gate-background.slice/gate-job-render.service", env={"HC_TERMINAL_ID": "t1"})
+        h.lease("job-1", 2000, "t1", pool="job", job="render", command="blender -b scene.blend -a",
+                started=midnight + clock("00:11:53"))
+        (h.gate_state / "jobs").mkdir()
+        (h.gate_state / "jobs/render.log").write_text("Fra:1203 Mem:9100M | Rendering 12/64 samples\n")
+        blender_scope = scope("run-r2001")
+        h.host.add(2001, 2000, "blender", ["blender", "-b", "scene.blend", "-a"], cgroup=blender_scope,
+                   env={"HC_TERMINAL_ID": "t1"})
+
+        def blender(t):
+            if t < clock("00:12"):
+                return 0.0
+            return 0.4 + (9.7 - 0.4) * (t - clock("00:12")) / (clock("07:08") - clock("00:12"))
+
+        # Gated runs: (agent, gate pid, scope pid, start, plateau GB, ramp seconds, command)
+        runs = [(1100, 1110, 1111, clock("05:40"), 2.4, 60, ["node", "tsc", "--noEmit"]),
+                (1200, 1210, 1211, clock("06:15"), 3.0, 120, ["node", "jest", "--ci"]),
+                (1300, 1320, 1321, clock("06:35"), 3.5, 120, ["node", "jest"]),
+                (1100, 1120, 1121, clock("06:58"), 3.0, 180, ["node", "jest", "src"])]
+        jitter = {run[2]: 0.0 for run in runs}
+
+        def run_size(run, t):
+            _, _, spid, start, plateau, ramp, cmd = run
+            if t < start:
+                return None
+            if staggered and cmd[1] == "jest":
+                ramp = 330
+                size = sum(plateau / 4 * min(1.0, max(t - start - k * 90, 0) / 60) for k in range(4))
+            else:
+                size = plateau * min(1.0, (t - start) / ramp)
+            return size + (jitter[spid] if t - start >= ramp else 0.0)
+
+        static = 4 * 0.6 + 0.2 + 1.3 + 3.0 + 0.005
+        end_load = static + blender(self.END) + sum(run[4] for run in runs)
+        base = 32 - end_load - 0.02
+        state = {"avg10": 0.0, "avg60": 0.0, "io10": 0.0, "io60": 0.0, "last_full": None}
+
+        def before(t):
+            now = t - midnight
+            used = base + static + blender(now)
+            full_tick = state["last_full"] is None or now - state["last_full"] >= 30
+            if full_tick:
+                state["last_full"] = now
+                h.host.set(1311, rss=(3.0 + noise.uniform(-0.03, 0.03)) * GB)
+                if now >= clock("00:11:53"):
+                    h.host.cgroup_memory(blender_scope, blender(now) * GB)
+                    h.host.set(2001, rss=blender(now) * GB)
+                for run in runs:
+                    agent, gpid, spid, start, plateau, ramp, cmd = run
+                    if now >= start and gpid not in h.host.state:
+                        shell = agent + 5 if gpid != 1120 else agent + 6
+                        if shell not in h.host.state:
+                            h.host.add(shell, agent, "bash", ["/bin/bash", "-c", "gate run"], rss=0.005 * GB)
+                        h.host.add(gpid, shell, "python3", ["python3", "/x/resource-gate.py", "run", " ".join(cmd)])
+                        h.host.add(spid, gpid, "node", cmd, cgroup=scope(f"run-r{spid}"))
+                        h.lease(f"run-{gpid}", gpid, agents[agent], command=" ".join(cmd), started=midnight + start)
+                    if now >= start:
+                        jitter[spid] = noise.uniform(-0.15, 0.15) if plateau > 2.5 else noise.uniform(-0.03, 0.03)
+                        h.host.cgroup_memory(scope(f"run-r{spid}"), run_size(run, now) * GB)
+                for pid in agents:
+                    h.host.set(pid, cpu=h.host.state[pid]["cpu"] + 7)
+            used += sum(run_size(run, now) or 0.0 for run in runs)
+            headroom = max(32 - used, 0.0)
+            h.host.memory(headroom * GB)
+            stall = min(max((2.5 - headroom) / 2.5, 0.0), 1.0)
+            for key, window, scale in (("avg10", 10, 80), ("avg60", 60, 80), ("io10", 10, 95), ("io60", 60, 95)):
+                state[key] += (stall * scale - state[key]) * (1 - math.exp(-5 / window))
+            h.host.pressure(state["avg10"], state["avg60"], state["io10"], state["io60"])
+
+        h.run(midnight + self.START, midnight + self.END, step=5, before=before)
+
+        unit = unit_key("run-r2001")
+        times = {}
+        for kind in ("notice", "warn", "would-stop"):
+            hits = h.events(kind, unit)
+            times[kind] = hits[0]["t"] - midnight if hits else None
+        hosts = [e for e in h.events() if e["event"].startswith("host-")]
+        times["host"] = hosts[0]["t"] - midnight if hosts else None
+        shown = {k: hhmmss(v) if v is not None else None for k, v in times.items()}
+        print(f"\nreplay 2026-12-02 mmc-bot{' (staggered jest startup)' if staggered else ''}: {shown}, "
+              f"{len(h.lines)} log lines")
+        return h, times, shown, unit
+
+    def test_replay(self):
+        h, times, shown, unit = self.replay()
+        # R1 windows.
+        self.assertTrue(clock("02:00") <= times["notice"] <= clock("02:30"), shown)
+        self.assertTrue(clock("06:55") <= times["warn"] < self.END, shown)
+        self.assertTrue(times["warn"] <= times["would-stop"] < self.END, shown)
+        self.assertTrue(clock("06:55") <= times["host"] < self.END, shown)
+        # The times this implementation produces for that trace.
+        self.assertEqual(shown, {"notice": "02:17:30", "warn": "06:59:40", "would-stop": "07:00:00", "host": "06:59:40"})
+        stops = h.events("would-stop")
+        self.assertEqual({e["target"]["pid"] for e in stops}, {2001})
+        flagged = {e["unit"] for e in h.events() if e["event"] in ("notice", "warn", "would-stop")}
+        self.assertEqual(flagged, {unit}, flagged)
+        notice = h.events("notice", unit)[0]
+        self.assertEqual(notice["owner"], "t1")
+        self.assertIn("leak_fit", notice)
+        self.assertTrue(notice["log"].endswith("jobs/render.log"))
+        self.assertNotIn("Fra:1203", h.output())
+        self.assertLessEqual(len(h.lines), 30)  # seven hours, a few dozen lines at most
+
+    def test_replay_with_slow_staggered_test_startup(self):
+        """Test runs whose workers take 5-6 min to plateau are never counted as growing or named over the leak."""
+        h, times, shown, unit = self.replay(staggered=True)
+        self.assertTrue(clock("02:00") <= times["notice"] <= clock("02:30"), shown)
+        stops = h.events("would-stop")
+        self.assertTrue(stops, shown)
+        self.assertEqual({e["target"]["pid"] for e in stops}, {2001})
+        flagged = {e["unit"] for e in h.events() if e["event"] in ("notice", "warn", "would-stop")}
+        self.assertEqual(flagged, {unit}, flagged)
+        self.assertTrue(all(u.growth is None for u in h.wd.units.values() if "jest" in u.root.command()))
+        self.assertEqual(shown, {"notice": "02:17:30", "warn": "07:00:20", "would-stop": "07:01:45", "host": "07:00:20"})
+
+
+if __name__ == "__main__":
+    unittest.main()

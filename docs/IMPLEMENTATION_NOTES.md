@@ -2729,3 +2729,46 @@ A waiter touches its marker on every poll. Queue order skips any waiter whose
 marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
+
+## runaway-watch: observe and log only
+
+`deploy/runaway-watch.py` watches memory and disk growth on the Linux bots,
+written after the 2026-12-02 mmc-bot outage, in which a `gate job` Blender
+grew about 1.4 GB/h for seven hours until the host stopped answering. It
+groups processes into units (a gate scope, or the process tree below an
+agent's direct child), attributes each to the agent that started it (gate
+lease, then `HC_TERMINAL_ID`, then agent ancestry), fits each unit's size
+over 60, 10 and 5 minute windows, and classifies it as NOTICE, WARN or
+would-STOP against the host's headroom and memory PSI. Disk free space and
+per-process `write_bytes` rates are watched the same way.
+
+This first stage only observes. Its one output is one JSON object per event
+on stdout, which goes to the journal; there is no message, signal, gate hold
+or file write, and the source has no subprocess. An earlier design that also
+messaged owners through `hc send`, held the gate and could stop a runaway
+was split off after review: messaging through a terminal types into whatever
+owns it, and any child process would inherit the unit's OOM protection and
+priority. Enforcement is kept on its own branch until the logs from real
+hosts show what it would have done.
+
+Logging is capped twice: the same event for the same unit at most once per
+30 minutes, and at most 60 events an hour across the host, with the next
+logged event counting what was dropped. Command lines are clipped (256
+characters per argument, 4 KB in all, cut back to a space) before redaction,
+which bounds its cost; the redaction now also covers secrets given to curl,
+sshpass, docker login, redis-cli, openssl, mysql and `sudo -S` inside shell
+strings. Every would-stop candidate is logged with its rank, not just the
+first. Tree units are sized by summed RSS, with the shared-page caveat in
+each event, because reading PSS from `smaps_rollup` every 30 s is not cheap on
+a thrashing host.
+
+The service is a system unit run as the agents' user, started with
+`python3 -I`, `MemoryMax=256M` and `LimitCORE=0`; `OOMScoreAdjust` and `Nice`
+stay because it starts no children. How to read the log, install and undo:
+[runaway-watch.md](runaway-watch.md).
+
+Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
+3.9: fake `/proc` and cgroup trees through the real parsers, the outage
+replay (notice 02:17:30, warn 06:59:40, would-stop 07:00:00, 14 log lines in
+seven hours), the caps, redaction timing and a source scan for anything that
+could act. Not yet run on a bot.

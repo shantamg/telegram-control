@@ -258,6 +258,7 @@ policy. In particular:
 | Optional Control router | `router_contract.py`, `router_eval.py`, `discovery.py` |
 | Agent-scoped Telegram capabilities | `agent_telegram.py`, `skills/` |
 | Per-host admission gate for heavy agent work (`gate`) | `deploy/resource-gate.py`, installed by `deploy/herdr-host.py install` |
+| Runaway memory and disk observer for the Linux bots (logs JSON events, acts on nothing) | `deploy/runaway-watch.py`, `deploy/runaway-watch@.service`, [docs/runaway-watch.md](docs/runaway-watch.md) |
 | Default Telegram group artwork | `assets/telegram-control-group-icon.png` |
 | Tests and exact mechanism history | `tests/`, `docs/IMPLEMENTATION_NOTES.md` |
 
