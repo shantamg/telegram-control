@@ -2746,9 +2746,17 @@ and 25%). That is 4 and 8 GB on a 32 GB host, and 0.5 and 0.9 GB on slam-bot
 (3.8 GB), where a fixed 4 GB would refuse everything. The reason shows the
 effective number: `memory 3.1 GB available (a new heavy run reserves 4 GB,
 mem.admit_gb.heavy)`, or `(... reserves 0.5 GB, 12.5% of 3.8 GB RAM)`, in the
-usual refusal with holders and options. It is one
-more reason in `overloads`, so waiters keep waiting on it, the hook's advice
-and `gate status` report it, and the existing 10% check still applies.
+usual refusal with holders and options. Admission compares raw bytes; the
+message rounds available memory down and the reserve up, so it never reads
+as if the run should have fitted. It is one more reason in `overloads`, so
+waiters keep waiting on it, the hook's advice and `gate status` report it, and
+the existing 10% check still applies. A reserve at or above the host's total
+memory (say `--mem 64G` on a 32 GB host) is refused at once, before a waiter
+marker exists: it could never be admitted, and as the oldest waiter it would
+block every later request. `gate job` checks this before starting its unit.
+The refusal's "wait" option repeats the request as given: `gate run --wait
+--mem 10G 'npm test'`, `--pool` when it was not the classified pool, or the
+`gate job --mem 10G NAME` form for jobs.
 
 `gate run` now starts its command in the scope under a small wrapper
 (`resource-gate.py inscope SIDECAR -- CMD`). The wrapper writes the scope's
@@ -2774,18 +2782,29 @@ on. `--mem SIZE` on `gate run` or `gate job` sets the
 limit for that run (only while `mem_enforce` is on) and is always the
 admission reserve. If systemd refuses `OOMPolicy` for a scope (before v253)
 or `MemorySwapMax`, the limit applies without the refused one (the probe tries
-both, then each one left out, then neither); if it refuses the limit itself,
-the run goes ahead unlimited with a warning. When a run ends with `oom_kill > 0` under a limit,
-the gate prints this (with the `gate job --mem 10G NAME` form for jobs) and
-exits 76:
+both, then each one left out, then neither). `"swap_max": 0` sets
+`MemorySwapMax=0`. Every Linux path that runs a requested limit unlimited
+warns (`could not apply the 8G memory limit`): no `systemd-run`, no
+`gate.slice`, or every probe refused. A run that gets its limit says `gate:
+memory limit 8G applied.`, and `gate job` reports the limit as "requested"
+because only its inner run, in the journal, learns whether it applied. When a run ends with `oom_kill > 0` under a limit,
+and the scope shows local evidence of hitting it (an `oom` event in
+`memory.events`, or `max` events with the peak within 5% of the limit), the
+gate prints this (with the `gate job --mem 10G NAME` form for jobs) and exits
+76:
 
 ```text
 gate: npm test was stopped at the 8G memory limit (peak 8G). Rerun with `gate run --mem 10G 'npm test'` or a narrower command.
 ```
 
-The suggested size is the limit plus 25%, rounded up to whole GB. An OOM kill
-without a limit, from the host's OOM killer, is reported and keeps the
+The suggested size is the limit plus 25%, rounded up to whole GB. Any other OOM
+kill (no limit, or a host-wide OOM kill of a scope below its cap, which raises
+only `oom_kill`) is reported as the host running out of memory and keeps the
 command's exit code.
+
+Memory telemetry never changes a run's outcome: sidecar and `memory.jsonl`
+writes are best effort, the command's exit status is returned as is, and the
+lease is released in a `finally`.
 
 The wrapper outlives the command so it can read the numbers: a scope stopped
 by `OOMPolicy=stop` sends SIGTERM to every process, and the wrapper forwards
