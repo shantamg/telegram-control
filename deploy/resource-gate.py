@@ -51,7 +51,10 @@ DEFAULTS = {
     "load_per_cpu": 1.5,
     "min_mem_available_pct": 10.0,
     "max_disk_used_pct": 90.0,
+    "long_hold_minutes": 30,
 }
+# Set on the command a slot holder starts, as "<pool>-<slot>:<holder pid>"; a nested gate inside it runs directly.
+NESTED = "GATE_LEASE"
 
 
 def settings() -> dict:
@@ -184,7 +187,8 @@ def take_slot(pool: str, slots: int, record: dict) -> int | None:
         except BlockingIOError:
             os.close(fd)
             continue
-        write_json(STATE / f"{pool}-{slot}.json", {**record, "slot": slot})
+        record["slot"] = slot
+        write_json(STATE / f"{pool}-{slot}.json", record)
         return fd
     return None
 
@@ -195,6 +199,9 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     if reasons:
         return None, reasons
     key = POOLS[pool]["slots"]
+    reasons = queue_reasons(pool, record["pid"]) if key else []
+    if reasons:
+        return None, reasons
     if key is None:
         if pool != "spawn":
             write_json(STATE / f"{pool}-{os.getpid()}.json", record)
@@ -205,19 +212,76 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     return fd, []
 
 
+STALE_WAIT_S = 30
+
+
+def polling(pid: int) -> bool:
+    """A waiter touches its marker every poll; one that stopped (suspended, hung) must not hold the line."""
+    try:
+        return time.time() - (STATE / f"wait-{pid}.json").stat().st_mtime < STALE_WAIT_S
+    except OSError:
+        return False
+
+
+def queue_reasons(pool: str, pid: int) -> list[str]:
+    """Waiters are admitted oldest first, so a request is refused while anyone older waits for the pool."""
+    waiting = sorted((lease for lease in leases() if lease["pool"] == f"wait:{pool}"
+                      and (lease["pid"] == pid or polling(lease["pid"]))),
+                     key=lambda lease: (lease["started"], lease["pid"]))
+    pids = [lease["pid"] for lease in waiting]
+    ahead = pids.index(pid) if pid in pids else len(pids)
+    if not ahead:
+        return []
+    return [f"{ahead} earlier {'request is' if ahead == 1 else 'requests are'} waiting for a {pool} slot"]
+
+
+def held_by_ancestor() -> bool:
+    """True when $GATE_LEASE names a lease that one of this process's ancestors still holds."""
+    match = re.fullmatch(r"([a-z]+-\d+):(\d+)", os.environ.get(NESTED, ""))
+    if not match:
+        return False
+    try:
+        lease = json.loads((STATE / f"{match.group(1)}.json").read_text())
+        out = subprocess.check_output(["ps", "-A", "-o", "pid=,ppid="], text=True, timeout=3)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    parent = {int(row[0]): int(row[1]) for row in (line.split() for line in out.splitlines()) if len(row) == 2}
+    pid, seen = os.getppid(), set()
+    while pid > 1 and pid not in seen:
+        if pid == int(match.group(2)):
+            return lease.get("pid") == pid
+        seen.add(pid)
+        pid = parent.get(pid, 0)
+    return False
+
+
+def is_long(lease: dict, cfg: dict) -> bool:
+    return not lease["pool"].startswith("wait:") and time.time() - lease["started"] >= float(cfg["long_hold_minutes"]) * 60
+
+
 def age(seconds: float) -> str:
+    if seconds < 60:
+        return f"{int(seconds)}s"
     minutes = int(seconds // 60)
     return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
 
-def holder_lines(held: list[dict]) -> list[str]:
+def holder_lines(held: list[dict], cfg: dict) -> list[str]:
     now = time.time()
     lines = []
     for lease in sorted(held, key=lambda item: (item["pool"], item.get("slot") or 0, item["started"])):
         slot = f"{lease['pool']}-{lease['slot']}" if lease.get("slot") else lease["pool"]
         who = lease["terminal"] or f"pid {lease['pid']}"
-        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6}  {lease['command'][:70]}")
+        flag = "LONG" if is_long(lease, cfg) else ""
+        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}  {lease['command'][:70]}")
     return lines
+
+
+def long_note(held: list[dict], cfg: dict) -> str | None:
+    long = [lease["terminal"] or f"pid {lease['pid']}" for lease in held if is_long(lease, cfg)]
+    if not long:
+        return None
+    return f"LONG: held over {cfg['long_hold_minutes']}m (long_hold_minutes) by {', '.join(long)}; ask whether it is nearly done."
 
 
 def busiest() -> list[str]:
@@ -248,12 +312,15 @@ def busiest() -> list[str]:
 
 def refusal(pool: str, reasons: list[str], command: str, cfg: dict) -> str:
     snap = snapshot()
-    held = leases()
+    held = [lease for lease in leases() if lease["pid"] != os.getpid()]
     quoted = shlex.quote(command) if command else "'<command>'"
     lines = [f"gate: {pool} work refused on {HOST} because {'; '.join(reasons)}.",
              f"Host now: {describe(snap)}."]
     if held:
-        lines += ["Slot holders (terminal, name, age, command):", *holder_lines(held)]
+        lines += ["Slot holders (terminal, name, age, command):", *holder_lines(held, cfg)]
+        note = long_note(held, cfg)
+        if note:
+            lines.append(note)
     top = busiest()
     if top:
         lines += ["Busiest processes:", *top]
@@ -265,7 +332,8 @@ def refusal(pool: str, reasons: list[str], command: str, cfg: dict) -> str:
     else:
         lines.append(f"  1. Wait; it starts as soon as the host has room:  gate run --wait {quoted}")
         lines.append("  2. Run something narrower, such as one test file:  gate run 'npx jest path/to/one.test.ts'")
-    holders = sorted({lease["terminal"] for lease in held if lease["terminal"]})
+    long = {lease["terminal"] for lease in held if is_long(lease, cfg)}
+    holders = sorted({lease["terminal"] for lease in held if lease["terminal"]}, key=lambda t: (t not in long, t))
     if holders:
         lines.append(f"  3. Ask a holder whether it is nearly done:  hc send {holders[0]} \"<question>\"")
     lines.append("  4. If your task may run on another host, check it first:  hc exec --on <machine> gate status")
@@ -518,6 +586,8 @@ def hook() -> int:
     reasons = overloads(snapshot(), cfg, pool)
     if pool == "heavy" and not reasons and len(leases_in("heavy")) >= int(cfg["heavy_slots"]):
         reasons = [f"all {cfg['heavy_slots']} heavy slots are in use"]
+    if pool == "heavy" and not reasons:
+        reasons = queue_reasons("heavy", os.getpid())
     if reasons:
         deny(refusal(pool, reasons, command, cfg))
     else:
@@ -547,12 +617,19 @@ def run(args: argparse.Namespace) -> int:
         sys.exit("gate run: give a command")
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
-    if OFF.exists():
+    if OFF.exists() or held_by_ancestor():
         os.execvp(argv[0], argv)
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
     record = lease_record(pool, name, text)
+    marker = STATE / f"wait-{record['pid']}.json"
+    since = os.environ.pop("GATE_WAIT_SINCE", None)
+    try:
+        if since and json.loads(marker.read_text())["started"] == float(since):
+            record["started"] = float(since)
+    except (OSError, ValueError, KeyError):
+        pass
     fd, reasons = admit(pool, record, cfg)
     if fd is None and not args.wait:
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
@@ -561,7 +638,9 @@ def run(args: argparse.Namespace) -> int:
         fd = wait_for(pool, record, cfg, reasons, args.max_wait)
         if fd is None:
             return REFUSED
-    child = subprocess.Popen(low_priority(argv), preexec_fn=None if LINUX else lambda: os.nice(10))
+    marker.unlink(missing_ok=True)
+    env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
+    child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: child.send_signal(number))
     code = child.wait()
@@ -620,8 +699,9 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if loaded and installed_version() != loaded:
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
-                marker.unlink(missing_ok=True)
+                os.environ["GATE_WAIT_SINCE"] = repr(record["started"])
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
+            marker.touch()  # heartbeat: a stopped waiter stops touching and loses its place (queue_reasons)
             fd, reasons = admit(pool, record, cfg)
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
@@ -673,6 +753,9 @@ def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
         sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
+    if held_by_ancestor():
+        argv = command_argv(command)
+        os.execvp(argv[0], argv)
     inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, "--", *command]
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
@@ -698,6 +781,8 @@ def status(args: argparse.Namespace) -> int:
     snap = snapshot()
     held = leases()
     if args.json:
+        now = time.time()
+        held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg)} for lease in held]
         print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
                           "overloaded": overloads(snap, cfg, "heavy")}, indent=2))
         return 0
@@ -710,7 +795,10 @@ def status(args: argparse.Namespace) -> int:
     print(f"Heavy slots {used['heavy']}/{cfg['heavy_slots']}, background slots {used['job']}/{cfg['job_slots']}.")
     if held:
         print("Leases (slot, terminal, name, age, command):")
-        print("\n".join(holder_lines(held)))
+        print("\n".join(holder_lines(held, cfg)))
+        note = long_note(held, cfg)
+        if note:
+            print(note + "  hc send <terminal> \"<question>\"")
     return 0
 
 

@@ -2693,3 +2693,39 @@ CPU pressure at 72%). A waiter that runs the installed file now checks that
 file's mtime and size every poll. If they change, it re-executes the installed
 gate with the same arguments before taking a slot. A run that is already
 executing is not moved.
+
+## Gate queue order, nested gates and long holders
+
+Three problems showed up once agents queued on the gate. A gated script that
+called `gate run --wait` again waited for a slot its own parent held, so with
+every slot held that way it never ran. Waiters polled independently and the
+first poll after a slot freed won, so one waiter sat 12 minutes while newer
+requests went ahead. And a refusal gave no hint which holder had been running
+too long to be worth asking.
+
+`gate run` now starts its command with `GATE_LEASE=<pool>-<slot>:<pid>`. A
+nested `gate run` or `gate job` that finds it runs the command directly, with
+no slot and no wait, but only when that pid is an ancestor of the current
+process (one `ps -A -o pid=,ppid=` walk) and the named lease file still names
+that pid. A value set by hand for a holder outside the process tree is
+ignored. A nested `gate job` runs in the foreground inside the parent's slot
+rather than starting a detached unit that would outlive it.
+
+Admission to a slot pool is first come, first served. Only the oldest live
+`wait-<pid>.json` marker for the pool (start time, then pid) may take a freed
+slot; dead markers are removed as before. A plain `gate run`, and the hook's
+advice for a heavy command, are refused while anyone waits. A waiter that
+re-executes after a gate update passes its start time in `GATE_WAIT_SINCE`
+and keeps its marker, and the new image trusts the time only when it matches
+that marker, so it keeps its place.
+
+Holders running longer than `long_hold_minutes` (config, default 30) are
+marked `LONG` in `gate status` and in refusals, which name a long holder first
+in the `hc send` option. `gate status --json` adds `age_s` and `long` to each
+lease; no existing key changed. A timed-out waiter no longer lists its own
+marker among the holders, and ages under a minute print in seconds.
+
+A waiter touches its marker on every poll. Queue order skips any waiter whose
+marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
+hung loses its place instead of blocking everyone behind it. When it resumes,
+its next touch puts it back at its original position.
