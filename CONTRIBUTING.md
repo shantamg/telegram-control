@@ -25,8 +25,15 @@ test suite has no third-party Python dependencies:
 ```sh
 git clone https://github.com/shantamg/telegram-control.git
 cd telegram-control
-/usr/bin/python3 -m unittest discover -s tests -v
 ```
+
+Run the test modules for what you changed. CI runs the full suite on macOS.
+
+```sh
+gate run '/usr/bin/python3 -m unittest tests.test_<module> -v'
+```
+
+Leave out `gate run` on a computer that doesn't have it.
 
 You do not need a Telegram token or provider login to run tests. Pairing is only
 needed for manual integration testing.
@@ -55,12 +62,17 @@ through `addressed_command`, and covered by the command-registration tests.
 
 ## Verification
 
-Before requesting review:
+Before requesting review, run the test modules for what you changed:
 
 ```sh
-/usr/bin/python3 -m unittest discover -s tests -v
+gate run '/usr/bin/python3 -m unittest tests.test_<module> -v'
 git diff --check
 ```
+
+CI has no Linux run. If you changed code that runs on a Linux server, run the full
+suite on Linux too: `gate run 'python3 -m unittest discover -s tests -v'`.
+
+Do not merge until CI passes on the exact head commit.
 
 If you changed a live installation, use the repository's queued idle-restart
 mechanism. Never kill active controller workers to apply a patch.
