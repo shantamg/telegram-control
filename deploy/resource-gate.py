@@ -58,8 +58,9 @@ DEFAULTS = {
     # Linux only. `mem_enforce` turns on MemoryMax for pools named here (and for --mem); off, runs are only observed.
     "mem_enforce": False,
     # A run's admission reserve is the smaller of admit_gb and admit_share of RAM (4 and 8 GB on a 32 GB host).
+    # A --mem reserve above max_reserve_share of RAM is refused at once instead of waiting at the front of the queue.
     "mem": {"job": "8G", "swap_max": "1G", "admit_gb": {"heavy": 4, "job": 8},
-            "admit_share": {"heavy": 0.125, "job": 0.25}},
+            "admit_share": {"heavy": 0.125, "job": 0.25}, "max_reserve_share": 0.9},
 }
 # Set on the command a slot holder starts, as "<pool>-<slot>:<holder pid>"; a nested gate inside it runs directly.
 NESTED = "GATE_LEASE"
@@ -137,6 +138,17 @@ def mem_size(text: str | int) -> int:
     return int(float(match.group(1)) * 1024 ** "_KMGT".index(match.group(2).upper() or "_"))
 
 
+def mem_request(text: str) -> int:
+    """argparse type for --mem: a size above 0. (mem.swap_max may be 0; a run's limit and reserve may not.)"""
+    try:
+        size = mem_size(text)
+    except ValueError:
+        size = 0
+    if size <= 0:
+        raise argparse.ArgumentTypeError(f"--mem must be a size above 0, such as 10G (got {text!r})")
+    return size
+
+
 def fmt_size(size: int) -> str:
     if size < 2**30:
         return f"{size / 2**20:.0f}M"
@@ -168,11 +180,18 @@ def never_fits(cfg: dict, pool: str, requested: int | None) -> str | None:
         return None
     total = memory()[2]
     reserve, source = reserve_bytes(cfg, pool, requested, total)
-    if reserve < total:
+    share = min(1.0, float(cfg["mem"].get("max_reserve_share") or 1)) if requested else 1.0
+    if reserve >= total:
+        why = f" and the host has {fmt_size(total)} in all, so it could never start"
+    elif reserve > total * share:
+        why = (f", more than mem.max_reserve_share ({share * 100:g}%) of the host's {fmt_size(total)}, so it would hold "
+               "the front of the queue until almost all memory is free")
+    else:
         return None
-    return (f"gate: {pool} work refused on {HOST}: it reserves {fmt_size(reserve)} of memory ({source}) and the host "
-            f"has {fmt_size(total)} in all, so it could never start.\nOptions:\n"
-            f"  1. Ask for less with --mem, below {fmt_size(total)}.\n"
+    less = (f"Ask for less with --mem, at most {fmt_size(int(total * share))}" if requested
+            else f"Lower {source} in {CONFIG}/config.json")
+    return (f"gate: {pool} work refused on {HOST}: it reserves {fmt_size(reserve)} of memory ({source}){why}.\n"
+            f"Options:\n  1. {less}.\n"
             "  2. Run it on a host with more memory; check it first:  hc exec --on <machine> gate status")
 
 
@@ -184,8 +203,10 @@ def overloads(snap: dict, cfg: dict, pool: str, requested: int | None = None) ->
                 reasons.append(f"CPU pressure {snap['cpu_pressure_pct']:.0f}% (limit {cfg['cpu_pressure_pct']:.0f}%)")
         elif snap["load1"] >= cfg["load_per_cpu"] * CPUS:
             reasons.append(f"load {snap['load1']} on {CPUS} CPUs (limit {cfg['load_per_cpu'] * CPUS:.0f})")
-    if snap["mem_available_pct"] < cfg["min_mem_available_pct"]:
-        reasons.append(f"memory {snap['mem_available_pct']:.0f}% available (limit {cfg['min_mem_available_pct']:.0f}%)")
+    available_pct = 100 * snap["mem_available_bytes"] / snap["mem_total_bytes"]
+    if available_pct < cfg["min_mem_available_pct"]:
+        shown = math.floor(round(available_pct * 10, 6)) / 10
+        reasons.append(f"memory {shown:g}% available (limit {cfg['min_mem_available_pct']:g}%)")
     reserve, source = reserve_bytes(cfg, pool, requested, snap["mem_total_bytes"])
     if reserve and snap["mem_available_bytes"] < reserve:
         reasons.append(f"memory {tenths_gb(snap['mem_available_bytes'], math.floor):.1f} GB available "
@@ -397,15 +418,21 @@ def size_arg(size: int) -> str:
     return str(size)
 
 
-def gate_command(record: dict, text: str, mem: int | None, wait: bool) -> str:
-    """The gate command that repeats a request: its job name or pool (when not the classified one), --mem, quoting."""
+def gate_command(record: dict, command: list[str], mem: int | None, wait: bool) -> str:
+    """The gate command that repeats a request as given: one command string stays one quoted string, several argv
+    parts stay separate words; plus the detached job's name or a non-classified pool, and --mem."""
     size = ["--mem", size_arg(mem)] if mem else []
-    if record["pool"] == "job":
+    if record.get("detached"):
         words = ["gate", "job", *size, record["name"]]
     else:
+        text = command_text(command)
         pool = [] if record["pool"] == ("narrow" if classify(text) == "narrow" else "heavy") else ["--pool", record["pool"]]
         words = ["gate", "run", *(["--wait"] if wait else []), *pool, *size]
-    return f"{shlex.join(words)} {shlex.quote(text)}"
+    return shlex.join([*words, *command])
+
+
+def command_text(command: list[str]) -> str:
+    return command[0] if len(command) == 1 else shlex.join(command)
 
 
 def refusal(pool: str, reasons: list[str], command: str, cfg: dict, retry: str | None = None) -> str:
@@ -714,18 +741,18 @@ def run(args: argparse.Namespace) -> int:
     if not command:
         sys.exit("gate run: give a command")
     argv = command_argv(command)
-    text = command[0] if len(command) == 1 else shlex.join(command)
+    text = command_text(command)
     if OFF.exists() or held_by_ancestor():
         os.execvp(argv[0], argv)
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = {**lease_record(pool, name, text), "mem_request": args.mem}
+    record = {**lease_record(pool, name, text), "mem_request": args.mem, "detached": args.job}
     impossible = never_fits(cfg, pool, args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
         return REFUSED
-    retry = gate_command(record, text, args.mem, wait=True)
+    retry = gate_command(record, command, args.mem, wait=True)
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
@@ -752,7 +779,7 @@ def run(args: argparse.Namespace) -> int:
         child = subprocess.Popen(argv, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
         forward_signals(child)
         code = shell_code(child.wait())
-        return finish_run(record, text, sidecar, code, started, limit)
+        return finish_run(record, command, sidecar, code, started, limit)
     finally:
         release(pool, record["pid"])
 
@@ -811,8 +838,12 @@ def working_scope(pool: str, limit: int | None, swap: int | None) -> tuple[list[
 
 
 def scope_works(scope: list[str]) -> bool:
-    probe = subprocess.run([*scope, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=10)
+    """A probe that fails, cannot start or takes over 10 s counts as refused, so the fallback chain goes on."""
+    try:
+        probe = subprocess.run([*scope, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
     return probe.returncode == 0
 
 
@@ -972,7 +1003,7 @@ def lease_memory(lease: dict) -> int | None:
     return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
 
 
-def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None) -> int:
+def finish_run(record: dict, command: list[str], sidecar: Path, code: int, started: float, limit: int | None) -> int:
     """Log the finished scope's memory peak and explain a memory kill. Returns the run's exit code."""
     try:
         result = json.loads(sidecar.read_text())
@@ -991,22 +1022,17 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
     if not result.get("oom_kill"):
         return code
     peak = fmt_size(result["peak_bytes"])
-    if not at_limit(result, limit):
-        print(f"gate: {text} lost a process to the out-of-memory killer (peak {peak}); the host ran out of memory.",
-              file=sys.stderr)
+    text = command_text(command)
+    if not (limit and result.get("oom", 0) > 0):
+        earlier = (f"; the scope had also reached its {fmt_size(limit)} cap earlier"
+                   if limit and result.get("max", 0) > 0 else "")
+        print(f"gate: {text} had a process OOM-killed by the host (peak {peak}){earlier}.", file=sys.stderr)
         return code
-    rerun = gate_command(record, text, math.ceil(limit * 1.25 / 2**30) * 2**30, wait=False)
+    # Only the scope's own `oom` counter shows its limit was hit; a host-wide OOM kill raises only oom_kill.
+    rerun = gate_command(record, command, math.ceil(limit * 1.25 / 2**30) * 2**30, wait=False)
     print(f"gate: {text} was stopped at the {fmt_size(limit)} memory limit (peak {peak}). "
           f"Rerun with `{rerun}` or a narrower command.", file=sys.stderr)
     return MEM_KILLED
-
-
-def at_limit(result: dict, limit: int | None) -> bool:
-    """Evidence that the scope's own limit, not the host, caused an OOM kill: a local oom event, or max events
-    with the peak within 5% of the limit. A host-wide OOM kill raises only oom_kill."""
-    if not limit:
-        return False
-    return result.get("oom", 0) > 0 or (result.get("max", 0) > 0 and result["peak_bytes"] >= limit * 0.95)
 
 
 def log_peak(entry: dict) -> None:
@@ -1130,12 +1156,12 @@ def job(args: argparse.Namespace) -> int:
         argv = command_argv(command)
         os.execvp(argv[0], argv)
     cfg = settings()
-    impossible = never_fits(cfg, "job", args.mem)
+    impossible = None if OFF.exists() else never_fits(cfg, "job", args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
         return REFUSED
     mem = ["--mem", str(args.mem)] if args.mem else []
-    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, *mem,
+    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--job", "--name", args.name, *mem,
              "--", *command]
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
@@ -1323,11 +1349,12 @@ def main() -> int:
     p.add_argument("--max-wait", type=float)
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
-    p.add_argument("--mem", type=mem_size, help="memory limit for this run (e.g. 10G); also reserved at admission")
+    p.add_argument("--mem", type=mem_request, help="memory limit for this run (e.g. 10G); also reserved at admission")
+    p.add_argument("--job", action="store_true", help=argparse.SUPPRESS)  # set by `gate job` on its detached run
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("job")
-    p.add_argument("--mem", type=mem_size, help="memory limit for this job (e.g. 10G); also reserved at admission")
+    p.add_argument("--mem", type=mem_request, help="memory limit for this job (e.g. 10G); also reserved at admission")
     p.add_argument("name")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=job)

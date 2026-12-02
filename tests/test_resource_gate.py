@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 import signal
 import subprocess
@@ -358,6 +359,12 @@ class GateProcessTest(unittest.TestCase):
         ran = self.gate("run", "--mem", "2G", "--", "echo", "hi")
         self.assertEqual((ran.returncode, ran.stdout.strip()), (0, "hi"), ran.stderr)
         self.assertEqual(self.gate("run", "--mem", "lots", "--", "true").returncode, 2)
+        for args in (("run", "--mem", "0", "--", "true"), ("run", "--mem=-1G", "--", "true"),
+                     ("job", "--mem", "0", "render", "true"), ("job", "--mem=-2G", "render", "true")):
+            with self.subTest(args=args):
+                refused = self.gate(*args)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("--mem must be a size above 0, such as 10G", refused.stderr)
         self.assertEqual(self.gate("mem-report").returncode, 0)
 
     def test_kill_switch_passes_everything(self):
@@ -451,7 +458,8 @@ class MemoryTest(unittest.TestCase):
         (self.root / "config/config.json").write_text(json.dumps(
             config or {key: value for key, value in RELAXED.items() if key != "mem"}))
         args = argparse.Namespace(**{"command": ["--", *command], "pool": None, "name": None, "wait": False,
-                                     "max_wait": None, "mem": None, **options})
+                                     "max_wait": None, "mem": None, "job": False,
+                                     **options})
         saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
             with mock.patch.object(gate, "held_by_ancestor", return_value=False):
@@ -535,7 +543,7 @@ class MemoryTest(unittest.TestCase):
         self.assertFalse(gate.DEFAULTS["mem_enforce"])
         self.assertEqual(gate.merged(gate.DEFAULTS, {"mem": {"job": "6G"}})["mem"],
                          {"job": "6G", "swap_max": "1G", "admit_gb": {"heavy": 4, "job": 8},
-                          "admit_share": {"heavy": 0.125, "job": 0.25}})
+                          "admit_share": {"heavy": 0.125, "job": 0.25}, "max_reserve_share": 0.9})
         self.assertEqual(gate.merged(gate.DEFAULTS, {"mem": {"admit_gb": {"job": 12}}})["mem"]["admit_gb"],
                          {"heavy": 4, "job": 12})
 
@@ -651,7 +659,7 @@ class MemoryTest(unittest.TestCase):
     def test_finished_run_logs_its_peak(self):
         sidecar = self.sidecar(peak_bytes=2 * GiB, oom_kill=0)
         record = gate.lease_record("heavy", "app", "npm test")
-        self.assertEqual(gate.finish_run(record, "npm test", sidecar, 1, time.time() - 5, None), 1)
+        self.assertEqual(gate.finish_run(record, ["npm test"], sidecar, 1, time.time() - 5, None), 1)
         self.assertFalse(sidecar.exists())
         [entry] = self.log_entries()
         self.assertEqual(set(entry), {"ts", "host", "pool", "terminal", "cwd", "command", "peak_bytes",
@@ -665,10 +673,10 @@ class MemoryTest(unittest.TestCase):
                                  ("job", "render", "gate job --mem 10G render 'npm test'")):
             with self.subTest(pool=pool):
                 sidecar = self.sidecar(peak_bytes=8 * GiB, oom_kill=1, oom=1, max=4)
-                record = gate.lease_record(pool, name, "npm test")
+                record = {**gate.lease_record(pool, name, "npm test"), "detached": pool == "job"}
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
-                    code = gate.finish_run(record, "npm test", sidecar, 137, time.time(), 8 * GiB)
+                    code = gate.finish_run(record, ["npm test"], sidecar, 137, time.time(), 8 * GiB)
                 self.assertEqual(code, gate.MEM_KILLED)
                 self.assertEqual(err.getvalue().strip(), "gate: npm test was stopped at the 8G memory limit "
                                  f"(peak 8G). Rerun with `{hint}` or a narrower command.")
@@ -678,13 +686,14 @@ class MemoryTest(unittest.TestCase):
         sidecar = self.sidecar(peak_bytes=9 * GiB, oom_kill=1)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137, time.time(), None)
+            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), ["npm test"], sidecar, 137, time.time(), None)
         self.assertEqual(code, 137)
-        self.assertIn("out-of-memory killer", err.getvalue())
+        self.assertIn("OOM-killed by the host", err.getvalue())
+        self.assertNotIn("cap earlier", err.getvalue())
 
     def test_run_without_a_scope_logs_nothing(self):
         record = gate.lease_record("heavy", "app", "npm test")
-        self.assertEqual(gate.finish_run(record, "npm test", self.state / "scopes/9.json", 0, time.time(), None), 0)
+        self.assertEqual(gate.finish_run(record, ["npm test"], self.state / "scopes/9.json", 0, time.time(), None), 0)
         self.assertFalse((self.state / "memory.jsonl").exists())
 
     def test_peak_log_is_trimmed(self):
@@ -756,12 +765,43 @@ class MemoryTest(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(self.run_gate(["npm test"], mem=10 * GiB), gate.REFUSED)
         self.assertIn("gate run --wait --mem 10G 'npm test'", err.getvalue())
-        self.assertEqual(gate.gate_command({"pool": "job", "name": "render"}, "blender -b x", 10 * GiB, True),
+        detached = {"pool": "job", "name": "render", "detached": True}
+        self.assertEqual(gate.gate_command(detached, ["blender -b x"], 10 * GiB, True),
                          "gate job --mem 10G render 'blender -b x'")
-        self.assertEqual(gate.gate_command({"pool": "narrow", "name": "app"}, "npm test", 3 * GiB // 2, True),
+        self.assertEqual(gate.gate_command({"pool": "narrow", "name": "app"}, ["npm test"], 3 * GiB // 2, True),
                          "gate run --wait --pool narrow --mem 1536M 'npm test'")
-        self.assertEqual(gate.gate_command({"pool": "heavy", "name": "app"}, "npm test", None, False),
+        self.assertEqual(gate.gate_command({"pool": "heavy", "name": "app"}, ["npm test"], None, False),
                          "gate run 'npm test'")
+        self.assertEqual(gate.gate_command({"pool": "job", "name": "render"}, ["blender"], None, True),
+                         "gate run --wait --pool job blender")
+
+    def test_retry_round_trips_the_command_as_given(self):
+        for command in (["printf", "%s\n", "one\ntwo"], ["echo 'a b' && printf 'one\ntwo'"], ["npm", "test"]):
+            for record in ({"pool": "heavy", "name": "app"}, {"pool": "job", "name": "render", "detached": True}):
+                with self.subTest(command=command, pool=record["pool"]):
+                    retry = gate.gate_command(record, command, 10 * GiB, True)
+                    self.assertEqual(shlex.split(retry)[-len(command):], command)
+        err = io.StringIO()
+        self.set_available(2, total_gb=32)
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_gate(["printf", "%s\n", "one\ntwo"], mem=10 * GiB), gate.REFUSED)
+        retry = err.getvalue().split("as soon as the host has room:  ", 1)[1].split("\n  2. Run something narrower")[0]
+        self.assertEqual(shlex.split(retry), ["gate", "run", "--wait", "--mem", "10G", "printf", "%s\n", "one\ntwo"])
+
+    def test_foreground_job_pool_run_is_not_retried_as_a_detached_job(self):
+        self.set_available(2, total_gb=32)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_gate(["blender"], pool="job", name="render"), gate.REFUSED)
+        self.assertIn("gate run --wait --pool job blender", err.getvalue())
+        self.assertNotIn("gate job", err.getvalue())
+
+    def test_job_marks_its_inner_run_as_detached(self):
+        calls = self.fake_systemd()
+        with mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            gate.job(argparse.Namespace(name="render", command=["--", "blender"], mem=None))
+        inner = calls[0][calls[0].index("--") + 1:]
+        self.assertIn("--job", inner[:inner.index("--")])
 
     def test_waiter_timeout_suggests_the_same_request(self):
         self.set_available(2, total_gb=32)
@@ -777,10 +817,11 @@ class MemoryTest(unittest.TestCase):
     def test_failed_log_write_keeps_the_exit_code_and_cleans_up(self):
         self.sidecar(pid=os.getpid(), peak_bytes=GiB, oom_kill=0)
         (self.state / "memory.jsonl").mkdir(parents=True)
-        with mock.patch.object(gate, "LINUX", False):
+        no_systemd = mock.patch.object(gate.shutil, "which", return_value=None)
+        with no_systemd:
             self.assertEqual(self.run_gate(["sh", "-c", "exit 3"]), 3)
         self.assertEqual(list(self.state.glob("heavy-*.json")), [])
-        with mock.patch.object(gate, "LINUX", False), mock.patch.object(gate, "finish_run", side_effect=RuntimeError):
+        with no_systemd, mock.patch.object(gate, "finish_run", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
                 self.run_gate(["true"])
         self.assertEqual(list(self.state.glob("heavy-*.json")), [])
@@ -818,15 +859,61 @@ class MemoryTest(unittest.TestCase):
                 sidecar = self.sidecar(oom_kill=1, **numbers)
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
-                    code = gate.finish_run(gate.lease_record("job", "render", "blender"), "blender", sidecar, 137,
+                    code = gate.finish_run(gate.lease_record("job", "render", "blender"), ["blender"], sidecar, 137,
                                            time.time(), 8 * GiB)
                 self.assertEqual(code, 137)
-                self.assertIn("out-of-memory killer", err.getvalue())
+                self.assertIn("OOM-killed by the host", err.getvalue())
                 self.assertNotIn("memory limit", err.getvalue())
         sidecar = self.sidecar(oom_kill=1, oom=0, max=5, peak_bytes=8 * GiB - 2**20)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = gate.finish_run(gate.lease_record("job", "render", "blender"), ["blender"], sidecar, 137,
+                                   time.time(), 8 * GiB)
+        self.assertEqual(code, 137)
+        self.assertIn("OOM-killed by the host", err.getvalue())
+        self.assertIn("had also reached its 8G cap earlier", err.getvalue())
+        sidecar = self.sidecar(oom_kill=1, oom=1, max=5, peak_bytes=8 * GiB)
         with contextlib.redirect_stderr(io.StringIO()):
-            code = gate.finish_run(gate.lease_record("job", "render", "blender"), "blender", sidecar, 137, time.time(), 8 * GiB)
+            code = gate.finish_run(gate.lease_record("job", "render", "blender"), ["blender"], sidecar, 137,
+                                   time.time(), 8 * GiB)
         self.assertEqual(code, gate.MEM_KILLED)
+
+    def test_slow_systemd_probe_falls_back_with_the_warning(self):
+        def slow(args, **_kwargs):
+            raise subprocess.TimeoutExpired(args, 10)
+
+        err = io.StringIO()
+        with mock.patch.object(gate.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(gate.subprocess, "run", slow), contextlib.redirect_stderr(err):
+            self.assertEqual(gate.low_priority(["blender"], "job", 8 * GiB, self.state / "scopes/1.json", GiB),
+                             (["blender"], None))
+        self.assertIn("could not apply the 8G memory limit", err.getvalue())
+
+    def test_kill_switch_passes_jobs_with_any_reserve(self):
+        self.set_available(30, total_gb=32)
+        gate.OFF.write_text("testing\n")
+        calls = self.fake_systemd()
+        with mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.job(argparse.Namespace(name="render", command=["--", "blender"], mem=64 * GiB)), 0)
+        self.assertEqual(len(calls), 1)
+
+    def test_mem_reserve_above_the_ceiling_is_refused_at_once(self):
+        self.set_available(31, total_gb=32)
+        message = gate.never_fits(self.cfg, "heavy", 30 * GiB)
+        self.assertIn("reserves 30G of memory (--mem), more than mem.max_reserve_share (90%) of the host's 32G", message)
+        self.assertIn("Ask for less with --mem, at most 28.8G", message)
+        self.assertIsNone(gate.never_fits(self.cfg, "heavy", 28 * GiB))
+        self.assertIsNone(gate.never_fits(gate.merged(self.cfg, {"mem": {"max_reserve_share": 0.95}}), "heavy", 30 * GiB))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_gate(["true"], mem=30 * GiB, wait=True), gate.REFUSED)
+        self.assertIn("mem.max_reserve_share", err.getvalue())
+        self.assertEqual(list(self.state.glob("wait-*.json")), [])
+
+    def test_min_memory_percentage_compares_unrounded(self):
+        self.set_available(3.1872, total_gb=32)
+        cfg = {**self.cfg, "min_mem_available_pct": 10}
+        self.assertEqual(gate.overloads(gate.snapshot(), cfg, "narrow"), ["memory 9.9% available (limit 10%)"])
 
     def test_admission_compares_unrounded_memory(self):
         self.set_available(3.96, total_gb=32)
@@ -841,7 +928,7 @@ class MemoryTest(unittest.TestCase):
         log = self.root / "systemd-run.log"
         (self.root / "config/config.json").write_text(json.dumps({**RELAXED, "mem_enforce": True}))
         args = argparse.Namespace(command=["--", "sh", "-c", "exit 4"], pool="job", name="render",
-                                  wait=False, max_wait=None, mem=None)
+                                  wait=False, max_wait=None, mem=None, job=True)
         saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log)}
         try:
