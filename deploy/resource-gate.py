@@ -20,6 +20,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -176,12 +177,25 @@ MAX_HOLD_S = 3600
 
 
 def hold_reasons() -> list[str]:
-    """A current hold refuses every admission like an overload. An expired, malformed or too-long hold is ignored."""
+    """A current hold refuses every admission like an overload. Anything odd about it (expired, too long,
+    malformed, oversized, not a regular file, a symlink) fails open: the hold is ignored."""
     try:
-        hold = json.loads(HOLD.read_text())
-        left = float(hold["until"]) - time.time()
+        fd = os.open(HOLD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return []
+            data = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        if len(data) > 4096:
+            return []
+        hold = json.loads(data)
+        until = hold["until"]
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or not -1e12 < until < 1e12:
+            return []
+        left = float(until) - time.time()
         reason = str(hold.get("reason") or "host memory pressure")[:200]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except Exception:  # a broken hold must never break the gate
         return []
     if not 0 < left <= MAX_HOLD_S:
         return []

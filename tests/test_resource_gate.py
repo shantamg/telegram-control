@@ -373,6 +373,28 @@ class GateProcessTest(unittest.TestCase):
         hold.write_text("{not json")
         self.assertEqual(self.gate("run", "--", "true").returncode, 0)
 
+    def test_a_hostile_hold_file_fails_open(self):
+        hold = Path(self.directory.name) / "state/resource-gate/hold.flag"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        cases = {
+            "400-digit until": '{"until": 1' + "0" * 400 + "}",
+            "negative huge": '{"until": -1' + "0" * 400 + "}",
+            "bool until": '{"until": true}',
+            "nan": '{"until": NaN}',
+            "oversized": json.dumps({"until": time.time() + 600, "reason": "x" * 100_000}),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                hold.write_text(text)
+                run = self.gate("run", "--", "true")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+        hold.unlink()
+        real = hold.with_name("elsewhere.txt")
+        real.write_text(json.dumps({"until": time.time() + 600, "reason": "via a link"}))
+        os.symlink(real, hold)
+        self.assertEqual(self.gate("run", "--", "true").returncode, 0)  # a symlink is not followed
+
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
         self.gate("off", "testing")
