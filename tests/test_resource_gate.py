@@ -395,6 +395,18 @@ class GateProcessTest(unittest.TestCase):
         os.symlink(real, hold)
         self.assertEqual(self.gate("run", "--", "true").returncode, 0)  # a symlink is not followed
 
+    def test_a_hold_written_for_more_than_an_hour_never_becomes_active(self):
+        """A far-future `until` would otherwise turn on in its last hour; `until` minus the file's mtime must be
+        at most an hour."""
+        hold = Path(self.directory.name) / "state/resource-gate/hold.flag"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        hold.write_text(json.dumps({"reason": "written long ago", "until": now + 600, "set_by": "runaway-watch"}))
+        os.utime(hold, (now - 9000, now - 9000))  # written 2.5 h ago for 2h40m
+        self.assertEqual(self.gate("run", "--", "true").returncode, 0)
+        os.utime(hold, (now - 60, now - 60))  # written a minute ago for 11 min
+        self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
+
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
         self.gate("off", "testing")

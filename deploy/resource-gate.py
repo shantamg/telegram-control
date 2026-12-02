@@ -178,11 +178,13 @@ MAX_HOLD_S = 3600
 
 def hold_reasons() -> list[str]:
     """A current hold refuses every admission like an overload. Anything odd about it (expired, too long,
-    malformed, oversized, not a regular file, a symlink) fails open: the hold is ignored."""
+    written for more than an hour, malformed, oversized, not a regular file, a symlink) fails open: the hold is
+    ignored."""
     try:
         fd = os.open(HOLD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 return []
             data = os.read(fd, 4097)
         finally:
@@ -193,6 +195,8 @@ def hold_reasons() -> list[str]:
         until = hold["until"]
         if isinstance(until, bool) or not isinstance(until, (int, float)) or not -1e12 < until < 1e12:
             return []
+        if float(until) - info.st_mtime > MAX_HOLD_S:
+            return []  # written for more than an hour: never let a far-future until turn on in its last hour
         left = float(until) - time.time()
         reason = str(hold.get("reason") or "host memory pressure")[:200]
     except Exception:  # a broken hold must never break the gate
