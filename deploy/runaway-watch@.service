@@ -1,0 +1,43 @@
+# runaway-watch for the agents' account %i (on the bots: runaway-watch@ubuntu.service).
+# A system unit that runs as that user, so systemd (as root) can give it OOM, CPU and IO protection that an
+# unprivileged user unit cannot, while the watchdog itself has no more power than the agents it watches.
+# Install and undo: docs/runaway-watch.md. Report-only until /etc/runaway-watch/config.json turns enforcement on.
+
+[Unit]
+Description=runaway-watch: report runaway memory and disk growth in %i's agent work
+After=systemd-user-sessions.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=%i
+ExecStart=/usr/bin/python3 /usr/local/lib/runaway-watch/runaway-watch.py run --config /etc/runaway-watch/config.json
+Restart=always
+RestartSec=5
+WatchdogSec=60
+Environment=PYTHONDONTWRITEBYTECODE=1 PATH=/usr/local/bin:/usr/bin:/bin
+
+# Survive the memory pressure it exists to report. Set by the system manager before it drops to User=.
+OOMScoreAdjust=-1000
+MemoryMin=64M
+CPUWeight=1000
+Nice=-5
+IOSchedulingClass=realtime
+IOSchedulingPriority=4
+
+# No network listener and no new privileges; /usr, /boot and /etc are read-only to it.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+{
+  "enforce_signals": false,
+  "enforce_hold": false,
+  "coordinator": "",
+  "protected": [],
+  "du_dirs": []
+}
