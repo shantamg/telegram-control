@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -296,11 +296,26 @@ LOCK_TIMEOUT = 300
 
 
 def hold_reason(deploy: Path) -> str | None:
-    """Read the hold with the launcher's own bounded reader."""
-    spec = importlib.util.spec_from_file_location("herdr_run", ROOT / "deploy/herdr-run.py")
-    launcher = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(launcher)
-    return launcher.hold_reason(deploy)
+    """Return why updates are held on this host, or None. A copy of herdr-run.py's reader."""
+    try:
+        fd = os.open(deploy / HOLD_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "the hold file is not a readable regular file"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "the hold file is not a readable regular file"
+        text = os.read(fd, 1024).decode("utf-8", "replace")
+    except OSError:
+        return "the hold file is not a readable regular file"
+    finally:
+        os.close(fd)
+    return first_line(text)
+
+
+def first_line(text: str) -> str:
+    return (text.splitlines() or [""])[0].strip() or "no reason given"
 
 
 @contextlib.contextmanager
@@ -325,12 +340,18 @@ def hold_status(home: Path) -> dict:
     """Show the installed release and whether this host's updates are on hold."""
     _, deploy, _ = base_paths(home)
     release_path = (deploy / "app").resolve()
-    revision = subprocess.run(["git", "-C", str(release_path), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, check=False)
+    revision = None
+    if release_path.is_dir():
+        try:
+            result = subprocess.run(["git", "-C", str(release_path), "rev-parse", "HEAD"],
+                                    capture_output=True, text=True, check=False, timeout=30)
+            revision = result.stdout.strip() if result.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            pass
     reason = hold_reason(deploy)
     info = {
-        "release": str(release_path),
-        "revision": revision.stdout.strip() if revision.returncode == 0 else None,
+        "release": str(release_path) if release_path.is_dir() else None,
+        "revision": revision,
         "held": reason is not None,
         "hold_file": str(deploy / HOLD_FILE),
         "receiver_reload_pending": (deploy / ".receiver-reload-pending").exists(),
@@ -346,7 +367,7 @@ def hold(home: Path, reason: str) -> dict:
     _, deploy, _ = base_paths(home)
     with update_lock(deploy):
         replace_file(deploy / HOLD_FILE, (reason.strip() + "\n").encode(), 0o644)
-    return hold_status(home)
+    return {"held": True, "reason": first_line(reason), "hold_file": str(deploy / HOLD_FILE)}
 
 
 def release(home: Path) -> dict:
@@ -356,7 +377,7 @@ def release(home: Path) -> dict:
         # The hold goes last, so a failure leaves the host held.
         for name in (".last-update-check", HOLD_FILE):
             (deploy / name).unlink(missing_ok=True)
-    return hold_status(home)
+    return {"held": False, "hold_file": str(deploy / HOLD_FILE)}
 
 
 def main() -> int:
@@ -372,8 +393,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.compare_branch and args.command != "check":
         parser.error("--compare-branch requires check")
-    if (args.command == "hold") != bool(args.reason and args.reason.strip()):
-        parser.error("hold requires a reason, and only hold takes one")
+    if args.command == "hold" and not (args.reason and args.reason.strip()):
+        parser.error("hold requires a reason")
+    if args.command != "hold" and args.reason is not None:
+        parser.error("only hold takes a reason")
     try:
         if args.command == "hold":
             result = hold(args.home, args.reason)

@@ -237,7 +237,34 @@ class HoldCommandTest(unittest.TestCase):
         self.assertFalse(marker.is_symlink())
         self.assertEqual(marker.read_text(), "second\n")
         self.assertEqual(secret.read_text(), "keep me\n")
-        self.assertEqual([p.name for p in deploy.iterdir() if p.name.startswith(".hold-updates.")], [])
+
+    def test_failed_hold_write_keeps_the_marker_and_leaves_no_staging_file(self):
+        home, deploy = self.home()
+        herdr_host.hold(home, "original")
+        before = sorted(p.name for p in deploy.iterdir())
+        with patch.object(herdr_host.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                herdr_host.hold(home, "replacement")
+        self.assertEqual(sorted(p.name for p in deploy.iterdir()), before)
+        self.assertEqual((deploy / ".hold-updates").read_text(), "original\n")
+
+    def test_hold_and_release_report_without_git(self):
+        home, deploy = self.home()
+        run = Mock(side_effect=FileNotFoundError("git"))
+        with patch.object(herdr_host.subprocess, "run", run):
+            self.assertEqual(herdr_host.hold(home, "canary\nmore"), {
+                "held": True, "reason": "canary", "hold_file": str(deploy / ".hold-updates")})
+            run.assert_not_called()
+            status = herdr_host.hold_status(home)
+            self.assertEqual((status["release"], status["revision"], status["held"]),
+                             (None, None, True))
+            (deploy / "app-first").mkdir()
+            (deploy / "app").symlink_to("app-first")
+            self.assertEqual(herdr_host.hold_status(home)["revision"], None)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(herdr_host.release(home), {
+                "held": False, "hold_file": str(deploy / ".hold-updates")})
+            self.assertEqual(run.call_count, 1)
 
     def test_release_keeps_the_hold_if_the_check_time_cannot_be_cleared(self):
         home, deploy = self.home()
@@ -247,6 +274,27 @@ class HoldCommandTest(unittest.TestCase):
         with self.assertRaises(OSError):
             herdr_host.release(home)
         self.assertEqual(herdr_run.hold_reason(deploy), "canary")
+
+    def test_host_reader_matches_the_launcher(self):
+        _, deploy = self.home()
+        marker = deploy / ".hold-updates"
+        secret = deploy / "secret.txt"
+        secret.write_text("private\n")
+        cases = (
+            lambda: None,
+            lambda: marker.write_text("canary\nmore"),
+            lambda: marker.write_text(""),
+            lambda: marker.symlink_to(secret),
+            lambda: os.mkfifo(marker),
+            lambda: marker.mkdir(),
+        )
+        for make in cases:
+            make()
+            self.assertEqual(herdr_host.hold_reason(deploy), herdr_run.hold_reason(deploy))
+            if marker.is_dir() and not marker.is_symlink():
+                marker.rmdir()
+            else:
+                marker.unlink(missing_ok=True)
 
     def test_status_reads_the_revision_from_the_resolved_release(self):
         home, deploy = self.home()
@@ -298,7 +346,12 @@ class HoldCommandTest(unittest.TestCase):
             self.assertEqual(host("release").returncode, 0)
 
             self.assertEqual(host("hold", check=False).returncode, 2)
-            self.assertEqual(host("release", "why", check=False).returncode, 2)
+            self.assertEqual(host("hold", "  ", check=False).returncode, 2)
+            host("hold", "still held")
+            for reason in ("why", "", "  "):
+                self.assertEqual(host("release", reason, check=False).returncode, 2)
+                self.assertEqual(host("hold-status", reason, check=False).returncode, 2)
+            self.assertEqual(herdr_run.hold_reason(deploy), "still held")
 
 
 if __name__ == "__main__":
