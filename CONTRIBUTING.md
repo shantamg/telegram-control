@@ -23,17 +23,19 @@ The supported development environment is macOS with Python 3.9 or newer. The
 test suite has no third-party Python dependencies:
 
 ```sh
-git clone https://github.com/shantamg/telegram-control.git
+git clone --recurse-submodules https://github.com/shantamg/telegram-control.git
 cd telegram-control
 ```
 
 Run the test modules for what you changed. CI runs the full suite on macOS.
+For example:
 
 ```sh
-gate run '/usr/bin/python3 -m unittest tests.test_<module> -v'
+gate run '/usr/bin/python3 -m unittest tests.test_app_config -v'
 ```
 
-Leave out `gate run` on a computer that doesn't have it.
+If `gate run` refuses, use `gate run --wait`. Leave out `gate run` on a computer
+that doesn't have it.
 
 You do not need a Telegram token or provider login to run tests. Pairing is only
 needed for manual integration testing.
@@ -62,15 +64,17 @@ through `addressed_command`, and covered by the command-registration tests.
 
 ## Verification
 
-Before requesting review, run the test modules for what you changed:
+Before requesting review, run the test modules for what you changed, for example:
 
 ```sh
-gate run '/usr/bin/python3 -m unittest tests.test_<module> -v'
+gate run '/usr/bin/python3 -m unittest tests.test_app_config -v'
 git diff --check
 ```
 
-CI has no Linux run. If you changed code that runs on a Linux server, run the full
-suite on Linux too: `gate run 'python3 -m unittest discover -s tests -v'`.
+CI has no Linux run. Run the full `tests/` suite on Linux too if you changed `deploy/`,
+`linux_transcribe.py`, or code that behaves differently on Linux (`helper_paths.py`,
+`herdr_history.py`, `telegram_control.py`):
+`gate run 'python3 -m unittest discover -s tests -v'`.
 
 Do not merge until CI passes on the exact head commit.
 
