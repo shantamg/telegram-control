@@ -33,7 +33,6 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resou
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "resource-gate"
 OFF = CONFIG / "off"
 REFUSED = 75
-MEM_KILLED = 76
 REMOTE_CHECK = "[ ! -x ~/.local/bin/gate ] || ~/.local/bin/gate check spawn"
 LINUX = sys.platform.startswith("linux")
 CPUS = os.cpu_count() or 1
@@ -124,7 +123,7 @@ def snapshot() -> dict:
         "host": HOST, "cpus": CPUS, "load1": round(os.getloadavg()[0], 2),
         "cpu_pressure_pct": pressure[0] if pressure else None,
         "cpu_pressure_scope": pressure[1] if pressure else None,
-        "mem_available_pct": round(mem_pct, 1), "mem_available_gb": round(mem_available / 2**30, 1),
+        "mem_available_pct": mem_pct, "mem_available_gb": round(mem_available / 2**30, 1),
         "mem_total_gb": round(mem_total / 2**30, 1), "mem_available_bytes": mem_available, "mem_total_bytes": mem_total,
         "disk_used_pct": round(100 * disk.used / disk.total, 1),
     }
@@ -203,9 +202,8 @@ def overloads(snap: dict, cfg: dict, pool: str, requested: int | None = None) ->
                 reasons.append(f"CPU pressure {snap['cpu_pressure_pct']:.0f}% (limit {cfg['cpu_pressure_pct']:.0f}%)")
         elif snap["load1"] >= cfg["load_per_cpu"] * CPUS:
             reasons.append(f"load {snap['load1']} on {CPUS} CPUs (limit {cfg['load_per_cpu'] * CPUS:.0f})")
-    available_pct = 100 * snap["mem_available_bytes"] / snap["mem_total_bytes"]
-    if available_pct < cfg["min_mem_available_pct"]:
-        shown = math.floor(round(available_pct * 10, 6)) / 10
+    if snap["mem_available_pct"] < cfg["min_mem_available_pct"]:
+        shown = math.floor(round(snap["mem_available_pct"] * 10, 6)) / 10
         reasons.append(f"memory {shown:g}% available (limit {cfg['min_mem_available_pct']:g}%)")
     reserve, source = reserve_bytes(cfg, pool, requested, snap["mem_total_bytes"])
     if reserve and snap["mem_available_bytes"] < reserve:
@@ -410,32 +408,11 @@ def busiest() -> list[str]:
     return lines
 
 
-def size_arg(size: int) -> str:
-    """A --mem value that parses back to exactly `size`."""
-    for unit, power in (("G", 3), ("M", 2), ("K", 1)):
-        if size % 1024**power == 0:
-            return f"{size // 1024**power}{unit}"
-    return str(size)
+QUEUE_AGAIN = "To queue instead, run the same gate command again with --wait added (keep any --mem)."
 
 
-def gate_command(record: dict, command: list[str], mem: int | None, wait: bool) -> str:
-    """The gate command that repeats a request as given: one command string stays one quoted string, several argv
-    parts stay separate words; plus the detached job's name or a non-classified pool, and --mem."""
-    size = ["--mem", size_arg(mem)] if mem else []
-    if record.get("detached"):
-        words = ["gate", "job", *size, record["name"]]
-    else:
-        text = command_text(command)
-        pool = [] if record["pool"] == ("narrow" if classify(text) == "narrow" else "heavy") else ["--pool", record["pool"]]
-        words = ["gate", "run", *(["--wait"] if wait else []), *pool, *size]
-    return shlex.join([*words, *command])
-
-
-def command_text(command: list[str]) -> str:
-    return command[0] if len(command) == 1 else shlex.join(command)
-
-
-def refusal(pool: str, reasons: list[str], command: str, cfg: dict, retry: str | None = None) -> str:
+def refusal(pool: str, reasons: list[str], command: str, cfg: dict, again: bool = False) -> str:
+    """`again`: the request came from a gate command, so option 1 says how to queue it rather than rebuilding it."""
     snap = snapshot()
     held = [lease for lease in leases() if lease["pid"] != os.getpid()]
     quoted = shlex.quote(command) if command else "'<command>'"
@@ -455,7 +432,7 @@ def refusal(pool: str, reasons: list[str], command: str, cfg: dict, retry: str |
     elif pool == "spawn":
         lines.append("  1. Wait until the host has room, then spawn:  gate wait spawn && <your spawn command>")
     else:
-        lines.append(f"  1. Wait; it starts as soon as the host has room:  {retry or f'gate run --wait {quoted}'}")
+        lines.append(f"  1. {QUEUE_AGAIN}" if again else f"  1. Wait; it starts as soon as the host has room:  gate run --wait {quoted}")
         lines.append("  2. Run something narrower, such as one test file:  gate run 'npx jest path/to/one.test.ts'")
     long = {lease["terminal"] for lease in held if is_long(lease, cfg)}
     holders = sorted({lease["terminal"] for lease in held if lease["terminal"]}, key=lambda t: (t not in long, t))
@@ -741,18 +718,17 @@ def run(args: argparse.Namespace) -> int:
     if not command:
         sys.exit("gate run: give a command")
     argv = command_argv(command)
-    text = command_text(command)
+    text = command[0] if len(command) == 1 else shlex.join(command)
     if OFF.exists() or held_by_ancestor():
         os.execvp(argv[0], argv)
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = {**lease_record(pool, name, text), "mem_request": args.mem, "detached": args.job}
+    record = {**lease_record(pool, name, text), "mem_request": args.mem}
     impossible = never_fits(cfg, pool, args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
         return REFUSED
-    retry = gate_command(record, command, args.mem, wait=True)
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
@@ -762,10 +738,10 @@ def run(args: argparse.Namespace) -> int:
         pass
     fd, reasons = admit(pool, record, cfg)
     if fd is None and not args.wait:
-        print(refusal(pool, reasons, text, cfg, retry), file=sys.stderr)
+        print(refusal(pool, reasons, text, cfg, again=True), file=sys.stderr)
         return REFUSED
     if fd is None:
-        fd = wait_for(pool, record, cfg, reasons, args.max_wait, retry)
+        fd = wait_for(pool, record, cfg, reasons, args.max_wait)
         if fd is None:
             return REFUSED
     marker.unlink(missing_ok=True)
@@ -779,7 +755,7 @@ def run(args: argparse.Namespace) -> int:
         child = subprocess.Popen(argv, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
         forward_signals(child)
         code = shell_code(child.wait())
-        return finish_run(record, command, sidecar, code, started, limit)
+        return finish_run(record, text, sidecar, code, started, limit)
     finally:
         release(pool, record["pid"])
 
@@ -937,14 +913,13 @@ def cgroup_value(cgroup: Path, name: str) -> int | None:
         return None
 
 
-def memory_events(cgroup: Path) -> dict:
-    """oom_kill counts kills by any OOM killer; oom and max count only this scope reaching its own limit."""
+def oom_kills(cgroup: Path) -> int:
     try:
         lines = (cgroup / "memory.events").read_text().splitlines()
     except OSError:
-        lines = []
+        return 0
     counts = dict(line.split(None, 1) for line in lines if " " in line)
-    return {key: int(counts.get(key, 0)) for key in ("oom_kill", "oom", "max")}
+    return int(counts.get("oom_kill", 0))
 
 
 def write_sidecar(path: Path, data: dict) -> None:
@@ -978,17 +953,11 @@ def inscope(args: argparse.Namespace) -> int:
         print(f"gate: {exc}", file=sys.stderr)
         return 127
     forward_signals(child)
-    sampled = 0
-    while True:
-        try:
-            code = child.wait(timeout=1)
-            break
-        except subprocess.TimeoutExpired:
-            sampled = max(sampled, (cgroup and cgroup_value(cgroup, "memory.current")) or 0)
+    code = child.wait()
     if cgroup:
-        # memory.peak needs Linux 5.19; before that the sampled maximum of memory.current stands in.
-        peak = cgroup_value(cgroup, "memory.peak") or max(sampled, cgroup_value(cgroup, "memory.current") or 0)
-        write_sidecar(sidecar, {"cgroup": str(cgroup), "peak_bytes": peak, **memory_events(cgroup)})
+        # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
+        peak = cgroup_value(cgroup, "memory.peak")
+        write_sidecar(sidecar, {"cgroup": str(cgroup), "peak_bytes": peak, "oom_kill": oom_kills(cgroup)})
     return shell_code(code)
 
 
@@ -1003,8 +972,9 @@ def lease_memory(lease: dict) -> int | None:
     return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
 
 
-def finish_run(record: dict, command: list[str], sidecar: Path, code: int, started: float, limit: int | None) -> int:
-    """Log the finished scope's memory peak and explain a memory kill. Returns the run's exit code."""
+def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None) -> int:
+    """Log the finished scope's memory peak and say when a process in it was killed for memory.
+    Returns the run's own exit code."""
     try:
         result = json.loads(sidecar.read_text())
         sidecar.unlink()
@@ -1019,20 +989,11 @@ def finish_run(record: dict, command: list[str], sidecar: Path, code: int, start
                   "oom_kill": result.get("oom_kill", 0)})
     except OSError:
         pass
-    if not result.get("oom_kill"):
-        return code
-    peak = fmt_size(result["peak_bytes"])
-    text = command_text(command)
-    if not (limit and result.get("oom", 0) > 0):
-        earlier = (f"; the scope had also reached its {fmt_size(limit)} cap earlier"
-                   if limit and result.get("max", 0) > 0 else "")
-        print(f"gate: {text} had a process OOM-killed by the host (peak {peak}){earlier}.", file=sys.stderr)
-        return code
-    # Only the scope's own `oom` counter shows its limit was hit; a host-wide OOM kill raises only oom_kill.
-    rerun = gate_command(record, command, math.ceil(limit * 1.25 / 2**30) * 2**30, wait=False)
-    print(f"gate: {text} was stopped at the {fmt_size(limit)} memory limit (peak {peak}). "
-          f"Rerun with `{rerun}` or a narrower command.", file=sys.stderr)
-    return MEM_KILLED
+    if result.get("oom_kill"):
+        cap = f", limit {fmt_size(limit)}" if limit else ""
+        print(f"gate: a process in {text} was killed for memory (peak {fmt_size(result['peak_bytes'])}{cap}).",
+              file=sys.stderr)
+    return code
 
 
 def log_peak(entry: dict) -> None:
@@ -1084,8 +1045,7 @@ def mem_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None,
-             retry: str | None = None) -> int | None:
+def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None) -> int | None:
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
@@ -1108,7 +1068,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
-        print(refusal(pool, reasons, record["command"], cfg, retry), file=sys.stderr)
+        print(refusal(pool, reasons, record["command"], cfg, again=True), file=sys.stderr)
         return None
     finally:
         marker.unlink(missing_ok=True)
@@ -1161,7 +1121,7 @@ def job(args: argparse.Namespace) -> int:
         print(impossible, file=sys.stderr)
         return REFUSED
     mem = ["--mem", str(args.mem)] if args.mem else []
-    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--job", "--name", args.name, *mem,
+    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, *mem,
              "--", *command]
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
@@ -1350,7 +1310,6 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--mem", type=mem_request, help="memory limit for this run (e.g. 10G); also reserved at admission")
-    p.add_argument("--job", action="store_true", help=argparse.SUPPRESS)  # set by `gate job` on its detached run
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("job")
