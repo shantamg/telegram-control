@@ -343,10 +343,12 @@ def launcher_deploy(home: Path) -> Path:
     except (OSError, UnicodeDecodeError, IndexError, ValueError):
         words = []
     script = Path(words[2]) if len(words) > 2 and words[0] == "exec" else Path()
-    if script.is_absolute() and script.parts[-3:] == ("app", "deploy", "herdr-run.py") \
-            and script.is_file():
-        return script.parents[2]
-    raise ValueError(f"No installed Herdr launcher found at {launcher}. Nothing was changed.")
+    if not (script.is_absolute() and script.parts[-3:] == ("app", "deploy", "herdr-run.py")):
+        raise ValueError(f"No installed Herdr launcher found at {launcher}. Nothing was changed.")
+    if not script.is_file():
+        raise ValueError(f"The Herdr launcher at {launcher} points to {script}, which is missing. "
+                         "Nothing was changed.")
+    return script.parents[2]
 
 
 def hold_status(home: Path) -> dict:
@@ -363,7 +365,7 @@ def hold_status(home: Path) -> dict:
             pass
     reason = hold_reason(deploy)
     info = {
-        "release": str(release_path) if release_path.is_dir() else None,
+        "release": str(release_path),
         "revision": revision,
         "held": reason is not None,
         "hold_file": str(deploy / HOLD_FILE),

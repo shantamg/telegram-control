@@ -242,8 +242,12 @@ class HoldCommandTest(unittest.TestCase):
         install_launcher(home, elsewhere)
         for path in (elsewhere / "app", elsewhere / "app-first/deploy/herdr-run.py"):
             path.unlink()
-        with self.assertRaisesRegex(ValueError, "No installed Herdr launcher"):
+        script = elsewhere / "app/deploy/herdr-run.py"
+        with self.assertRaises(ValueError) as refused:
             herdr_host.hold(home, "canary")
+        self.assertEqual(str(refused.exception), (
+            f"The Herdr launcher at {home / '.local/bin/herdr-telegram'} points to {script}, "
+            "which is missing. Nothing was changed."))
         self.assertFalse((elsewhere / ".hold-updates").exists())
         self.assertFalse(deploy.exists())
 

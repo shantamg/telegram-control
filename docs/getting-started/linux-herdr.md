@@ -197,21 +197,28 @@ python3 $host release
 on hold and why, and whether a receiver reload is waiting to be submitted.
 `hold`, `release` and `hold-status` act on the directory that the installed
 `herdr-telegram` launcher uses, whatever `XDG_DATA_HOME` is set to in the
-current shell. Without an installed launcher they change nothing and exit
-with code 1. `release` deletes the last check time and then the hold, so the
+current shell. Without an installed launcher, or when the release it points
+to is missing, they change nothing and exit with code 1. `release` deletes the last check time and then the hold, so the
 next launcher use updates at once. If `release` fails, the host stays on hold.
 
 To stage a rollout:
 
-1. Before merging, while no update is pending, run `hold` with a reason on
-   every host except the canary. Confirm each with `hold-status`.
+1. Before merging, check that every host runs a release with the `hold`
+   command and has no update pending: run any Herdr command on it, then
+   `check --compare-branch main`, which must exit 0. Then run `hold` with a
+   reason on every host except the canary, and confirm each with
+   `hold-status`. If `hold` fails with "invalid choice", that host predates
+   the hold. Do not create the file by hand, because its launcher ignores it.
+   Use a Herdr command on it once so it updates, then run `hold` again.
 2. Merge the change into `main`.
 3. On the canary, run `release`. The canary has no hold, so this only deletes
    its last check time and skips the five-minute wait. Then run any Herdr
    command, such as `herdr-tree`, and `check --compare-branch main`. Exit code
    0 means it took the new revision. Exit code 2 means it still runs the old
    one: the update check failed or has not run, so read the launcher's warning
-   and repeat this step. Verify the change there.
+   and repeat this step. Exit code 1 means a tool is missing, the `ls-remote`
+   call failed or the incoming handler path does not match. Read the message
+   and fix that before continuing. Verify the change there.
 4. Run `release` on the held hosts, one at a time if you like, use a Herdr
    command on each, and check that `hold-status` shows no hold and the new
    revision.
