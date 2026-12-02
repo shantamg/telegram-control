@@ -108,7 +108,7 @@ def snapshot() -> dict:
 
 
 def overloads(snap: dict, cfg: dict, pool: str) -> list[str]:
-    reasons = []
+    reasons = hold_reasons()
     if POOLS[pool]["cpu"]:
         if snap["cpu_pressure_pct"] is not None:
             if snap["cpu_pressure_pct"] >= cfg["cpu_pressure_pct"]:
@@ -168,6 +168,24 @@ def write_json(path: Path, data: dict) -> None:
     with os.fdopen(fd, "w") as stream:
         json.dump(data, stream)
     os.replace(staged, path)
+
+
+# runaway-watch writes this while the host is short of memory; not *.json, so leases() never reads it.
+HOLD = STATE / "hold.flag"
+MAX_HOLD_S = 3600
+
+
+def hold_reasons() -> list[str]:
+    """A current hold refuses every admission like an overload. An expired, malformed or too-long hold is ignored."""
+    try:
+        hold = json.loads(HOLD.read_text())
+        left = float(hold["until"]) - time.time()
+        reason = str(hold.get("reason") or "host memory pressure")[:200]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if not 0 < left <= MAX_HOLD_S:
+        return []
+    return [f"hold set by runaway-watch: {reason} (lifts when pressure eases, at most {age(left)})"]
 
 
 def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:

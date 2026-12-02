@@ -349,6 +349,30 @@ class GateProcessTest(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())["hooks"]["PreToolUse"], [other])
             self.assertEqual(json.loads(path.read_text())["model"], "x")
 
+    def test_runaway_watch_hold_refuses_admission_until_it_lifts(self):
+        hold = Path(self.directory.name) / "state/resource-gate/hold.flag"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        hold.write_text(json.dumps({"reason": "memory 3% available", "until": time.time() + 600, "set_by": "runaway-watch"}))
+        refused = self.gate("run", "--", "true")
+        self.assertEqual(refused.returncode, gate.REFUSED)
+        self.assertIn("hold set by runaway-watch: memory 3% available", refused.stderr)
+        self.assertIn("hold set by runaway-watch", self.hook("npm test")["permissionDecisionReason"])
+        self.assertEqual(self.gate("check", "spawn").returncode, gate.REFUSED)
+        self.assertIn("hold set by runaway-watch", self.gate("status").stdout)
+        self.assertIsNone(self.hook("git worktree add ../wt"))  # only the disk limit gates worktrees
+        waiter = subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--", "echo", "ran"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(6)
+        self.assertIsNone(waiter.poll())  # waiters keep waiting through a hold
+        hold.unlink()
+        out, err = waiter.communicate(timeout=60)
+        self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
+        for stale in ({"until": time.time() - 1}, {"until": time.time() + 7200}, {"reason": "no until"}, ["x"]):
+            hold.write_text(json.dumps(stale))
+            self.assertEqual(self.gate("run", "--", "true").returncode, 0, stale)
+        hold.write_text("{not json")
+        self.assertEqual(self.gate("run", "--", "true").returncode, 0)
+
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
         self.gate("off", "testing")
