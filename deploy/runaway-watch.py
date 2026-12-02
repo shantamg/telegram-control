@@ -217,8 +217,8 @@ REDACTIONS = [
     (re.compile(rf"(\bdocker\s+login\b{UPTO}\s(?:-p|--password)(?:\s+|=)){VALUE}"), r"\1[REDACTED]"),
     (re.compile(rf"(\bredis-cli\b{UPTO}\s(?:-a|--pass)(?:\s+|=)){VALUE}"), r"\1[REDACTED]"),
     (re.compile(rf"(\btwine\b{UPTO}\s(?:-p\s*|--password(?:\s+|=))){VALUE}"), r"\1[REDACTED]"),
-    (re.compile(rf"(\blftp\b{UPTO}\s-u\s+[^\s,]*,){VALUE}"), r"\1[REDACTED]"),  # lftp -u user,PW
-    (re.compile(rf"(\bsmbclient\b{UPTO}\s(?:-U\s*|--user(?:\s+|=))[^\s%]*%){VALUE}"), r"\1[REDACTED]"),  # -U user%PW
+    (re.compile(rf"(\blftp\b{UPTO}\s-u\s+)[^\s,]*,{VALUE}"), r"\1[REDACTED]"),  # lftp -u user,PW
+    (re.compile(rf"(\bsmbclient\b{UPTO}\s(?:-U\s*|--user(?:\s+|=)))[^\s%]*%{VALUE}"), r"\1[REDACTED]"),  # -U user%PW
     # htpasswd -b (batch) takes the password as its last argument.
     (re.compile(rf"(\bhtpasswd\b{UPTO}\s-[A-Za-z]*b[A-Za-z]*\s[^\n;&|]*\s){VALUE}(?=\s*(?:$|[\n;&|]))"), r"\1[REDACTED]"),
     (re.compile(rf"((?<![\w-])--?(?:[\w.]+[-_])?pass)(?![\w-])(=|\s+){VALUE}"), r"\1\2[REDACTED]"),  # --pass, --db-pass
@@ -243,8 +243,9 @@ SECRET_OPTIONS = {
     "lftp": {"-u"},
     "smbclient": {"-U", "--user"},
 }
-# For these, the option's value is user<sep>password: the user is kept.
-USER_SEPARATOR = {"curl": ":", "lftp": ",", "smbclient": "%"}
+# For these, the option's value is user<sep>password: the user is kept (redacted itself). Not curl: its -u value
+# is often a token followed by a colon (`-u TOKEN:x-oauth-basic`, `-u KEY:`), so curl's whole value is hidden.
+USER_SEPARATOR = {"lftp": ",", "smbclient": "%"}
 PASS_FLAG = re.compile(r"--?(?:[\w.]+[-_])?pass")  # --pass, --db-pass (not --bypass or --passthrough)
 PASSWORD_ATTACHED = {"mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump"}  # -pSECRET only
 LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # candidates; _long_secret decides
@@ -333,7 +334,7 @@ def redact_argv(argv) -> str:
     for index, arg in enumerate(argv):
         if hide_next:
             user, sep, _ = arg.partition(separator) if separator else ("", "", "")
-            out.append(f"{user}{sep}[REDACTED]" if sep else "[REDACTED]")
+            out.append(f"{redact(user)}{sep}[REDACTED]" if sep else "[REDACTED]")
             hide_next = False
             continue
         if index == batch_password:
@@ -662,6 +663,21 @@ class Observer:
         self.emit(record)
         return True
 
+    def failed(self, now: float, exc: BaseException, during: str) -> None:
+        """Log an exception as tick-failed, once per error type every event_repeat_min, and carry on."""
+        error = type(exc).__name__
+        detail = redact(str(exc)[:300])
+        self.report(now, "tick-failed", "host:" + error, lambda: {"error": f"{error}: {detail}", "during": during})
+
+    def report_safely(self, now: float, event: str, scope: str, build) -> bool:
+        """report(), with a failure to build one event logged as tick-failed instead of ending the tick, so the
+        remaining units, the host, disk and would-stop events are still evaluated."""
+        try:
+            return self.report(now, event, scope, build)
+        except Exception as exc:
+            self.failed(now, exc, event)
+            return False
+
     # ------------------------------------------------ host signals, every light tick
 
     def light_tick(self, now: float) -> None:
@@ -681,7 +697,7 @@ class Observer:
         full10 = self.host.mem_full10
         if (full10 is not None and full10 >= self.cfg["thrash_skip_psi_full_avg10"] and self.table_at is not None
                 and now - self.table_at < self.cfg["max_cached_table_s"]):
-            self.report(now, "scan-skipped", "host", lambda: {"psi_mem_full_avg10": full10,
+            self.report_safely(now, "scan-skipped", "host", lambda: {"psi_mem_full_avg10": full10,
                         "detail": "memory thrashing: evaluating the cached unit table"})
             return
         self.procs = self.fs.scan()
@@ -949,10 +965,10 @@ class Observer:
             unit.stage = stage
             if stage in (NOTICE, WARN):
                 kind = "notice" if stage == NOTICE else "warn"
-                self.report(now, kind, unit.key, lambda unit=unit, proj=proj: self.unit_fields(unit, now, proj))
+                self.report_safely(now, kind, unit.key, lambda unit=unit, proj=proj: self.unit_fields(unit, now, proj))
         if self.host_level >= WARN:
             level = "critical" if self.host_level == STOP else "warn"
-            self.report(now, f"host-{level}", "host", lambda: {"level": level, "reasons": self.host_reasons,
+            self.report_safely(now, f"host-{level}", "host", lambda: {"level": level, "reasons": self.host_reasons,
                         **self.host_fields(), "units": self.unit_table()})
         self.would_stop(now)
         self.evaluate_disk(now)
@@ -972,7 +988,7 @@ class Observer:
                 else:
                     fields["no_target"] = why_not
                 return fields
-            self.report(now, "would-stop", unit.key, build)
+            self.report_safely(now, "would-stop", unit.key, build)
 
     def stop_target(self, unit: Unit) -> tuple[P | None, str]:
         """One process whose own growth over the qualifying window explains at least half the unit's, or a reason
@@ -1073,7 +1089,7 @@ class Observer:
                                  "owner_via": unit.owner["via"]} for unit, p, rate in writers],
                     "writers_note": "evidence, not proof: write_bytes counts writes to every filesystem",
                     "open_directories": self.directories(writers[0][0]) if writers else []}
-        if self.report(now, f"disk-{level}", "disk", build):
+        if self.report_safely(now, f"disk-{level}", "disk", build):
             self.disk_logged.add(level)
 
     def directories(self, unit: Unit) -> list[str]:
@@ -1180,9 +1196,7 @@ def serve(args: argparse.Namespace) -> int:
                     frozen = True
             observer.evaluate(now)
         except Exception as exc:  # a bad tick must not stop the observer
-            error = type(exc).__name__
-            observer.report(now, "tick-failed", "host:" + error,
-                            lambda: {"error": f"{error}: {redact(str(exc)[:300])}"})
+            observer.failed(now, exc, "tick")
         notify("WATCHDOG=1")
         time.sleep(max(0.2, cfg["light_tick_s"] - (time.time() - now)))
     notify("STOPPING=1")

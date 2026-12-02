@@ -95,7 +95,7 @@ holds.
 | `host-warn`, `host-critical` | the host level, its reasons and the ten largest units |
 | `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB). One event per level per low-disk episode for the whole host, listing the top writers from every unit |
 | `scan-skipped` | memory PSI `full avg10` >= 20%: the full scan is skipped and the cached unit table used for up to 5 min |
-| `tick-failed` | an exception in one tick (the observer carries on) |
+| `tick-failed` | an exception, once per error type every 30 min, with `during` naming the event (or the tick) it broke. A failure to build one event does not stop the rest of the tick: the other units, the host, disk and would-stop events are still evaluated |
 | `started` | at startup, with any config problems |
 
 A `would-stop` names the one process it would have chosen (`target`): the
@@ -164,8 +164,10 @@ its log and its `journalctl` command.
     `echo PW | sudo -S` (or `printf … | sudo --stdin`), `htpasswd -b`,
     `twine -p`/`--password`, `lftp -u user,pw`, `smbclient -U user%pw`, and
     flags named `--pass` or ending in `-pass`/`_pass` (`--db-pass`, not
-    `--bypass` or `--passthrough`). Where a tool takes `user:pw`,
-    `user,pw` or `user%pw`, the user is kept;
+    `--bypass` or `--passthrough`). For `lftp -u user,pw` and
+    `smbclient -U user%pw` given as separate arguments, the user is kept
+    (and itself redacted). For curl the whole `-u` value is hidden, because
+    its user half is often the token (`-u TOKEN:x-oauth-basic`, `-u KEY:`);
   - Bearer and Basic credentials, and `user:pass@` (or `:pass@`) in URLs;
   - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens, and JWTs;
   - hex strings of 32 or more characters, mixed-case base64 strings of 32 or
@@ -305,16 +307,26 @@ goes through the real stdout logger. It covers:
 - redaction, including the tools above, and a 128 KB argument (several
   pathological shapes) costing under 50 ms;
 - config validation and the unit file's settings;
-- an allow-list over the module's syntax tree: exactly the imports
-  `argparse`, `collections`, `fnmatch`, `gc`, `json`, `math`, `os`, `re`,
-  `signal`, `socket`, `stat`, `sys`, `time` and `pathlib`; `os` only
-  through a read-only set of names; builtin `open` only with a literal
-  `"rb"`; `os.open` only with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`;
-  `socket` only `gethostname`, `socket` (a Unix datagram socket) and
-  `sendto`; `signal` only `signal`, `SIGTERM` and `SIGINT`; no method that
-  writes, deletes, connects or starts a process; no `getattr` on `os`,
-  `signal` or `socket`; no `exec`, `eval` or `__import__`. `hc` appears
-  only as a process name to recognise;
+- an allow-list over the module's syntax tree, and a test that appending
+  each of 25 hostile constructs to a copy of the source makes it fail:
+  - imports: exactly `import` of `argparse`, `collections`, `fnmatch`,
+    `gc`, `json`, `math`, `os`, `re`, `signal`, `socket`, `stat` (only as
+    `statmod`), `sys` and `time`, plus `from __future__ import annotations`
+    and `from pathlib import Path`; no other `from` import or alias;
+  - `os`, `socket`, `signal` and `sys` appear only as the base of an
+    allowed attribute (`sys` only `platform`), never assigned, passed or
+    subscripted; `os.path` only `basename`/`dirname`, `os.environ` only
+    `get`;
+  - `.open` only as `os.open` (flags exactly
+    `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`) or the builtin with a
+    literal `"rb"`;
+  - `socket.socket` only as `(socket.AF_UNIX, socket.SOCK_DGRAM)`, and
+    `sendto` only as `self.sock.sendto(..., self.address)`;
+  - no method that writes, deletes, connects or starts a process; no
+    `getattr`, `hasattr`, `delattr`, `exec`, `eval`, `compile`,
+    `__import__` or `.modules`; `setattr` only on `self`.
+
+  `hc` appears only as a process name to recognise;
 - no token-shaped literal in the test file (fixtures are built at runtime).
 
 **Outage replay** (`OutageReplayTest`, revision R1). The trace runs from

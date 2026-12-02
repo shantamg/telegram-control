@@ -202,6 +202,7 @@ FAKE_COOKIE = FAKE_HEX[:16]
 FAKE_SESSION = FAKE_HEX[16:24]
 FAKE_API_KEY = "sek" + "rit-value-1"
 FAKE_STRIPE_LIKE = "tok" + "_live_" + "98765"
+FAKE_STRIPE_SECRET = "s" + "k_" + "live_" + LOWER[:12] + "4321"
 FAKE_DIGITLESS = MIXED[:34]
 FAKE_PADDED_B64 = base64.b64encode(b"BaselineSecretValueAbcdef").decode()
 FAKE_JWT = ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
@@ -292,8 +293,27 @@ class RedactionTest(unittest.TestCase):
     def test_the_user_is_kept_where_a_tool_takes_user_and_password_together(self):
         self.assertEqual(rw.redact_argv(["lftp", "-u", f"alice,{PW}", "host"]), "lftp -u alice,[REDACTED] host")
         self.assertEqual(rw.redact_argv(["smbclient", "//s/x", "-U", f"alice%{PW}"]), "smbclient //s/x -U alice%[REDACTED]")
-        self.assertEqual(rw.redact_argv(["curl", "-u", f"alice:{PW}", "https://x"]), "curl -u alice:[REDACTED] https://x")
         self.assertEqual(rw.redact_argv(["htpasswd", "-b", "f", "alice", PW]), "htpasswd -b f alice [REDACTED]")
+
+    def test_curl_user_values_are_hidden_whole_because_the_user_half_is_often_the_token(self):
+        for value in (f"{FAKE_GITHUB}:x-oauth-basic", f"{FAKE_STRIPE_SECRET}:", f"alice:{PW}"):
+            for argv in (["curl", "-u", value, "https://x"], ["curl", f"-u{value}", "https://x"],
+                         ["curl", f"--user={value}", "https://x"], ["bash", "-c", f"curl -s -u {value} https://x | jq ."]):
+                with self.subTest(argv=argv):
+                    out = rw.redact_argv(argv)
+                    self.assertNotIn(value.split(":")[0], out)
+                    self.assertNotIn(value, out)
+                    self.assertIn("[REDACTED]", out)
+
+    def test_a_token_shaped_user_half_is_redacted_too(self):
+        for user in (FAKE_GITHUB, FAKE_AWS_KEY_ID, FAKE_HEX):
+            for argv in (["lftp", "-u", f"{user},{PW}", "sftp://h"], ["smbclient", "//s/x", "-U", f"{user}%{PW}"],
+                         ["smbclient", "//s/x", f"--user={user}%{PW}"],
+                         ["bash", "-c", f"lftp -u {user},{PW} sftp://h"], ["bash", "-c", f"smbclient //s/x -U {user}%{PW}"]):
+                with self.subTest(argv=argv):
+                    out = rw.redact_argv(argv)
+                    self.assertNotIn(user[:12], out)
+                    self.assertNotIn(PW, out)
 
     def test_argv_values_with_spaces_are_redacted_before_joining(self):
         for argv, secret in ((["curl", "--password", "two words here"], "words here"),
@@ -858,6 +878,36 @@ class RateLimitTest(unittest.TestCase):
         self.assertEqual(json.loads(h.lines[2])["suppressed_events"], {"warn": 1})
         self.assertFalse(wd.report(T0 + 5, "warn", "u3", lambda: {}))  # they do not use up the cap either way
 
+    def test_one_events_failure_does_not_stop_the_others(self):
+        h, before = runaway(self)
+        h.agent(1100, "t2")
+        h.host.add(3000, 1100, "python3", ["python3", "/x/resource-gate.py", "run", "x"])
+        second = leaky(h, 3001, "t2", 3.0, 4.0, T0, cgroup=scope("run-r3001"), cmd=("python3", "train.py"))
+        bad = unit_key("run-r3001")
+        real = h.wd.unit_fields
+
+        def unit_fields(unit, now, proj=None):
+            if unit.key == bad:
+                raise KeyError("fields for " + FAKE_GITHUB)
+            return real(unit, now, proj)
+        h.wd.unit_fields = unit_fields
+
+        def both(t):
+            before(t)
+            second(t)
+            h.host.memory(h.host.total - 18 * GB - h.host.state[2001]["rss"] - h.host.state[3001]["rss"])
+            h.host.disk_free = 2 * GB
+            h.host.set(2001, wbytes=int((t - T0) * 40 * 2 ** 20))
+        h.run(T0, T0 + 3600, step=5, before=both)
+        kinds = {e["event"] for e in h.events()}
+        self.assertTrue({"warn", "would-stop", "host-critical", "disk-critical", "tick-failed"} <= kinds, kinds)
+        self.assertEqual({e["unit"] for e in h.events() if e["event"] in ("warn", "would-stop")}, {unit_key("run-r2001")})
+        failures = h.events("tick-failed")
+        self.assertTrue(all(b["t"] - a["t"] >= 1800 for a, b in zip(failures, failures[1:])))  # once per error type
+        self.assertEqual(failures[0]["error"].split(":")[0], "KeyError")
+        self.assertEqual(failures[0]["during"], "notice")  # the first event built for the failing unit
+        self.assertNotIn(FAKE_GITHUB, h.output())
+
     def test_a_failed_build_records_nothing_as_sent(self):
         h = Harness(self, {"max_events_per_hour": 1})
         with self.assertRaises(ZeroDivisionError):
@@ -1023,78 +1073,145 @@ class ConfigTest(unittest.TestCase):
         self.assertTrue(problems)
 
 
+IMPORTS = {"argparse", "collections", "fnmatch", "gc", "json", "math", "os", "re", "signal", "socket", "stat",
+           "sys", "time"}
+FROM_IMPORTS = {("__future__", "annotations"), ("pathlib", "Path")}
+ALIASES = {("stat", "statmod")}
+# The only ways the restricted modules may be used: as the base of these attributes, nothing else.
+ATTRIBUTES = {
+    "os": {"environ", "getuid", "getpid", "open", "read", "close", "fstat", "listdir", "readlink", "statvfs",
+           "sysconf", "path", "O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"},
+    "socket": {"gethostname", "socket", "AF_UNIX", "SOCK_DGRAM"},
+    "signal": {"signal", "SIGTERM", "SIGINT"},
+    "sys": {"platform"},
+}
+SECOND_LEVEL = {("os", "path"): {"basename", "dirname"}, ("os", "environ"): {"get"}}
+OPEN_FLAGS = {"O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"}
+# Methods that write, delete, connect or start something, on whatever object.
+NEVER = {"write_text", "write_bytes", "unlink", "rename", "replace", "mkdir", "rmdir", "touch", "chmod", "chown",
+         "symlink_to", "hardlink_to", "truncate", "bind", "listen", "accept", "connect", "connect_ex", "send",
+         "sendall", "sendmsg", "sendfile", "kill", "killpg", "system", "popen", "fork", "spawn", "write", "remove"}
+BANNED_NAMES = {"exec", "eval", "compile", "__import__", "globals", "locals", "vars", "breakpoint", "getattr",
+                "hasattr", "delattr", "__builtins__", "importlib", "modules"}
+
+
+def is_attr(node, base, attr):
+    return (isinstance(node, ast.Attribute) and node.attr == attr and isinstance(node.value, ast.Name)
+            and node.value.id == base)
+
+
+def violations(source: str) -> list:
+    """Everything in `source` outside the observer's allow-list. Empty means it can only read and log."""
+    tree = ast.parse(source)
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = []
+    for node in ast.walk(tree):
+        where = f"line {getattr(node, 'lineno', '?')}"
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in IMPORTS or (alias.asname and (alias.name, alias.asname) not in ALIASES):
+                    found.append(f"{where}: import {alias.name} as {alias.asname}")
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if (node.module, alias.name) not in FROM_IMPORTS or alias.asname:
+                    found.append(f"{where}: from {node.module} import {alias.name}")
+        elif isinstance(node, ast.Name):
+            if node.id in BANNED_NAMES:
+                found.append(f"{where}: {node.id}")
+            if node.id in ATTRIBUTES:
+                up = parent.get(node)
+                if not (isinstance(up, ast.Attribute) and up.value is node and isinstance(node.ctx, ast.Load)
+                        and up.attr in ATTRIBUTES[node.id]):
+                    found.append(f"{where}: {node.id} used other than as {node.id}.<allowed>")
+                elif (node.id, up.attr) in SECOND_LEVEL:
+                    above = parent.get(up)
+                    if not (isinstance(above, ast.Attribute) and above.attr in SECOND_LEVEL[(node.id, up.attr)]):
+                        found.append(f"{where}: {node.id}.{up.attr} used other than through an allowed name")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in NEVER or node.attr == "modules":
+                found.append(f"{where}: .{node.attr}")
+            if node.attr == "open" and not is_attr(node, "os", "open"):
+                found.append(f"{where}: .open on something other than os")
+            if node.attr == "sendto":
+                call = parent.get(node)
+                if not (is_attr(node.value, "self", "sock") and isinstance(call, ast.Call) and call.func is node
+                        and len(call.args) == 2 and is_attr(call.args[1], "self", "address") and not call.keywords):
+                    found.append(f"{where}: sendto other than self.sock.sendto(..., self.address)")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "open":
+                if not (len(node.args) == 2 and not node.keywords and isinstance(node.args[1], ast.Constant)
+                        and node.args[1].value == "rb"):
+                    found.append(f"{where}: open() other than with a literal 'rb'")
+            if isinstance(func, ast.Name) and func.id == "setattr":
+                if not (node.args and isinstance(node.args[0], ast.Name) and node.args[0].id == "self"):
+                    found.append(f"{where}: setattr on something other than self")
+            if is_attr(func, "os", "open"):
+                flags = node.args[1] if len(node.args) > 1 else None
+                names = {n.attr for n in ast.walk(flags) if isinstance(n, ast.Attribute)} if flags else set()
+                shapes_ok = flags is not None and all(isinstance(n, (ast.BinOp, ast.BitOr, ast.Attribute, ast.Name,
+                                                                     ast.Load)) for n in ast.walk(flags))
+                if not shapes_ok or names != OPEN_FLAGS or node.keywords:
+                    found.append(f"{where}: os.open flags other than {sorted(OPEN_FLAGS)}")
+            if is_attr(func, "socket", "socket"):
+                if not (len(node.args) == 2 and not node.keywords and is_attr(node.args[0], "socket", "AF_UNIX")
+                        and is_attr(node.args[1], "socket", "SOCK_DGRAM")):
+                    found.append(f"{where}: socket.socket other than (AF_UNIX, SOCK_DGRAM)")
+    return found
+
+
 class ObserveOnlyTest(unittest.TestCase):
-    """The source can only observe: nothing in it can signal, start a process, message or write a file."""
+    """The source can only observe: an allow-list over its syntax tree, and proof the allow-list catches things."""
 
-    IMPORTS = {"argparse", "collections", "fnmatch", "gc", "json", "math", "os", "re", "signal", "socket", "stat",
-               "sys", "time", "pathlib"}
-    OS = {"environ", "getuid", "getpid", "open", "read", "close", "fstat", "listdir", "readlink", "statvfs",
-          "sysconf", "path", "O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"}
-    OS_PATH = {"basename", "dirname"}
-    OPEN_FLAGS = {"O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"}
-    SOCKET = {"gethostname", "socket", "AF_UNIX", "SOCK_DGRAM"}  # and .sendto on the notify socket
-    SIGNAL = {"signal", "SIGTERM", "SIGINT"}
-    # Methods that write, delete, connect or start something, on whatever object.
-    NEVER = {"write_text", "write_bytes", "unlink", "rename", "replace", "mkdir", "rmdir", "touch", "chmod", "chown",
-             "symlink_to", "hardlink_to", "truncate", "bind", "listen", "accept", "connect", "connect_ex", "send",
-             "sendall", "sendmsg", "sendfile", "kill", "killpg", "system", "popen", "fork", "spawn", "write"}
+    HOSTILE = [
+        "from os import remove as _r",
+        "import os as _o; _o.remove",
+        "m = os; m.remove",
+        "path.open('w')",
+        "sys.modules['os'].remove",
+        "socket.socket(2,2).sendto(...)",
+        "getattr(Path('x'),'unlink')()",
+        # and a few more of the same families
+        "import subprocess",
+        "os.remove('x')",
+        "os.kill(1, 9)",
+        "f(os)",
+        "x = os.environ",
+        "os.path.join('a', 'b').strip()",
+        "open('x', 'w')",
+        "open('x', mode='rb')",
+        "os.open('x', os.O_WRONLY | os.O_CREAT)",
+        "self.sock.sendto(b'x', ('1.2.3.4', 53))",
+        "signal.pthread_kill(1, 9)",
+        "eval('1')",
+        "__import__('os')",
+        "setattr(os, 'x', 1)",
+        "Path('x').write_text('y')",
+        "import stat as s",
+        "from pathlib import PurePath",
+        "socket.socket(socket.AF_INET, socket.SOCK_DGRAM)",
+    ]
 
-    def tree(self):
-        return ast.parse(SOURCE.read_text())
+    def test_the_module_is_within_the_allow_list(self):
+        self.assertEqual(violations(SOURCE.read_text()), [])
 
-    def test_imports_are_exactly_the_read_only_set(self):
-        imported = set()
-        for node in ast.walk(self.tree()):
-            if isinstance(node, ast.Import):
-                imported |= {alias.name for alias in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
-                imported.add(node.module)
-        self.assertEqual(imported, self.IMPORTS)
+    def test_the_checker_catches_each_hostile_construct(self):
+        source = SOURCE.read_text()
+        for construct in self.HOSTILE:
+            with self.subTest(construct=construct):
+                self.assertTrue(violations(source + "\n" + construct + "\n"), construct)
 
-    def test_os_socket_and_signal_are_used_only_through_an_allow_list(self):
-        for node in ast.walk(self.tree()):
-            if not isinstance(node, ast.Attribute):
-                continue
-            self.assertNotIn(node.attr, self.NEVER, ast.dump(node)[:200])
-            base = node.value
-            if isinstance(base, ast.Name):
-                allowed = {"os": self.OS, "socket": self.SOCKET, "signal": self.SIGNAL}.get(base.id)
-                if allowed is not None:
-                    self.assertIn(node.attr, allowed, f"{base.id}.{node.attr}")
-            elif isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name) and base.value.id == "os":
-                allowed = {"path": self.OS_PATH, "environ": {"get"}}[base.attr]
-                self.assertIn(node.attr, allowed, f"os.{base.attr}.{node.attr}")
-            elif node.attr == "open":
-                self.fail(f"{ast.dump(base)[:80]}.open: only os.open and the builtin open are allowed")
+    def test_imports_are_exactly_the_allowed_set(self):
+        tree = ast.parse(SOURCE.read_text())
+        imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+        self.assertEqual(imported, IMPORTS)
+        self.assertEqual({(node.module, alias.name) for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                          for alias in node.names}, FROM_IMPORTS)
 
     def test_files_are_opened_read_only(self):
-        calls = [n for n in ast.walk(self.tree()) if isinstance(n, ast.Call)]
-        builtin_open = [c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "open"]
-        self.assertTrue(builtin_open)
-        for call in builtin_open:
-            self.assertEqual(len(call.args), 2)
-            self.assertEqual(call.keywords, [])
-            self.assertIsInstance(call.args[1], ast.Constant)
-            self.assertEqual(call.args[1].value, "rb")
-        os_open = [c for c in calls if isinstance(c.func, ast.Attribute) and c.func.attr == "open"
-                   and isinstance(c.func.value, ast.Name) and c.func.value.id == "os"]
-        self.assertEqual(len(os_open), 2)
-        for call in os_open:
-            flags = call.args[1]
-            for node in ast.walk(flags):
-                self.assertIsInstance(node, (ast.BinOp, ast.BitOr, ast.Attribute, ast.Name, ast.Load))
-            self.assertEqual({n.attr for n in ast.walk(flags) if isinstance(n, ast.Attribute)}, self.OPEN_FLAGS)
-
-    def test_no_dynamic_access_or_code_execution(self):
-        for node in ast.walk(self.tree()):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                self.assertNotIn(node.func.id, {"exec", "eval", "compile", "__import__", "globals", "vars", "breakpoint"})
-                if node.func.id in {"getattr", "hasattr", "setattr", "delattr"} and node.args:
-                    target = node.args[0]
-                    self.assertFalse(isinstance(target, ast.Name) and target.id in {"os", "signal", "socket", "sys"},
-                                     f"{node.func.id}({target.id}, ...)")
-            if isinstance(node, ast.Name):
-                self.assertNotIn(node.id, {"__builtins__", "importlib"})
+        calls = [n for n in ast.walk(ast.parse(SOURCE.read_text())) if isinstance(n, ast.Call)]
+        self.assertEqual(len([c for c in calls if is_attr(c.func, "os", "open")]), 2)
+        self.assertTrue([c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "open"])
 
     def test_hc_appears_only_as_a_process_name_to_recognise(self):
         """`hc` is a manager that cuts process trees into units and a name never to target; it is never run."""

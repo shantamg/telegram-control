@@ -2774,5 +2774,6 @@ Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
 3.9: fake `/proc` and cgroup trees through the real parsers, the outage
 replay (notice 02:17:30, warn 06:59:40, would-stop 07:00:00, 14 log lines in
 seven hours), the caps, redaction timing, the worst-case line length, and an
-allow-list over the module's syntax tree (imports, `os`, `socket` and
-`signal` names, read-only opens) so nothing in it can act. Not yet run on a bot.
+allow-list over the module's syntax tree (imports, how `os`, `socket`,
+`signal` and `sys` may be used, read-only opens, the notify socket), with a
+test that each of 25 hostile constructs appended to the source fails it. Not yet run on a bot.
