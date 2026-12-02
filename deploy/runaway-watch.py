@@ -17,7 +17,6 @@ import argparse
 import collections
 import fnmatch
 import gc
-import hashlib
 import json
 import math
 import os
@@ -53,7 +52,7 @@ CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 CONFIG_MAX_BYTES = 64 * 1024
 LEASE_MAX_BYTES = 16 * 1024
 HOLD_MAX_BYTES = 4 * 1024
-OFFENDERS_MAX_BYTES = 256 * 1024
+MAX_HOLD_S = 3600  # the gate ignores a longer hold
 
 # ---------------------------------------------------------------- config
 
@@ -93,9 +92,6 @@ SCHEMA: dict[str, tuple] = {
     "min_stop_interval_s": (60, float, 10, 3600),
     "hold_ttl_s": (600, float, 60, 3600),
     "hold_clear_after_s": (120, float, 10, 3600),
-    "repeat_window_h": (24, float, 1, 168),
-    "repeat_count": (2, int, 1, 20),
-    "repeat_factor": (0.5, float, 0.1, 1),
     "owner_idle_min": (10, float, 1, 1440),
     "message_repeat_min": (30, float, 1, 1440),
     "protected": ([], list, 0, 100),
@@ -268,9 +264,9 @@ def _random_looking(text: str) -> bool:
 
 
 def _base64_with_separators(run: str) -> bool:
-    """36+ characters of base64 with '/' or '+' in it and no digits (a path starts with / or ~, or is one case)."""
+    """32+ characters of base64 with '/' or '+' in it and no digits (a path starts with / or ~, or is one case)."""
     core = run.strip("=")
-    return (len(run) >= 36 and ("+" in core or "/" in core) and not any(c.isdigit() for c in core)
+    return (len(run) >= 32 and ("+" in core or "/" in core) and not any(c.isdigit() for c in core)
             and any(c.isupper() for c in core) and any(c.islower() for c in core)
             and ("+" in core or not run.startswith(("/", "~"))))
 
@@ -489,7 +485,7 @@ class ProcFS:
             comm, state, ppid, cpu, start = self.stat(pid)
             uid, rss = self.status(pid)
             return P(pid=pid, ppid=ppid, comm=comm, state=state, cpu=cpu, start=start, uid=uid, rss=rss,
-                     cmdline=self.cmdline(pid))
+                     cmdline=self.cmdline(pid), cgroup=self.cgroup(pid))
         except (OSError, ValueError, IndexError):
             return None
 
@@ -746,39 +742,6 @@ def write_json_atomic(path: Path, data) -> None:
         raise
 
 
-def signature(cmdline: tuple[str, ...]) -> str:
-    """An opaque id for 'the same command' (program and first two operands, numbers folded). Only this hash is
-    ever stored, never the arguments themselves."""
-    words = [re.sub(r"\d+", "#", os.path.basename(a)) for a in cmdline[:6] if not a.startswith("-")][:3]
-    return hashlib.sha256("\0".join(words).encode("utf-8", "replace")).hexdigest()[:16]
-
-
-class Offenders:
-    """Stops (or would-stops) per terminal + command signature, kept for `repeat_window_h`."""
-
-    def __init__(self, path: Path, cfg: dict):
-        self.path, self.cfg = path, cfg
-        rows = read_state_json(path, OFFENDERS_MAX_BYTES)
-        self.entries = [e for e in rows if isinstance(e, dict)] if isinstance(rows, list) else []
-
-    def _count(self, who: str, sig: str, now: float) -> int:
-        horizon = now - self.cfg["repeat_window_h"] * 3600
-        return sum(1 for e in self.entries if e.get("who") == who and e.get("sig") == sig and e.get("t", 0) >= horizon)
-
-    def factor(self, who: str, sig: str, now: float) -> float:
-        return self.cfg["repeat_factor"] if self._count(who, sig, now) >= self.cfg["repeat_count"] else 1.0
-
-    def record(self, who: str, sig: str, now: float, mode: str) -> int:
-        horizon = now - self.cfg["repeat_window_h"] * 3600
-        self.entries = [e for e in self.entries if e.get("t", 0) >= horizon][-500:]
-        self.entries.append({"who": who, "sig": sig, "t": now, "mode": mode})
-        try:
-            write_json_atomic(self.path, self.entries)
-        except OSError:
-            pass
-        return self._count(who, sig, now)
-
-
 class Unit:
     """A unit of work: a gate scope, or the process tree below an agent's direct child (or a daemon's root)."""
 
@@ -796,13 +759,10 @@ class Unit:
         self.leak_fit = (0.0, 0.0)
         self.slope = self.r2 = 0.0
         self.window_min = 0.0
-        self.factor = 1.0
         self.stage = 0
         self.runaway = False
         self.proj = INF
         self.sent: dict[str, float] = {}
-        self.recorded = False
-        self.sig = "?"
 
     @property
     def who(self) -> str:
@@ -813,11 +773,9 @@ class Unit:
 
 class Watchdog:
     def __init__(self, cfg: dict, fs, messenger: Messenger, signaller: Signaller, log,
-                 gate_state: Path | None = None, own_state: Path | None = None, pid: int | None = None,
-                 observe_only: bool = False):
+                 gate_state: Path | None = None, pid: int | None = None, observe_only: bool = False):
         self.cfg, self.fs, self.messenger, self.signaller, self.log = cfg, fs, messenger, signaller, log
         self.gate_state = gate_state or XDG_STATE / "resource-gate"
-        self.own_state = own_state or XDG_STATE / "runaway-watch"
         self.pid = pid or os.getpid()
         self.uid = os.getuid()
         self.mac = fs.platform != "linux"
@@ -846,16 +804,19 @@ class Watchdog:
         self.term_activity: dict[str, tuple[int, float]] = {}
         self.live_terminals: set[str] = set()
         self.pending: list[dict] = []
+        self.declined: set[tuple] = set()
         self.last_stop = -INF
         self.holding = False
+        self.hold_failed = False
         self.hold_written = -INF
+        self.clear_failed = False
+        self.clear_retry_at = -INF
         self.calm_since: float | None = None
         self.events: collections.deque = collections.deque(maxlen=2000)
         self.du_sizes: dict[str, tuple[float, int]] = {}
         self.du_next = 0.0
         self.du_thread: threading.Thread | None = None
-        self.offenders = Offenders(self.own_state / "offenders.json", cfg)
-        self.adopt_hold()
+        self.adopt_pending = True  # an earlier run's hold is looked at on the first decision, with that tick's clock
 
     # ------------------------------------------------ host signals, every light tick
 
@@ -904,8 +865,8 @@ class Watchdog:
                     or "/@openai/codex/" in script)
         return False
 
-    def protected(self, p: P) -> str | None:
-        """Why this process must never be signalled, or None."""
+    def protected(self, p: P, parent: P | None = None) -> str | None:
+        """Why this process must never be signalled, or None. `parent` (a fresh read) overrides the scan table's."""
         if p.pid <= 2 or p.pid == self.pid:
             return "init or the watchdog itself"
         if p.uid != self.uid:
@@ -918,7 +879,7 @@ class Watchdog:
                     return f"protected ({pattern})"
         if self.is_agent(p):
             return "agent"
-        parent = self.procs.get(p.ppid)
+        parent = parent or self.procs.get(p.ppid)
         if parent and self.is_agent(parent) and p.comm in SHELLS:
             return "an agent's shell"
         if any("resource-gate" in a or "runaway-watch" in a for a in p.cmdline[:3]):
@@ -1035,7 +996,6 @@ class Watchdog:
             roots = [self.procs[pid] for pid in members if self.procs[pid].ppid not in member_set]
             unit.root = min(roots or [self.procs[members[0]]], key=lambda p: (p.start or 0, p.pid))
             unit.owner = self.attribute(unit.root.pid, leases)
-            unit.sig = signature(unit.root.cmdline or (unit.root.comm,))
             size = self.fs.cgroup_bytes(cgroup) if kind == "scope" else None
             unit.size = size if size is not None else sum(self.procs[pid].rss for pid in members)
             unit.peak = max(unit.peak, unit.size)
@@ -1085,7 +1045,6 @@ class Watchdog:
 
     def classify_growth(self, unit: Unit, now: float, ram: int) -> None:
         c = self.cfg
-        unit.factor = f = self.offenders.factor(unit.who, unit.sig, now)
         unit.growth, unit.leak, unit.slope, unit.r2, unit.window_min = None, False, 0.0, 0.0, 0.0
         slack = 1.5 * c["full_tick_s"]
         # Samples from a unit's startup grace are left out of every fit: a test run ramping up its workers is
@@ -1102,19 +1061,19 @@ class Watchdog:
 
         window = c["leak_window_min"] * 60
         result = fit(hist, now, window)
-        if (covered(window, result) and result[0] * 3600 >= f * c["leak_slope_gb_h"] * GB and result[1] >= c["leak_r2"]
-                and unit.size >= f * c["leak_size_pct"] / 100 * ram):
+        if (covered(window, result) and result[0] * 3600 >= c["leak_slope_gb_h"] * GB and result[1] >= c["leak_r2"]
+                and unit.size >= c["leak_size_pct"] / 100 * ram):
             unit.leak, unit.leak_fit = True, (result[0], result[1])
             unit.growth, unit.slope, unit.r2, unit.window_min = "steady leak", result[0], result[1], c["leak_window_min"]
         window = c["sustained_window_min"] * 60
         result = fit(hist, now, window)
-        threshold = f * c["sustained_slope_gb_h"] * GB / 3600
+        threshold = c["sustained_slope_gb_h"] * GB / 3600
         if (covered(window, result) and result[0] > threshold and result[1] > c["sustained_r2"]
                 and still_growing(window, threshold)):
             unit.growth, unit.slope, unit.r2, unit.window_min = "sustained growth", result[0], result[1], c["sustained_window_min"]
         window = c["fast_window_min"] * 60
         result = fit(hist, now, window)
-        threshold = f * c["fast_slope_gb_min"] * GB / 60
+        threshold = c["fast_slope_gb_min"] * GB / 60
         if (covered(window, result) and result[0] > threshold and result[1] >= c["fast_r2"]
                 and still_growing(window, threshold)):
             unit.growth, unit.slope, unit.r2, unit.window_min = "fast growth", result[0], result[1], c["fast_window_min"]
@@ -1158,10 +1117,9 @@ class Watchdog:
         self.host_reasons = critical + warn
         self.host_proj = host_proj
         for unit in self.units.values():
-            f = unit.factor
             unit.proj = headroom / unit.slope / 60 if unit.growth and unit.slope > 0 else INF
             proj = min(unit.proj, host_proj) if unit.growth else INF
-            unit.runaway = bool(unit.growth) and (unit.size > f * c["runaway_size_pct"] / 100 * ram
+            unit.runaway = bool(unit.growth) and (unit.size > c["runaway_size_pct"] / 100 * ram
                                                   or unit.proj < c["runaway_projection_min"]) and proj < c["runaway_projection_min"]
             if unit.runaway and self.host_level == STOP:
                 stage = STOP
@@ -1175,20 +1133,24 @@ class Watchdog:
             if stage in (NOTICE, WARN):
                 self.report_unit(unit, stage, now, proj)
         runaways = [u for u in self.units.values() if u.stage == STOP]
+        self.declined = {d for d in self.declined if d[2] == self.table_at}
         if runaways and now - self.last_stop >= c["min_stop_interval_s"]:
             candidates = []
             for unit in runaways:
                 target, why_not = self.stop_target(unit, now)
                 if target is None:
                     self.report_unstoppable(unit, now, why_not)
-                else:
+                elif (target.pid, target.start, self.table_at) not in self.declined:
                     candidates.append((unit, target))
-            if candidates:
-                # Strongest evidence first: an hour-long steady leak, then 10-minute growth, then the fast path.
-                evidence = {"steady leak": 3, "sustained growth": 2, "fast growth": 1}
-                unit, target = max(candidates, key=lambda ut: (ut[0].leak, evidence.get(ut[0].growth, 0), ut[0].slope))
-                self.stop(unit, target, now, critical)
-                self.last_stop = now
+            # Strongest evidence first: an hour-long steady leak, then 10-minute growth, then the fast path.
+            evidence = {"steady leak": 3, "sustained growth": 2, "fast growth": 1}
+            candidates.sort(key=lambda ut: (ut[0].leak, evidence.get(ut[0].growth, 0), ut[0].slope), reverse=True)
+            for unit, target in candidates:
+                if self.stop(unit, target, now, critical) or not self.enforce_signals:
+                    self.last_stop = now
+                    break
+                # Declined (gone, moved, now protected): not retried until the next scan; try the next one.
+                self.declined.add((target.pid, target.start, self.table_at))
         disk = self.disk_reasons()
         self.update_hold((self.host_reasons if self.host_level >= WARN else []) + disk, now, runaways)
         self.evaluate_disk(now, bool(disk))
@@ -1233,7 +1195,7 @@ class Watchdog:
             slot = f"{lease['pool']}-{lease['slot']}" if lease["slot"] else lease["pool"]
             what += f"; gate lease {slot} '{redact(lease['name'])}', started {minutes((now - lease['started']) / 60)} ago"
         what += f"; owner {owner.get('terminal') or 'none'} (via {owner['via']})."
-        if lease and lease["pool"] == "job" and JOB_NAME.fullmatch(lease["name"]):
+        if lease and lease["pool"] == "job" and JOB_NAME.fullmatch(lease["name"]) and redact(lease["name"]) == lease["name"]:
             what += (f" Log: {self.gate_state / 'jobs' / (lease['name'] + '.log')} "
                      f"(or journalctl --user -u gate-job-{lease['name']}).")
         growth = (f", {unit.growth} {unit.slope * 3600 / GB:.2f} GB/h over {unit.window_min:g} min (R² {unit.r2:.2f})"
@@ -1251,8 +1213,6 @@ class Watchdog:
             lines.append(f"Suspected leak: {unit.leak_fit[0] * 3600 / GB:.2f} GB/h steadily for "
                          f"{self.cfg['leak_window_min']:g} min (R² {unit.leak_fit[1]:.2f}).")
         lines.append(f"Peak: {gb(unit.peak)}.")
-        if unit.factor < 1:
-            lines.append(f"Repeat offender: thresholds for this command from {unit.who} are scaled by {unit.factor:g}.")
         return lines
 
     @staticmethod
@@ -1276,8 +1236,8 @@ class Watchdog:
     def report_unstoppable(self, unit: Unit, now: float, why_not: str) -> None:
         key = "stop:unexplained" if why_not.startswith("no stoppable process") else "stop:unstoppable"
         self.deliver(unit, key, lambda: "\n".join([
-            f"runaway-watch on {HOST}: STOP-level runaway, but nothing was selected: {why_not}. Nothing is killed; "
-            "new gate admissions are held while memory is short. Needs a person.", *self.describe(unit, now)]),
+            f"runaway-watch on {HOST}: STOP-level runaway, but nothing was selected: {why_not}. Nothing is killed. "
+            "Needs a person.", *self.describe(unit, now)]),
             coordinator_too=True, now=now)
 
     # ------------------------------------------------ memory stop
@@ -1299,24 +1259,27 @@ class Watchdog:
                           f"{gb(max(grown[best.pid], 0))} of the unit's {gb(unit.slope * window)} in {unit.window_min:g} min)")
         return best, ""
 
-    def stop(self, unit: Unit, target: P, now: float, reasons: list[str]) -> None:
+    def stop(self, unit: Unit, target: P, now: float, reasons: list[str]) -> bool:
+        """SIGTERM one target (when enforcing) and report it. True only if SIGTERM was actually sent."""
         enforced, grace = self.enforce_signals, self.cfg["term_grace_s"]
-        signalled = False
+        signalled, why_not = False, ""
         if enforced:
             fd = self.signaller.open_verified(target)
             if fd is None:
-                self.log("signal dropped: process exited or its pid now names another process", pid=target.pid)
-            elif self.signaller.send(fd, signal.SIGTERM):
-                self.pending.append({"fd": fd, "pid": target.pid, "observed": target, "deadline": now + grace})
-                signalled = True
+                why_not = "it exited or its pid now names another process"
             else:
-                self.signaller.close(fd)
-        count = 0
-        if not unit.recorded:
-            unit.recorded = True
-            count = self.offenders.record(unit.who, unit.sig, now, "enforce" if enforced else "report-only")
+                fresh, why_not = self.still_the_target(target, unit.key)
+                if fresh is not None and self.signaller.send(fd, signal.SIGTERM):
+                    self.pending.append({"fd": fd, "pid": target.pid, "observed": target, "unit": unit.key,
+                                         "deadline": now + grace})
+                    signalled = True
+                else:
+                    why_not = why_not or "the signal could not be sent"
+                    self.signaller.close(fd)
+            if not signalled:
+                self.log(f"SIGTERM declined: {why_not}", pid=target.pid)
         self.events.append({"t": now, "kind": "stop-action", "unit": unit.key, "targets": [target.pid],
-                            "enforced": enforced, "signalled": [target.pid] if signalled else [], "repeat": count})
+                            "enforced": enforced, "signalled": [target.pid] if signalled else []})
 
         def compose() -> str:
             if not enforced:
@@ -1325,19 +1288,17 @@ class Watchdog:
             elif signalled:
                 action = f"Sent SIGTERM to pid {target.pid}; SIGKILL follows in {grace:g} s if it is still the same process."
             else:
-                action = f"Did not signal pid {target.pid}: it exited or its pid now names another process."
-            lines = [f"runaway-watch on {HOST}: STOP{self.mode(enforced)} - {'; '.join(reasons)}.", action,
-                     *self.describe(unit, now)]
-            if count >= self.cfg["repeat_count"]:
-                lines.append(f"Repeat offender: this command from {unit.who} reached STOP {count} times in "
-                             f"{self.cfg['repeat_window_h']:g} h; its growth and size thresholds are scaled by "
-                             f"{self.cfg['repeat_factor']:g} from now on.")
-            lines.append(self.rerun_hint())
-            return "\n".join(lines)
-        self.deliver(unit, "stop:mem", compose, coordinator_too=True, now=now)
+                action = f"Did not signal pid {target.pid}: {why_not}. Nothing was stopped."
+            return "\n".join([f"runaway-watch on {HOST}: STOP{self.mode(enforced)} - {'; '.join(reasons)}.", action,
+                              *self.describe(unit, now), self.rerun_hint()])
+        self.deliver(unit, "stop:mem" if signalled or not enforced else "stop:declined", compose, coordinator_too=True,
+                     now=now)
+        return signalled
 
-    def same_process(self, observed: P) -> tuple[P | None, str]:
-        """Re-read pid now: (fresh process, "") if it is still the observed image and still signallable."""
+    def still_the_target(self, observed: P, unit_key: str) -> tuple[P | None, str]:
+        """Read the process fresh, right before a signal (the pidfd is already held): (fresh, "") only if it is the
+        same image (start time, argv), still not protected (judged with a fresh read of its parent too), and still
+        in the unit it was selected from. Anything that cannot be established is a reason to decline."""
         fresh = self.fs.current(observed.pid)
         if fresh is None:
             return None, "it exited"
@@ -1345,10 +1306,36 @@ class Watchdog:
             return None, "its pid now names another process"
         if fresh.cmdline != observed.cmdline:
             return None, "it now runs a different program"
-        reason = self.protected(fresh)
+        parent = self.fs.current(fresh.ppid) if fresh.ppid > 0 else None
+        if fresh.ppid > 0 and parent is None:
+            return None, "its parent could not be read"
+        reason = self.protected(fresh, parent)
         if reason:
             return None, f"it is now {reason}"
+        if not self.in_unit(fresh, unit_key):
+            return None, "it is no longer in the selected unit"
         return fresh, ""
+
+    def in_unit(self, fresh: P, unit_key: str) -> bool:
+        """Does a freshly read process still belong to `unit_key`: the same gate scope, or (for a process tree) the
+        unit's root still among its fresh ancestors within the same cgroup."""
+        if unit_key.startswith("scope:"):
+            return bool(GATE_SCOPE.search(fresh.cgroup or "")) and unit_key == "scope:" + fresh.cgroup
+        try:
+            _, root_pid, root_start = unit_key.split(":")
+            root_pid, root_start = int(root_pid), int(root_start)
+        except ValueError:
+            return False
+        cur, steps = fresh, 0
+        while cur is not None and steps < 256:
+            if cur.cgroup != fresh.cgroup:
+                return False
+            if cur.pid == root_pid:
+                return cur.start == root_start
+            if cur.ppid <= 0:
+                return False
+            cur, steps = self.fs.current(cur.ppid), steps + 1
+        return False
 
     def reap_pending(self, now: float) -> None:
         keep = []
@@ -1356,7 +1343,7 @@ class Watchdog:
             if now < item["deadline"]:
                 keep.append(item)
                 continue
-            fresh, why_not = self.same_process(item["observed"])
+            fresh, why_not = self.still_the_target(item["observed"], item["unit"])
             if fresh is None:
                 self.log(f"SIGKILL aborted: {why_not}", pid=item["pid"])
             elif self.signaller.send(item["fd"], signal.SIGKILL):
@@ -1374,47 +1361,74 @@ class Watchdog:
             lines.append(f"  {u.size / GB:5.1f}  {rate}   {u.who[:12]:<12} {u.root.pid:<8} {u.root.command()[:60]}")
         return "\n".join(lines)
 
-    def adopt_hold(self) -> None:
-        """A hold left by an earlier run is not cleared at startup. When enforcing, it is adopted: refreshed while
-        pressure lasts, cleared after the usual calm period. Report-only leaves it to expire."""
-        hold = read_state_json(self.gate_state / HOLD_NAME, HOLD_MAX_BYTES)
-        if self.enforce_hold and isinstance(hold, dict) and hold.get("set_by") == "runaway-watch":
+    def adopt_hold(self, path: Path, now: float) -> None:
+        """A hold left by an earlier run is not cleared at startup. When enforcing, a sane one (ours, `until` in
+        (now, now + 1 h]) is adopted: refreshed while pressure lasts, cleared after the usual calm period. Any
+        other is left alone; the gate ignores it anyway."""
+        hold = read_state_json(path, HOLD_MAX_BYTES)
+        if not self.enforce_hold or not isinstance(hold, dict) or hold.get("set_by") != "runaway-watch":
+            return
+        until = epoch(hold.get("until"))
+        if until is not None and now < until <= now + MAX_HOLD_S:
             self.holding = True
+
+    def hold_notice(self, now: float, kind: str, outcome: str, text: str) -> None:
+        """The one place that tells the coordinator what happened to the hold."""
+        self.events.append({"t": now, "kind": kind, "enforced": self.enforce_hold, "outcome": outcome, "text": text})
+        self.log(kind, outcome=outcome)
+        if self.cfg["coordinator"]:
+            self.messenger.send(self.cfg["coordinator"], text)
+
+    def hold_text(self, outcome: str, reason: str, runaways: list[Unit]) -> str:
+        cause = ("A runaway is being handled separately." if runaways else
+                 "No unit is a memory runaway right now, so nothing is being stopped.")
+        return (f"runaway-watch on {HOST}: {outcome} - {reason}. A hold only affects new gate admissions; running "
+                f"work is untouched. {cause} It clears after {self.cfg['hold_clear_after_s']:g} s below the warning "
+                f"level, or by itself at expiry.\nUnits by size:\n{self.hold_table()}")
 
     def update_hold(self, pressure: list[str], now: float, runaways: list[Unit]) -> None:
         path = self.gate_state / HOLD_NAME
+        if self.adopt_pending:
+            self.adopt_pending = False
+            self.adopt_hold(path, now)
         if pressure:
-            self.calm_since = None
+            self.calm_since, self.clear_failed, self.clear_retry_at = None, False, -INF
             reason = "; ".join(pressure)[:200]
             if not self.holding:
                 self.holding = True
                 if self.enforce_hold:
                     error = self.write_hold(path, reason, now)
+                    self.hold_failed = bool(error)
                     outcome = f"hold FAILED: {error}" if error else "hold set"
                 else:
                     outcome = "would hold (report-only)"
-                cause = ("A runaway is being handled separately." if runaways else
-                         "No unit is a memory runaway right now, so nothing is being stopped.")
-                text = (f"runaway-watch on {HOST}: {outcome} - {reason}. A hold only affects new gate admissions; "
-                        f"running work is untouched. {cause} It clears after {self.cfg['hold_clear_after_s']:g} s "
-                        f"below the warning level, or by itself at expiry.\nUnits by size:\n{self.hold_table()}")
-                self.events.append({"t": now, "kind": "hold", "enforced": self.enforce_hold, "outcome": outcome,
-                                    "text": text})
-                self.log("hold", outcome=outcome, reason=reason)
-                if self.cfg["coordinator"]:
-                    self.messenger.send(self.cfg["coordinator"], text)
+                self.hold_notice(now, "hold", outcome, self.hold_text(outcome, reason, runaways))
             elif self.enforce_hold and now - self.hold_written >= 60:
-                self.write_hold(path, reason, now)
+                error = self.write_hold(path, reason, now)  # refresh (also the first write of an adopted hold)
+                if bool(error) != self.hold_failed:
+                    self.hold_failed = bool(error)
+                    outcome = f"hold FAILED: {error}" if error else "hold set"
+                    self.hold_notice(now, "hold", outcome, self.hold_text(outcome, reason, runaways))
         elif self.holding:
             self.calm_since = self.calm_since if self.calm_since is not None else now
-            if now - self.calm_since >= self.cfg["hold_clear_after_s"]:
+            if now - self.calm_since < self.cfg["hold_clear_after_s"] or now < self.clear_retry_at:
+                return
+            if not self.enforce_hold:
                 self.holding = False
-                self.clear_hold(path)
-                self.events.append({"t": now, "kind": "hold-cleared", "enforced": self.enforce_hold})
-                self.log("hold cleared", enforced=self.enforce_hold)
-                if self.cfg["coordinator"]:
-                    self.messenger.send(self.cfg["coordinator"], f"runaway-watch on {HOST}: pressure eased; "
-                                        f"{'hold cleared' if self.enforce_hold else 'the hold WOULD clear now'}.")
+                self.hold_notice(now, "hold-cleared", "the hold WOULD clear now (report-only)",
+                                 f"runaway-watch on {HOST}: pressure eased; the hold WOULD clear now (report-only).")
+                return
+            error = self.clear_hold(path)
+            if error:
+                self.clear_retry_at = now + 60
+                if not self.clear_failed:
+                    self.clear_failed = True
+                    self.hold_notice(now, "hold-clear-failed", f"clear FAILED: {error}",
+                                     f"runaway-watch on {HOST}: pressure eased, but clear FAILED: {error}. Retrying every "
+                                     "60 s; the gate ignores the hold once its until passes.")
+                return
+            self.holding, self.clear_failed, self.hold_failed = False, False, False
+            self.hold_notice(now, "hold-cleared", "hold cleared", f"runaway-watch on {HOST}: pressure eased; hold cleared.")
 
     def write_hold(self, path: Path, reason: str, now: float) -> str | None:
         """Write (or refresh) the hold flag; None on success, else what went wrong. Retried after 60 s."""
@@ -1428,15 +1442,18 @@ class Watchdog:
             self.log("could not write the hold flag", error=error)
             return error
 
-    def clear_hold(self, path: Path) -> None:
-        if not self.enforce_hold:
-            return
+    def clear_hold(self, path: Path) -> str | None:
+        """Remove our hold flag; None on success (or nothing of ours to remove), else what went wrong."""
         hold = read_state_json(path, HOLD_MAX_BYTES)
-        if isinstance(hold, dict) and hold.get("set_by") == "runaway-watch":
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        if not isinstance(hold, dict) or hold.get("set_by") != "runaway-watch":
+            return None
+        try:
+            path.unlink()
+            return None
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return f"{type(exc).__name__}: {exc.strerror or exc}"[:200]
 
     # ------------------------------------------------ disk (report-only)
 
@@ -1481,8 +1498,7 @@ class Watchdog:
                 f"runaway-watch on {HOST}: {STAGE[stage]} - disk {c['disk_path']} has {gb(host.disk_free)} free{filling}.",
                 f"Top writers: {named}. This is evidence, not proof: write_bytes counts writes to every filesystem.",
                 *self.describe(unit, now), self.directories(unit),
-                "Nothing is paused or deleted; free space by hand." + (
-                    " New gate admissions are held while space is short." if critical else "")])
+                "Nothing is paused or deleted; free space by hand."])
         self.deliver(unit, f"{STAGE[stage].lower()}:disk", compose, coordinator_too=stage >= WARN, now=now)
 
     def directories(self, unit: Unit) -> str:

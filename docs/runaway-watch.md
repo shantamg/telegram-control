@@ -19,10 +19,11 @@ server also ran.
 Its only inputs are `/proc`, `/sys/fs/cgroup`, the gate's state directory
 (`~/.local/state/resource-gate/`) and its own config. It treats text from
 agents and gate leases as data to show (redacted). It never acts on that
-text. Log files are named in reports, never read.
+text. Log files are named in reports, never read. The watchdog keeps no state
+files of its own.
 
-Every state file (gate leases, the hold flag, its own `offenders.json`) is
-read the same way. The reader opens it without following symlinks and
+Every state file it reads (gate leases and the hold flag) is read the same
+way. The reader opens it without following symlinks and
 without blocking. It accepts only a regular file, and reads a bounded number
 of bytes (leases 16 KB, the hold 4 KB). A FIFO, symlink, oversized or
 malformed file is skipped. A lease needs an integer `pid` and a `started`
@@ -58,8 +59,7 @@ cgroup. Its size is the summed RSS plus swap.
 ## When it acts
 
 Each unit's history (one sample per full tick) is fitted by least squares
-over three windows. The repeat-offender factor `f` is 1, or 0.5 after two
-stops of the same terminal and command within 24 h.
+over three windows.
 
 A new unit's first `startup_grace_min` (5 min) is startup, not growth. Those
 samples are left out of every fit, so a test run whose workers take a few
@@ -74,9 +74,9 @@ at 570 s. The host-level hold still applies during that time.
 
 | Growth class | Condition |
 | --- | --- |
-| steady leak | slope >= `f`×0.5 GB/h over a full 60 min window, R² >= 0.9, size >= `f`×10% RAM |
-| sustained growth | slope > `f`×1 GB/h over a full 10 min window, R² > 0.8, and the last 5 min still above half that |
-| fast growth | slope > `f`×0.5 GB/min over 5 min, R² >= 0.8, and the last 2.5 min still above half that |
+| steady leak | slope >= 0.5 GB/h over a full 60 min window, R² >= 0.9, size >= 10% RAM |
+| sustained growth | slope > 1 GB/h over a full 10 min window, R² > 0.8, and the last 5 min still above half that |
+| fast growth | slope > 0.5 GB/min over 5 min, R² >= 0.8, and the last 2.5 min still above half that |
 
 Size alone never qualifies. Postgres at 1.3 GB and a steady 2.4 GB `tsc` are
 not growing, so they are never flagged.
@@ -86,7 +86,7 @@ not growing, so they are never flagged.
   own slope. A new job's step up in memory is not counted as growth. Step-ups
   are covered by the headroom and PSI limits below.
 - **Runaway** means all three of: the unit is growing; it is larger than
-  `f`×15% of RAM, or its own slope exhausts the host within 60 min; and the
+  15% of RAM, or its own slope exhausts the host within 60 min; and the
   projected exhaustion is under 60 min.
 
 | Host level | Condition |
@@ -100,9 +100,12 @@ not growing, so they are never flagged.
 | WARN | growing, and projected exhaustion < 30 min or the host at WARN or STOP | owner and coordinator |
 | STOP | a runaway while the host is at STOP | owner and coordinator; with `enforce_signals`, SIGTERM, then SIGKILL 10 s later |
 
-- **Who gets stopped.** At most one process per 60 s. A runaway is chosen
-  by strength of evidence: an hour-long steady leak first, then 10-minute
-  growth, then the fast path, then slope.
+- **Who gets stopped.** At most one process per 60 s. Runaways are tried in
+  order of evidence: an hour-long steady leak first, then 10-minute growth,
+  then the fast path, then slope. With enforcement on, a candidate whose
+  SIGTERM is declined (it is gone, moved or now protected; see the safety
+  rules) does not use up the 60 s. It is not retried until the next scan,
+  and the next candidate is tried in the same tick.
   - The target is one process: the eligible member that grew most over the
     unit's qualifying window. Growth is tracked per pid, start time and
     unit. A recycled pid, or a live process that moves into another unit (or
@@ -110,16 +113,16 @@ not growing, so they are never flagged.
     continuously in that unit counts.
   - That process must explain at least half of the unit's growth. If none
     does (for example, the growth is in a protected child), nothing is
-    killed: the unit is reported and new admissions are held.
+    killed and the unit is reported.
   - A unit is never stopped wholesale and never for its size alone.
   - Agents, their shells and the protected names are never stopped.
 - **Pressure with no runaway** (several ordinary test runs at once). When the
   host reaches WARN or STOP, the watchdog never kills anything. It writes
   `~/.local/state/resource-gate/hold.flag` (`{reason, until, set_by,
   set_at}`) only with `enforce_hold`. It refreshes `until` (10 min) while
-  pressure lasts and removes the flag after 2 min below WARN. It sends the
-  coordinator one report with the unit table. The hold is also set while a
-  runaway is being handled.
+  pressure lasts and removes the flag after 2 min below WARN. The hold is
+  also set while a runaway is being handled. Only the hold notification to
+  the coordinator speaks for the hold; unit reports never mention it.
 - **Disk is report-only.** Nothing is ever signalled, paused or deleted for
   disk. Free space on `disk_path` is fitted over 10 min.
   - When the projected time to full is under 2 h (NOTICE) or 30 min (WARN),
@@ -130,7 +133,7 @@ not growing, so they are never flagged.
   - The report says this is evidence, not proof: `write_bytes` counts writes
     to every filesystem, not just `disk_path`.
   - Under 3 GB free, the gate hold is set as for memory pressure (with
-    `enforce_hold`).
+    `enforce_hold`), and announced by the hold notification.
   - Every disk report lists the writer's open directories, including
     deleted-but-open files such as Chrome's `/dev/shm`, and, if configured,
     `du` of `du_dirs` run every 10 min at idle IO priority.
@@ -139,25 +142,41 @@ not growing, so they are never flagged.
 
 ### Safety rules in the code
 
-- **PID reuse and exec (R3).** Before any signal it calls
-  `os.pidfd_open(pid)`, then re-reads the start time (`/proc/<pid>/stat`
-  field 22) and the cmdline and compares them with what it observed. It
-  signals with `signal.pidfd_send_signal`. On any mismatch it drops the
-  action. The SIGKILL 10 s after a SIGTERM goes through the same pidfd and
-  is preceded by the same checks plus the protection rules. A target that
-  exec'd another program during the grace period, such as an agent, is not
-  killed.
+- **A fresh check before each signal (R3).** Before SIGTERM it calls
+  `os.pidfd_open(pid)`. Then, with the pidfd held, it re-reads the process.
+  The same check runs again right before the SIGKILL 10 s later, through the
+  same pidfd. It declines the signal and reports why unless all of these
+  still hold:
+  - the start time (`/proc/<pid>/stat` field 22) and argv are those
+    observed;
+  - it is not protected, judged on its fresh `comm`, uid and argv, and on a
+    fresh read of its parent for the agent-shell rule;
+  - it is still in the selected unit: the same gate scope in
+    `/proc/<pid>/cgroup`, or for a process tree, the unit's root still among
+    its freshly read ancestors in the same cgroup.
+
+  Signals go through `signal.pidfd_send_signal`. So a target that exec'd
+  something else, moved to another unit, was renamed to a protected name, or
+  whose parent became an agent, is not signalled.
 - **Report-only really is.** With `enforce_signals` off, nothing is ever
   signalled. `once` builds an observe-only watchdog with no hold changes and
   no signals.
-- **The hold says what happened.** The hold report states its real outcome:
-  `hold set`, `would hold (report-only)`, or `hold FAILED: <error>` (a failed
-  write is retried every 60 s). It also says that a hold only affects new
-  gate admissions; running work is untouched.
+- **The hold notification is the one source of truth.** It reports each
+  real outcome:
+  - `hold set`;
+  - `would hold (report-only)`;
+  - `hold FAILED: <error>`, retried every 60 s, also when the refresh of an
+    adopted hold fails;
+  - `hold cleared`;
+  - `clear FAILED: <error>`, retried every 60 s until it is cleared.
+
+  It also says that a hold only affects new gate admissions; running work is
+  untouched.
 - **A hold survives a restart.** A hold left by an earlier run is not
-  cleared at startup. When enforcing, it is adopted: refreshed while the
-  pressure lasts, and cleared after 2 min of calm. Report-only leaves it to
-  expire.
+  cleared at startup. When enforcing, the first decision adopts it only if it
+  is ours and its `until` is valid and within the next hour. An adopted hold
+  is refreshed while the pressure lasts and cleared after 2 min of calm. Any
+  other hold, and every hold in report-only mode, is left to expire.
 - **Protected.** `sshd`, `tailscaled`, `systemd*`, `journald`, `postgres`,
   `hc`, `herdr*`, `tmux`, `claude` and `codex` processes and their direct
   shells, the gate, the watchdog and its ancestors, kernel threads, every
@@ -198,15 +217,14 @@ for 10 min, or fails to receive it. Everything is logged to the journal.
   - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens, and JWTs;
   - hex strings of 32 or more characters, and mixed-case base64 strings of
     32 or more characters, with or without digits;
-  - mixed-case strings of 36 or more base64 characters that contain `/` or
+  - mixed-case strings of 32 or more base64 characters that contain `/` or
     `+` and no digits. A run that starts with `/` or `~` and has no `+` is
     kept as a path.
 
   On macOS, `ps` loses argument boundaries, so reports show only the
   executable name.
-- The repeat-offender record (`~/.local/state/runaway-watch/offenders.json`)
-  stores a 16-character SHA-256 id of the command shape, never its
-  arguments.
+- A gate job's log path is given only when its job name passes redaction
+  unchanged.
 - NUL and every C0 and C1 control character except newline and tab
   (including U+009B, the one-byte CSI) are stripped from every message. The
   sender thread survives any error in one message, and the main loop
@@ -292,7 +310,6 @@ sudo systemctl disable --now runaway-watch@ubuntu.service
 sudo rm /etc/systemd/system/runaway-watch@.service && sudo systemctl daemon-reload
 sudo rm -r /usr/local/lib/runaway-watch /etc/runaway-watch
 rm -f ~ubuntu/.local/state/resource-gate/hold.flag          # the gate also ignores it once expired
-rm -r ~ubuntu/.local/state/runaway-watch
 ```
 
 Until `until` passes, a hold can also be lifted by deleting `hold.flag`, and
@@ -324,7 +341,6 @@ cover:
 - disk reports with no signal even when enforcing, the top writers in order,
   and no pause machinery left in the source;
 - protected processes;
-- repeat offenders;
 - invalid configs.
 
 `ReviewRegressionTest` keeps the regression tests for the first review's
@@ -341,13 +357,28 @@ second review, each written first and seen failing:
 - C1 controls;
 - the startup grace and the time to the first fast-path target.
 
+`ThirdReviewTest` covers the third review:
+- repeat-offender tracking gone;
+- unit reports that never mention the hold;
+- a failed clear, and a failed refresh of an adopted hold;
+- the log path only for a name redaction leaves alone;
+- SIGTERM declined after a move to another cgroup, a protected `comm`, or a
+  parent that became an agent;
+- SIGKILL aborted after a move;
+- a declined candidate giving way to the next in the same tick;
+- the adoption window;
+- no token-shaped literal anywhere in the test file. Every fake credential
+  is assembled at runtime.
+
 `tests/test_resource_gate.py` covers the hold. Admission, the hook and
 `check spawn` refuse while it is current. Waiters keep waiting and are
 admitted when it lifts. An expired, too-long or malformed hold is ignored.
 The gate reads at most 4 KB, from a regular file opened without following
-symlinks, range-checks `until` before converting it, and ignores the hold
+symlinks, and range-checks `until` before converting it. It ignores the hold
 on any error: a 400-digit `until`, NaN, a boolean, a 100 KB file or a
-symlink.
+symlink. It also ignores a hold whose `until` is more than an hour after the
+file's mtime (from the same `fstat`), so a hold written far into the future
+never turns on in its last hour.
 
 **Outage replay** (`OutageReplayTest`, revision R1). The trace runs from
 00:00 to 07:08:50 in 5 s steps:

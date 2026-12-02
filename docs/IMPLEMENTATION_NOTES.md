@@ -2760,15 +2760,16 @@ an hour away, every admission (heavy, narrow, job, spawn, and the hook's
 advice) is refused with the hold's reason. `gate run --wait` keeps waiting.
 The file is not `*.json`, so `leases()`, including an older installed gate,
 never reads it as a lease. The read is bounded to 4 KB, from a regular file
-opened without following symlinks, and fails open on any error.
+opened without following symlinks, and fails open on any error. A hold whose
+`until` is more than an hour after the file's mtime is ignored.
 
-Two independent reviews shaped the current version.
+Three independent reviews shaped the current version.
 - The first found 9 high and 5 medium issues, each fixed with a regression
   test written first. Examples: the SIGKILL after the grace period
   re-verifies identity and protection; a stop target must explain the unit's
   growth; a startup grace keeps test-run ramps from outranking a leak; argv
-  is redacted before joining; repeat ids are opaque; the config is read
-  through one descriptor opened without following symlinks.
+  is redacted before joining; the config is read through one descriptor
+  opened without following symlinks.
 - After the second review, the scope was reduced rather than patched
   further:
   - disk pressure became report-only, which removed SIGSTOP and SIGCONT, the
@@ -2783,6 +2784,19 @@ Two independent reviews shaped the current version.
   - lease trust allows 1 s;
   - C1 controls are stripped;
   - the startup grace is 5 min.
+- The third review cut further:
+  - repeat-offender tracking is gone, and with it the watchdog's own state
+    files;
+  - unit reports no longer speak for the hold. The hold notification reports
+    set, would hold, FAILED, cleared or clear FAILED;
+  - the log path is given only for a job name that redaction leaves alone.
+
+  It also fixed:
+  - each signal now follows a fresh check of identity, protection (with a
+    fresh parent read) and unit membership;
+  - a declined SIGTERM gives way to the next candidate;
+  - an adopted hold must have a sane `until`;
+  - the gate bounds `until` by the file's mtime.
 
 Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
 3.9, against fake `/proc`, cgroup, PSI and meminfo trees. In the outage

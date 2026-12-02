@@ -1,9 +1,12 @@
+import base64
+import hashlib
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import tempfile
 import threading
@@ -138,7 +141,6 @@ class Harness:
         self.host = FakeHost(root, total_gb)
         self.gate_state = root / "gate-state"
         self.gate_state.mkdir()
-        self.own_state = root / "own-state"
         self.logs, self.sent, self.signals, self.opened = [], [], [], []
         self.cfg = {**rw.DEFAULTS, "coordinator": "coord", "disk_path": str(self.host.disk), **(cfg or {})}
         self.messenger = rw.Messenger("hc", self.log, runner=self.runner, threaded=False)
@@ -150,7 +152,7 @@ class Harness:
 
     def build(self):
         return rw.Watchdog(self.cfg, self.host.fs, self.messenger, self.signaller, self.log,
-                           gate_state=self.gate_state, own_state=self.own_state, pid=99999)
+                           gate_state=self.gate_state, pid=99999)
 
     def log(self, event, **fields):
         self.logs.append({"event": event, **fields})
@@ -196,27 +198,46 @@ class Harness:
 
 
 
-# Fake credentials are assembled at runtime so no literal in this file looks like a real one to secret scanners.
-FAKE_AWS_KEY_ID = "AKIA" + "ABCDEFGHIJKLMNOP"
-FAKE_DIGITLESS_SECRET = "/".join(["AbcDefGhiJ", "klMnoPqrStu+VwxYzabCdeF", "ghIjk"])  # 40 characters, no digits
+# Every fake credential is assembled at runtime, so no literal in this file has a token's shape for push
+# protection or a secret scanner to find (TokenShapeTest checks this file).
+LOWER = "abcdefghijklmnopqrstuvwxyz"
+UPPER = LOWER.upper()
+MIXED = "".join(u + l for u, l in zip(UPPER, LOWER))  # AaBbCc...
+FAKE_BEARER = LOWER[:6] + "1234567890" + LOWER[-3:]
+FAKE_GITHUB = "gh" + "p_" + LOWER + "0123"
+FAKE_AWS_KEY_ID = "AK" + "IA" + UPPER[:16]
+FAKE_OPENAI = "s" + "k-" + "proj-" + LOWER[:22]
+FAKE_SLACK = "xo" + "xb-" + "123456789012-" + LOWER[:10]
+FAKE_BASE64 = base64.b64encode(b"secret-that-is-long-enough-to-matter\xd1").decode()
+FAKE_HEX = hashlib.sha256(b"fixture").hexdigest()
+FAKE_COOKIE = FAKE_HEX[:16]
+FAKE_SESSION = FAKE_HEX[16:24]
+FAKE_API_KEY = "sek" + "rit-value-1"
+FAKE_STRIPE_LIKE = "tok" + "_live_" + "98765"
+FAKE_DIGITLESS = MIXED[:34]
+FAKE_PADDED_B64 = base64.b64encode(b"BaselineSecretValueAbcdef").decode()
+FAKE_JWT = ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
+                    for part in (b'{"alg":"HS256"}', b'{"sub":"x"}', b"BaselineSecretValueAbcdef"))
+FAKE_DIGITLESS_SECRET = "/".join([MIXED[:10], MIXED[10:22] + "+" + MIXED[22:32], MIXED[32:37]])  # 40, no digits
+FAKE_SLASHED_32 = MIXED[:15] + "/" + MIXED[15:31]  # 32 characters, no digits
 
 
 class RedactionTest(unittest.TestCase):
     CASES = [
-        ("curl -H 'Authorization: Bearer abcdef1234567890xyz' https://x", "abcdef1234567890xyz"),
+        (f"curl -H 'Authorization: Bearer {FAKE_BEARER}' https://x", FAKE_BEARER),
         ("psql postgres://admin:hunter2@db.internal:5432/app", "hunter2"),
-        ("node app.js --api-key sekrit-value-1", "sekrit-value-1"),
-        ("node app.js --token=tok_live_98765", "tok_live_98765"),
-        ("GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123 npm publish", "ghp_abcdefghijklmnopqrstuvwxyz0123"),
+        (f"node app.js --api-key {FAKE_API_KEY}", FAKE_API_KEY),
+        (f"node app.js --token={FAKE_STRIPE_LIKE}", FAKE_STRIPE_LIKE),
+        (f"GITHUB_TOKEN={FAKE_GITHUB} npm publish", FAKE_GITHUB),
         (f"export AWS_ACCESS_KEY_ID={FAKE_AWS_KEY_ID}", FAKE_AWS_KEY_ID),
         (f"key in log {FAKE_AWS_KEY_ID} here", FAKE_AWS_KEY_ID),
-        ("OPENAI sk-proj-abcdefghijklmnopqrstuv used", "sk-proj-abcdefghijklmnopqrstuv"),
-        ("slack xoxb-123456789012-abcdefghij posted", "xoxb-123456789012-abcdefghij"),
+        (f"OPENAI {FAKE_OPENAI} used", FAKE_OPENAI),
+        (f"slack {FAKE_SLACK} posted", FAKE_SLACK),
         ('{"password": "pa ss word"}', "pa ss word"),
-        ("session_id: 5f2c9a77", "5f2c9a77"),
-        ("blob c2VjcmV0LXRoYXQtaXMtbG9uZy1lbm91Z2gtdG8tbWF0dGVy0Q== end", "c2VjcmV0LXRoYXQtaXMtbG9uZy1lbm91Z2gtdG8tbWF0dGVy0Q=="),
-        ("hash 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "9f86d081884c7d659a2feaa0c55ad015"),
-        ("cookie=SID=31d4d96e407aad42; Path=/", "31d4d96e407aad42"),
+        (f"session_id: {FAKE_SESSION}", FAKE_SESSION),
+        (f"blob {FAKE_BASE64} end", FAKE_BASE64),
+        (f"hash {FAKE_HEX}", FAKE_HEX[:32]),
+        (f"cookie=SID={FAKE_COOKIE}; Path=/", FAKE_COOKIE),
     ]
     KEPT = [
         "node /home/ubuntu/Software/telegram-control-runaway-watch/node_modules/.bin/jest --runInBand",
@@ -414,7 +435,7 @@ class StopTest(unittest.TestCase):
         jobs = h.gate_state / "jobs"
         jobs.mkdir()
         (jobs / "render.log").write_text("\n".join([f"frame {i} done" for i in range(30)]
-                                                   + ["export API_TOKEN=abcdef0123456789 # oops"]) + "\n")
+                                                   + [f"export API_TOKEN={FAKE_COOKIE} # oops"]) + "\n")
         self.update = leaky(h, 2001, "t1", 6.0, 4.0, T0, cgroup=scope("run-r2001"))
         self.total = h.host.total
 
@@ -448,7 +469,7 @@ class StopTest(unittest.TestCase):
             self.assertIn(str(h.gate_state / "jobs" / "render.log"), text)
         for _, text in h.sent:
             self.assertNotIn("frame", text)
-            self.assertNotIn("abcdef0123456789", text)
+            self.assertNotIn(FAKE_COOKIE, text)
 
     def test_enforced_stop_terms_then_kills_through_the_pidfd(self):
         h = self.build({"enforce_signals": True})
@@ -578,39 +599,6 @@ class DiskTest(unittest.TestCase):
             self.assertNotIn(word, source)
 
 
-class RepeatOffenderTest(unittest.TestCase):
-    def test_second_stop_is_flagged_and_the_signature_gets_halved_thresholds(self):
-        h = Harness(self)
-        h.agent(1000, "t1")
-        for round_, pid in enumerate((1600, 1700)):
-            start = T0 + round_ * 4 * 3600
-            update = leaky(h, pid, "t1", 8.0, 4.0, start, cmd=("python3", "train.py", "--epochs", "3"))
-
-            def before(t, update=update, pid=pid):
-                update(t)
-                h.host.memory(h.host.total - 20 * GB - h.host.state[pid]["rss"])
-            h.run(start, start + 3600, before=before)
-            h.host.remove(pid)
-        stops = h.events("stop-action")
-        self.assertEqual([e["repeat"] for e in stops if e["repeat"]], [1, 2])
-        repeat_text = [t for to, t in h.sent if "Repeat offender" in t]
-        self.assertTrue(repeat_text)
-        # A third run growing at 0.7 GB/h (under the 1 GB/h sustained threshold) now counts as growing.
-        start = T0 + 9 * 3600
-        update = leaky(h, 1800, "t1", 0.7, 2.0, start, cmd=("python3", "train.py", "--epochs", "5"))
-        h.host.memory(12 * GB)
-        h.run(start, start + 1800, before=update)
-        unit = [u for u in h.wd.units.values() if u.root.pid == 1800][0]
-        self.assertEqual(unit.factor, 0.5)
-        self.assertEqual(unit.growth, "sustained growth")
-        # Control: the same growth from another terminal is not growth.
-        fresh = Harness(self)
-        fresh.agent(1000, "t1")
-        update = leaky(fresh, 1800, "t1", 0.7, 2.0, start, cmd=("python3", "train.py", "--epochs", "5"))
-        fresh.run(start, start + 1800, before=update)
-        self.assertIsNone([u for u in fresh.wd.units.values() if u.root.pid == 1800][0].growth)
-
-
 class ConfigTest(unittest.TestCase):
     def write(self, data, mode=0o600):
         directory = tempfile.TemporaryDirectory()
@@ -671,19 +659,40 @@ class MessengerTest(unittest.TestCase):
         self.assertEqual(sent, [("gone", "hello"), ("coord", "hello")])
 
 
-def runaway(test, cfg=None):
+def runaway(test, cfg=None, cmd=("blender", "-b", "scene.blend")):
     """A 6 GB/h scope leak (pid 2001, owner t1) that becomes a STOP-level runaway about 50 min in."""
     h = Harness(test, cfg)
     h.agent(1000, "t1")
     h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "gate job render"])
     h.host.add(2000, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "--pool", "job"])
     h.lease("job-1", 2000, "t1", pool="job", job="render")
-    update = leaky(h, 2001, "t1", 6.0, 4.0, T0, cgroup=scope("run-r2001"))
+    update = leaky(h, 2001, "t1", 6.0, 4.0, T0, cgroup=scope("run-r2001"), cmd=cmd)
 
     def before(t):
         update(t)
         h.host.memory(h.host.total - 22 * GB - h.host.state[2001]["rss"])
     return h, before
+
+
+def just_before_term(h, mutate, pid=2001):
+    """Run `mutate` once, after the stop target is selected and just before its pidfd is opened for SIGTERM."""
+    real, done = h.signaller.open_verified, []
+
+    def hooked(observed):
+        if observed.pid == pid and not done:
+            mutate()
+            done.append(1)
+        return real(observed)
+    h.signaller.open_verified = hooked
+    return done
+
+
+def until_first_stop(h, before, extra=60):
+    t = T0
+    while not h.events("stop-action") and t < T0 + 3600:
+        h.run(t, t + 5, step=5, before=before)
+        t += 5
+    h.run(t, t + extra, step=5, before=before)
 
 
 def gated_jest(h):
@@ -718,7 +727,7 @@ class ReviewRegressionTest(unittest.TestCase):
     def test_once_is_observe_only(self):
         h = Harness(self, {"enforce_signals": True, "enforce_hold": True})
         wd = rw.Watchdog(h.cfg, h.host.fs, h.messenger, h.signaller, h.log, gate_state=h.gate_state,
-                         own_state=h.own_state, pid=99999, observe_only=True)
+                         pid=99999, observe_only=True)
         self.assertFalse(wd.enforce_signals or wd.enforce_hold)
         h.host.memory(0.01 * h.host.total)
         wd.light_tick(T0)
@@ -790,22 +799,8 @@ class ReviewRegressionTest(unittest.TestCase):
         self.assertEqual(rw.redact_argv(["npx", "jest", "--runInBand"]), "npx jest --runInBand")
 
     def test_base64_without_digits_is_redacted(self):
-        for token in ("AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh", "QmFzZWxpbmVTZWNyZXRWYWx1ZUFiY2RlZg==",
-                      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.QmFzZWxpbmVTZWNyZXRWYWx1ZUFiY2RlZg"):
+        for token in (FAKE_DIGITLESS, FAKE_PADDED_B64, FAKE_JWT):
             self.assertNotIn(token[:20], rw.redact(f"x {token} y"), token)
-
-    def test_repeat_ids_are_opaque_and_never_hold_argv(self):
-        argv = ("python3", "train.py", "hunter2-secret-operand")
-        sig = rw.signature(argv)
-        self.assertRegex(sig, r"^[0-9a-f]{16}$")
-        self.assertEqual(sig, rw.signature(("python3", "train.py", "hunter2-secret-operand")))
-        h, before = runaway(self)
-        h.host.set_cmdline(2001, list(argv))
-        h.run(T0, T0 + 3600, before=before)
-        self.assertTrue(h.events("stop-action"))
-        stored = (h.own_state / "offenders.json").read_text()
-        self.assertNotIn("hunter2", stored)
-        self.assertNotIn("train.py", stored)
 
     # 9 is in tests/test_resource_gate.py
 
@@ -910,8 +905,6 @@ class SecondReviewTest(unittest.TestCase):
         for name, started in (("digits", "1" * 400), ("nan", "NaN"), ("bool", "true"), ("text", '"5"'),
                               ("huge", "1e400")):
             (h.gate_state / f"{name}.json").write_text(f'{{"pid": 3000, "terminal": "t{name}", "started": {started}}}')
-        h.own_state.mkdir()
-        os.mkfifo(h.own_state / "offenders.json")
         owners = []
 
         def work():
@@ -941,11 +934,11 @@ class SecondReviewTest(unittest.TestCase):
 
     # F
     def test_digitless_base64_with_a_slash_or_plus_is_redacted(self):
-        token = FAKE_DIGITLESS_SECRET
-        self.assertGreaterEqual(len(token), 36)
-        for text in (rw.redact(f"x {token} y"), rw.redact_argv(["tool", token])):
-            self.assertNotIn("klMnoPqr", text)
-            self.assertIn("[REDACTED]", text)
+        for token in (FAKE_DIGITLESS_SECRET, FAKE_SLASHED_32):
+            with self.subTest(length=len(token)):
+                for text in (rw.redact(f"x {token} y"), rw.redact_argv(["tool", token])):
+                    self.assertNotIn(token[10:20], text)
+                    self.assertIn("[REDACTED]", text)
 
     def test_on_macos_only_the_executable_name_is_reported(self):
         fs = object.__new__(rw.MacFS)
@@ -1022,6 +1015,175 @@ class SecondReviewTest(unittest.TestCase):
         print(f"\nfirst fast-path target {first:.0f} s after the unit appeared")
         # grace 300 s + a covered 5-min fast window (less 1.5 full ticks of slack) = 9.5 min
         self.assertEqual(first, 570)
+
+
+class ThirdReviewTest(unittest.TestCase):
+    """Regression tests for the third review of PR #33 (numbers as in that review)."""
+
+    # 1
+    def test_repeat_offender_tracking_is_gone(self):
+        self.assertIn("unknown key 'repeat_count'", rw.validate({"repeat_count": 2}))
+        self.assertNotRegex(SOURCE.read_text().lower(), r"offender|signature\(")
+        h, before = runaway(self)
+        h.run(T0, T0 + 3600, before=before)
+        self.assertTrue(h.events("stop-action"))
+        self.assertFalse(any("Repeat" in text for _, text in h.sent))
+
+    # 2
+    def test_unit_reports_never_claim_a_hold(self):
+        h = Harness(self, {"protected": ["important-daemon"]})
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "python3 runner.py"])
+        h.host.add(1006, 1005, "python3", ["python3", "runner.py"], rss=0.5 * GB)
+        h.host.add(1007, 1006, "important-daemon", ["important-daemon"], rss=6 * GB)
+        h.host.add(1008, 1005, "node", ["node", "dump.js"], rss=0.1 * GB)
+        h.host.disk_free = 2 * GB
+
+        def before(t):
+            h.host.set(1007, rss=(6 + 6 * (t - T0) / 3600) * GB)
+            h.host.set(1008, wbytes=int((t - T0) * 50 * 2 ** 20))
+            h.host.memory(0.04 * h.host.total)
+        h.run(T0, T0 + 1800, step=10, before=before)
+        reports = [e for e in h.wd.events if e.get("key")]
+        self.assertTrue({"stop:unexplained", "stop:disk"} <= {e["key"] for e in reports})
+        for e in reports:
+            self.assertNotRegex(e["text"].lower(), r"\bheld\b|\bhold", e["key"])
+        self.assertEqual(len(h.events("hold")), 1)  # the hold notification is the one place that says so
+
+    def test_a_clear_that_fails_is_reported_and_retried(self):
+        h = Harness(self, {"enforce_hold": True})
+        h.host.add(1311, 500, "node", ["node", "jest"], rss=3 * GB, env={"HC_TERMINAL_ID": "t1"})
+        h.host.memory(1 * GB)
+        h.run(T0, T0 + 60, step=5)
+        flag = h.gate_state / rw.HOLD_NAME
+        self.assertTrue(flag.exists())
+        h.host.memory(16 * GB)
+        os.chmod(h.gate_state, 0o500)  # the flag can no longer be removed
+        self.addCleanup(os.chmod, h.gate_state, 0o700)
+        h.run(T0 + 60, T0 + 300, step=5)
+        failed = h.events("hold-clear-failed")
+        self.assertEqual(len(failed), 1)
+        self.assertIn("clear FAILED", failed[0]["text"])
+        self.assertEqual(h.events("hold-cleared"), [])
+        os.chmod(h.gate_state, 0o700)
+        h.run(T0 + 300, T0 + 400, step=5)
+        self.assertEqual(len(h.events("hold-cleared")), 1)
+        self.assertFalse(flag.exists())
+        texts = [text for to, text in h.sent if to == "coord"]
+        self.assertTrue(any("clear FAILED" in t for t in texts) and any("hold cleared" in t for t in texts))
+
+    def test_a_failed_refresh_of_an_adopted_hold_is_reported(self):
+        h = Harness(self, {"enforce_hold": True})
+        flag = h.gate_state / rw.HOLD_NAME
+        flag.write_text(json.dumps({"reason": "earlier", "until": T0 + 500, "set_by": "runaway-watch", "set_at": T0}))
+        h.wd = h.build()
+        h.host.add(1311, 500, "node", ["node", "jest"], rss=3 * GB, env={"HC_TERMINAL_ID": "t1"})
+        h.host.memory(1 * GB)
+        os.chmod(h.gate_state, 0o500)  # the refresh cannot be written
+        self.addCleanup(os.chmod, h.gate_state, 0o700)
+        h.run(T0, T0 + 60, step=5)
+        holds = h.events("hold")
+        self.assertEqual(len(holds), 1)
+        self.assertIn("hold FAILED", holds[0]["text"])
+
+    # 3
+    def test_the_log_path_is_given_only_when_redaction_left_the_job_name_alone(self):
+        for job, hinted in (("render", True), (FAKE_HEX[:32], False)):
+            with self.subTest(hinted=hinted):
+                h = Harness(self)
+                h.agent(1000, "t1")
+                h.host.add(1005, 1000, "bash", ["/bin/bash"])
+                h.host.add(2000, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "--pool", "job"])
+                h.lease("job-1", 2000, "t1", pool="job", job=job)
+                update = leaky(h, 2001, "t1", 1.4, 3.5, T0, cgroup=scope("run-r2001"))
+                h.run(T0, T0 + 2 * 3600, before=update)
+                texts = [text for _, text in h.sent if "NOTICE" in text]
+                self.assertTrue(texts)
+                self.assertEqual("Log:" in texts[0], hinted)
+                self.assertNotIn(FAKE_HEX[:32], "".join(text for _, text in h.sent))
+
+    # 4
+    def declined_before_term(self, mutate, cmd=("blender", "-b", "scene.blend")):
+        h, before = runaway(self, {"enforce_signals": True}, cmd=cmd)
+        done = just_before_term(h, lambda: mutate(h))
+        until_first_stop(h, before)
+        self.assertTrue(done)
+        self.assertNotIn((2001, signal.SIGTERM), h.signals)
+        self.assertEqual(h.events("stop-action")[0]["signalled"], [])
+        declined = [e for e in h.wd.events if e.get("key") == "stop:declined"]
+        self.assertTrue(declined)
+        self.assertIn("Did not signal pid 2001", declined[0]["text"])
+        return h, declined[0]["text"]
+
+    def test_term_is_declined_if_the_target_moved_to_another_unit_after_selection(self):
+        h, text = self.declined_before_term(lambda h: h.host.move(2001, scope("run-r9999")))
+        self.assertIn("no longer in the selected unit", text)
+        self.assertEqual(h.wd.last_stop, -math.inf)  # 5: a declined stop does not use up the interval
+
+    def test_term_is_declined_if_the_target_now_has_a_protected_name(self):
+        h, text = self.declined_before_term(lambda h: h.host.set(2001, comm="sshd"))
+        self.assertIn("protected", text)
+
+    def test_term_is_declined_if_the_targets_parent_became_an_agent(self):
+        def parent_becomes_agent(h):
+            h.host.set(2000, comm="claude")
+            h.host.set_cmdline(2000, ["claude"])
+        h, text = self.declined_before_term(parent_becomes_agent, cmd=("bash", "-c", "python3 leak.py"))
+        self.assertIn("an agent's shell", text)
+
+    def test_kill_is_aborted_if_the_target_left_the_unit_after_term(self):
+        h, before = runaway(self, {"enforce_signals": True})
+        moved = []
+
+        def move_after_term(t):
+            before(t)
+            if (2001, signal.SIGTERM) in h.signals and not moved:
+                h.host.move(2001, scope("run-r9999"))
+                moved.append(t)
+        until_first_stop(h, move_after_term, extra=60)  # past the 10 s grace, long before it could qualify anew
+        self.assertTrue(moved)
+        self.assertNotIn((2001, signal.SIGKILL), h.signals)
+        self.assertTrue(any(r["event"].startswith("SIGKILL aborted") and "unit" in r["event"] for r in h.logs))
+
+    # 5
+    def test_a_declined_candidate_gives_way_to_the_next_in_the_same_tick(self):
+        h, before = runaway(self, {"enforce_signals": True})
+        h.agent(1100, "t2")
+        h.host.add(3000, 1100, "python3", ["python3", "/x/resource-gate.py", "run", "x"])
+        second = leaky(h, 3001, "t2", 3.0, 4.0, T0, cgroup=scope("run-r3001"), cmd=("python3", "train.py"))
+
+        def both(t):
+            before(t)
+            second(t)
+            h.host.memory(h.host.total - 18 * GB - h.host.state[2001]["rss"] - h.host.state[3001]["rss"])
+        just_before_term(h, lambda: h.host.move(2001, scope("run-r9999")))
+        until_first_stop(h, both, extra=0)
+        stops = h.events("stop-action")
+        self.assertEqual([(e["targets"], e["signalled"]) for e in stops], [([2001], []), ([3001], [3001])])
+        self.assertEqual(stops[0]["t"], stops[1]["t"])
+        self.assertEqual(h.wd.last_stop, stops[1]["t"])
+
+    # 7
+    def test_only_a_hold_with_a_sane_until_is_adopted(self):
+        for until in (T0 + 7200, "NaN", "true"):
+            with self.subTest(until=until):
+                h = Harness(self, {"enforce_hold": True})
+                flag = h.gate_state / rw.HOLD_NAME
+                flag.write_text(f'{{"reason": "earlier", "until": {until}, "set_by": "runaway-watch"}}')
+                h.wd = h.build()
+                h.run(T0, T0 + 300, step=5)  # calm well past hold_clear_after_s
+                self.assertTrue(flag.exists())  # not adopted, so left alone; the gate ignores it
+                self.assertEqual(h.events("hold-cleared"), [])
+
+    # 8
+    def test_no_literal_in_this_file_has_a_token_shape(self):
+        text = Path(__file__).read_text()
+        for shape in (r"AKIA[0-9A-Z]{16}", r"gh[pousr]_[A-Za-z0-9]{20,}", r"\bsk-[A-Za-z0-9_-]{16,}",
+                      r"xox[abposr]-[A-Za-z0-9-]{10,}", r"eyJ[A-Za-z0-9_-]{8,}\.", r"\b[0-9a-f]{32,}\b",
+                      r"(?<![\w/.~-])(?=[\w+/]*[A-Z])(?=[\w+/]*[a-z])[A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2}",
+                      r"tok_live_\w+"):
+            with self.subTest(shape=shape):
+                self.assertEqual(re.findall(shape, text), [])
 
 
 def clock(hhmm: str) -> float:
