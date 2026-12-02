@@ -103,8 +103,10 @@ def optional_size(value: object) -> int | None:
 
 
 def gigabytes(value: object) -> float:
+    """admit_gb: a plain number, also as a string ("4"), is GB; a size with a unit ("4G", "512M") is converted."""
     if isinstance(value, str):
-        return mem_size(value) / 2**30
+        unitless = re.fullmatch(r"\s*\d+(\.\d+)?\s*", value)
+        return float(value) if unitless else mem_size(value) / 2**30
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
         raise ValueError(value)
     return float(value)
@@ -389,7 +391,8 @@ def queue_reasons(pool: str, pid: int) -> list[str]:
     ahead = pids.index(pid) if pid in pids else len(pids)
     if not ahead:
         return []
-    head = [reason for reason in waiting[0].get("reasons", []) if "slots are in use" not in reason]
+    head = [reason for reason in waiting[0].get("reasons", [])
+            if "slots are in use" not in reason and "earlier request" not in reason]
     what = f"to start {pool} work (first in line: {'; '.join(head)})" if head else f"for a {pool} slot"
     return [f"{ahead} earlier {'request is' if ahead == 1 else 'requests are'} waiting {what}"]
 
@@ -985,10 +988,10 @@ def write_sidecar(path: Path, data: dict) -> None:
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
-def child_setup() -> None:
-    """In the command's process before exec: unblock the signals the wrapper held back, and on Linux raise its
+def child_setup(mask: set) -> None:
+    """In the command's process before exec: restore the signal mask the wrapper found, and on Linux raise its
     oom_score_adj by 100 (allowed unprivileged), so the kernel kills it before the ~10 MB wrapper."""
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     if not LINUX:
         return
     try:
@@ -1006,15 +1009,15 @@ def inscope(args: argparse.Namespace) -> int:
     cgroup = own_cgroup()
     write_sidecar(sidecar, {"cgroup": str(cgroup) if cgroup else None})
     # Signals stay blocked until the forwarders are in place, so none can kill the wrapper and orphan the command.
-    signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
     try:
-        child = subprocess.Popen(command, preexec_fn=child_setup)
+        child = subprocess.Popen(command, preexec_fn=lambda: child_setup(mask))
         forward_signals(child)
     except OSError as exc:
         print(f"gate: {exc}", file=sys.stderr)
         return 126 if isinstance(exc, PermissionError) else 127
     finally:
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     code = child.wait()
     if cgroup:
         # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
@@ -1392,11 +1395,11 @@ def main() -> int:
     p.add_argument("--max-wait", type=float)
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
-    p.add_argument("--mem", type=mem_request, help="memory limit for this run (e.g. 10G); also reserved at admission")
+    p.add_argument("--mem", type=mem_request, help="memory to reserve before starting; also a hard limit when mem_enforce is on")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("job")
-    p.add_argument("--mem", type=mem_request, help="memory limit for this job (e.g. 10G); also reserved at admission")
+    p.add_argument("--mem", type=mem_request, help="memory to reserve before starting; also a hard limit when mem_enforce is on")
     p.add_argument("name")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=job)

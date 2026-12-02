@@ -367,6 +367,9 @@ class GateProcessTest(unittest.TestCase):
                 self.assertEqual(refused.returncode, 2)
                 self.assertIn("--mem must be a size above 0, such as 10G", refused.stderr)
         self.assertEqual(self.gate("mem-report").returncode, 0)
+        for action in ("run", "job"):
+            self.assertIn("memory to reserve before starting; also a hard limit when mem_enforce is on",
+                          " ".join(self.gate(action, "--help").stdout.split()))
 
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
@@ -555,6 +558,9 @@ class MemoryTest(unittest.TestCase):
                           "admit_gb": {"heavy": 4.0, "job": 8.0}, "admit_share": {"heavy": 0.125, "job": 0.25}})
         self.assertEqual(gate.config({"mem": {"admit_gb": {"job": 12, "heavy": "2G"}}})["mem"]["admit_gb"],
                          {"heavy": 2.0, "job": 12.0})
+        for value, gb in (("4", 4.0), (4, 4.0), ("4G", 4.0), ("1.5", 1.5), ("512M", 0.5)):
+            with self.subTest(value=value):
+                self.assertEqual(gate.config({"mem": {"admit_gb": {"heavy": value}}})["mem"]["admit_gb"]["heavy"], gb)
 
     def test_bad_memory_config_falls_back_to_defaults_with_one_warning(self):
         err = io.StringIO()
@@ -790,11 +796,16 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(self.in_wrapper(self.root / "a-file/1.json", "sh", "-c", "exit 3"), 3)
 
     def test_failed_log_write_keeps_the_exit_code_and_cleans_up(self):
-        self.sidecar(pid=os.getpid(), peak_bytes=GiB, oom_kill=0)
         (self.state / "memory.jsonl").mkdir(parents=True)
-        scoped = mock.patch.object(gate, "low_priority", lambda argv, *_a: ([*argv], None))
-        with scoped, mock.patch.object(gate, "write_sidecar"):
+
+        def launch_in_scope(argv, _pool, _limit, sidecar, _swap=None):
+            gate.write_json(sidecar, {"cgroup": None, "peak_bytes": GiB, "oom_kill": 0})  # as the wrapper would
+            return [*argv], None
+
+        scoped = mock.patch.object(gate, "low_priority", launch_in_scope)
+        with scoped, mock.patch.object(gate, "log_peak", wraps=gate.log_peak) as log_peak:
             self.assertEqual(self.run_gate(["sh", "-c", "exit 3"]), 3)
+        log_peak.assert_called_once()
         self.assertEqual(list(self.state.glob("heavy-*.json")), [])
         with scoped, mock.patch.object(gate, "finish_run", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
@@ -882,6 +893,11 @@ class MemoryTest(unittest.TestCase):
         fd, reasons = gate.admit("heavy", gate.lease_record("heavy", "newer", "npx tsc"), self.cfg)
         self.assertIsNone(fd)
         self.assertEqual(reasons, [f"1 earlier request is waiting to start heavy work (first in line: {reason})"])
+        gate.write_json(self.state / f"wait-{head.pid}.json",
+                        {**gate.lease_record("heavy", "head", "npm test"), "pid": head.pid, "pool": "wait:heavy",
+                         "started": time.time() - 60, "reasons": ["2 earlier requests are waiting for a heavy slot"]})
+        _fd, reasons = gate.admit("heavy", gate.lease_record("heavy", "newer", "npx tsc"), self.cfg)
+        self.assertEqual(reasons, ["1 earlier request is waiting for a heavy slot"])
 
     def test_waiter_records_why_it_waits(self):
         self.set_available(2)
@@ -927,6 +943,15 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", "sh", "-c", "kill -HUP $$"), 128 + 1)
         blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self.assertFalse(blocked & {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+
+    def test_wrapper_restores_the_signal_mask_it_found(self):
+        previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, previous)
+        probe = "import signal, sys; sys.exit(5 if signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []) else 6)"
+        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", sys.executable, "-c", probe), 5)
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        self.assertIn(signal.SIGTERM, blocked)
+        self.assertFalse(blocked & {signal.SIGINT, signal.SIGHUP})
 
     def test_wrapper_forwards_signals_to_the_command(self):
         sidecar = self.state / "scopes/1.json"

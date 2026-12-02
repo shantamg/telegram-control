@@ -2744,7 +2744,7 @@ one is given. The reserve is the smaller of `mem.admit_gb.<pool>` (`heavy` 4,
 `job` 8 GB; other pools 0) and `mem.admit_share.<pool>` of `MemTotal` (12.5%
 and 25%). That is 4 and 8 GB on a 32 GB host, and 0.5 and 1 GB on slam-bot
 (3.8 GB; refusals round the reserve up), where a fixed 4 GB would refuse
-everything. `admit_gb` takes numbers or sizes such as `"4G"`. The `mem`
+everything. `admit_gb` is in GB (`4` or `"4"`) or a size with a unit (`"4G"`, `"512M"`). The `mem`
 section is parsed once when the config is read; a value that does not parse
 falls back to its default, with one warning naming it. The refusal shows the
 effective number: `memory 3.1 GB available (a new heavy run reserves 4 GB,
@@ -2816,8 +2816,8 @@ it instead of dying. Before exec, the command's process raises its own
 `oom_score_adj` by 100 (capped at 1000; raising needs no privilege), so the
 kernel's OOM killer picks the command, not the ~10 MB wrapper. Like `gate run`
 itself, the wrapper forwards SIGINT, SIGTERM and SIGHUP to the command; it
-blocks them until the forwarders are installed, and the command starts with
-them unblocked. A command that cannot be executed exits 126, one that is not
+blocks them until the forwarders are installed, then restores the signal mask
+it found, which is also the mask the command starts with. A command that cannot be executed exits 126, one that is not
 found 127. `gate install` now copies the gate beside its target and renames
 it into place, so a running or waiting gate never reads a half-written file.
 
