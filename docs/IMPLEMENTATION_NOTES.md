@@ -2739,10 +2739,14 @@ admission and counted slots, not memory. Everything below is Linux only; on
 macOS the gate behaves as before.
 
 Admission now also needs free memory per new run: `MemAvailable` from
-`/proc/meminfo` must be at least `mem.admit_gb.<pool>` (defaults `heavy` 4,
-`job` 8 GB; other pools 0), or the `--mem` size when one is given. The reason
-reads `memory 3.1 GB available (a new heavy run reserves 4 GB,
-mem.admit_gb.heavy)` in the usual refusal with holders and options. It is one
+`/proc/meminfo` must be at least the pool's reserve, or the `--mem` size when
+one is given. The reserve is the smaller of `mem.admit_gb.<pool>` (`heavy` 4,
+`job` 8 GB; other pools 0) and `mem.admit_share.<pool>` of `MemTotal` (12.5%
+and 25%). That is 4 and 8 GB on a 32 GB host, and 0.5 and 0.9 GB on slam-bot
+(3.8 GB), where a fixed 4 GB would refuse everything. The reason shows the
+effective number: `memory 3.1 GB available (a new heavy run reserves 4 GB,
+mem.admit_gb.heavy)`, or `(... reserves 0.5 GB, 12.5% of 3.8 GB RAM)`, in the
+usual refusal with holders and options. It is one
 more reason in `overloads`, so waiters keep waiting on it, the hook's advice
 and `gate status` report it, and the existing 10% check still applies.
 
@@ -2762,12 +2766,16 @@ Heavy runs are only observed.
 
 `gate job` scopes can be limited: with `"mem_enforce": true` in
 `config.json`, the job's scope gets `MemoryMax=mem.job` (default 8G),
-`MemoryHigh` at 7/8 of that and `OOMPolicy=stop`. `mem_enforce` defaults to
-false and no host has it on. `--mem SIZE` on `gate run` or `gate job` sets the
+`MemoryHigh` at 7/8 of that, `OOMPolicy=stop` and `MemorySwapMax=mem.swap_max`
+(default 1G; `null` for none). The bots now have swap (mmc-bot and lovely-bot
+8G, slam-bot 4G); without a swap limit a leaking job would spill into swap
+instead of being stopped. `mem_enforce` defaults to false and no host has it
+on. `--mem SIZE` on `gate run` or `gate job` sets the
 limit for that run (only while `mem_enforce` is on) and is always the
-admission reserve. If systemd refuses `OOMPolicy` for a scope (before v253),
-the limit applies without it; if it refuses the limit, the run goes ahead
-unlimited with a warning. When a run ends with `oom_kill > 0` under a limit,
+admission reserve. If systemd refuses `OOMPolicy` for a scope (before v253)
+or `MemorySwapMax`, the limit applies without the refused one (the probe tries
+both, then each one left out, then neither); if it refuses the limit itself,
+the run goes ahead unlimited with a warning. When a run ends with `oom_kill > 0` under a limit,
 the gate prints this (with the `gate job --mem 10G NAME` form for jobs) and
 exits 76:
 
@@ -2781,7 +2789,10 @@ command's exit code.
 
 The wrapper outlives the command so it can read the numbers: a scope stopped
 by `OOMPolicy=stop` sends SIGTERM to every process, and the wrapper forwards
-it instead of dying. Like `gate run` itself it forwards SIGINT, SIGTERM and
+it instead of dying. Before exec, the command's process raises its own
+`oom_score_adj` by 500 (capped at 1000; raising needs no privilege), so the
+kernel's OOM killer picks the command, not the wrapper, and the peak still
+gets logged. Like `gate run` itself it forwards SIGINT, SIGTERM and
 SIGHUP to the command.
 
 A `gate job`'s command previously ran in a scope in `gate.slice`, because the

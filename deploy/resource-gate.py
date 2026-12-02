@@ -57,7 +57,9 @@ DEFAULTS = {
     "long_hold_minutes": 30,
     # Linux only. `mem_enforce` turns on MemoryMax for pools named here (and for --mem); off, runs are only observed.
     "mem_enforce": False,
-    "mem": {"job": "8G", "admit_gb": {"heavy": 4, "job": 8}},
+    # A run's admission reserve is the smaller of admit_gb and admit_share of RAM (4 and 8 GB on a 32 GB host).
+    "mem": {"job": "8G", "swap_max": "1G", "admit_gb": {"heavy": 4, "job": 8},
+            "admit_share": {"heavy": 0.125, "job": 0.25}},
 }
 # Set on the command a slot holder starts, as "<pool>-<slot>:<holder pid>"; a nested gate inside it runs directly.
 NESTED = "GATE_LEASE"
@@ -100,28 +102,28 @@ def cpu_pressure() -> tuple[float, str] | None:
 MEMINFO = Path("/proc/meminfo")
 
 
-def memory() -> tuple[float, float]:
-    """Available memory as (percent, GB)."""
+def memory() -> tuple[float, float, float]:
+    """Available memory as (percent, GB), and total memory in GB."""
     if LINUX:
         info = {}
         for line in MEMINFO.read_text().splitlines():
             key, value = line.split(":", 1)
             info[key] = int(value.split()[0])
-        return 100 * info["MemAvailable"] / info["MemTotal"], info["MemAvailable"] / 2**20
+        return 100 * info["MemAvailable"] / info["MemTotal"], info["MemAvailable"] / 2**20, info["MemTotal"] / 2**20
     total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]))
     level = float(subprocess.check_output(["sysctl", "-n", "kern.memorystatus_level"]))
-    return level, total * level / 100 / 2**30
+    return level, total * level / 100 / 2**30, total / 2**30
 
 
 def snapshot() -> dict:
     disk = shutil.disk_usage(HOME)
     pressure = cpu_pressure()
-    mem_pct, mem_gb = memory()
+    mem_pct, mem_gb, mem_total = memory()
     return {
         "host": HOST, "cpus": CPUS, "load1": round(os.getloadavg()[0], 2),
         "cpu_pressure_pct": pressure[0] if pressure else None,
         "cpu_pressure_scope": pressure[1] if pressure else None,
-        "mem_available_pct": round(mem_pct, 1), "mem_available_gb": round(mem_gb, 1),
+        "mem_available_pct": round(mem_pct, 1), "mem_available_gb": round(mem_gb, 1), "mem_total_gb": round(mem_total, 1),
         "disk_used_pct": round(100 * disk.used / disk.total, 1),
     }
 
@@ -140,13 +142,18 @@ def fmt_size(size: int) -> str:
     return f"{round(size / 2**30, 1):g}G"
 
 
-def reserve_gb(cfg: dict, pool: str, requested: int | None) -> tuple[float, str]:
-    """Free memory a new run of the pool needs before admission (Linux only), and where that number comes from."""
+def reserve_gb(cfg: dict, pool: str, requested: int | None, total_gb: float) -> tuple[float, str]:
+    """Free memory a new run of the pool needs before admission (Linux only), and where that number comes from:
+    --mem, else the smaller of mem.admit_gb and mem.admit_share of RAM, so small hosts are not refused outright."""
     if not LINUX:
         return 0.0, ""
     if requested:
         return requested / 2**30, "--mem"
-    return float(cfg["mem"].get("admit_gb", {}).get(pool) or 0), f"mem.admit_gb.{pool}"
+    fixed = float(cfg["mem"].get("admit_gb", {}).get(pool) or 0)
+    share = float(cfg["mem"].get("admit_share", {}).get(pool) or 0)
+    if share and total_gb * share < fixed:
+        return total_gb * share, f"{share * 100:g}% of {total_gb:.1f} GB RAM"
+    return fixed, f"mem.admit_gb.{pool}"
 
 
 def overloads(snap: dict, cfg: dict, pool: str, requested: int | None = None) -> list[str]:
@@ -159,10 +166,10 @@ def overloads(snap: dict, cfg: dict, pool: str, requested: int | None = None) ->
             reasons.append(f"load {snap['load1']} on {CPUS} CPUs (limit {cfg['load_per_cpu'] * CPUS:.0f})")
     if snap["mem_available_pct"] < cfg["min_mem_available_pct"]:
         reasons.append(f"memory {snap['mem_available_pct']:.0f}% available (limit {cfg['min_mem_available_pct']:.0f}%)")
-    reserve, source = reserve_gb(cfg, pool, requested)
+    reserve, source = reserve_gb(cfg, pool, requested, snap["mem_total_gb"])
     if reserve and snap["mem_available_gb"] < reserve:
         reasons.append(f"memory {snap['mem_available_gb']:.1f} GB available "
-                       f"(a new {pool} run reserves {reserve:g} GB, {source})")
+                       f"(a new {pool} run reserves {round(reserve, 1):g} GB, {source})")
     if snap["disk_used_pct"] >= cfg["max_disk_used_pct"]:
         reasons.append(f"disk {snap['disk_used_pct']:.0f}% used (limit {cfg['max_disk_used_pct']:.0f}%)")
     return reasons
@@ -693,7 +700,7 @@ def run(args: argparse.Namespace) -> int:
     marker.unlink(missing_ok=True)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
     sidecar = STATE / "scopes" / f"{record['pid']}.json"
-    argv, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar)
+    argv, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar, swap_limit(cfg))
     started = time.time()
     child = subprocess.Popen(argv, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
     forward_signals(child)
@@ -723,14 +730,21 @@ def shell_code(code: int) -> int:
     return 128 - code if code < 0 else code
 
 
-def scope_prefix(pool: str, limit: int | None, stop_on_oom: bool = True) -> list[str]:
-    """systemd-run arguments for a run's scope: jobs in gate-background.slice, the rest in gate.slice."""
+def scope_prefix(pool: str, limit: int | None, extras: list[str] = ()) -> list[str]:
+    """systemd-run arguments for a run's scope: jobs in gate-background.slice, the rest in gate.slice.
+    `extras` are further properties of a limited scope (OOMPolicy, MemorySwapMax)."""
     scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
              f"--slice={'gate-background.slice' if pool == 'job' else 'gate.slice'}"]
     if limit:
         scope += ["-p", f"MemoryMax={limit}", "-p", f"MemoryHigh={limit * 7 // 8}"]
-        scope += ["-p", "OOMPolicy=stop"] if stop_on_oom else []
+        scope += [arg for extra in extras for arg in ("-p", extra)]
     return scope
+
+
+def extra_sets(extras: list[str]) -> list[list[str]]:
+    """All extras, then each one left out, then none: what to try when systemd refuses a property."""
+    sets = [extras, *([extra for extra in extras if extra != left_out] for left_out in extras), []]
+    return [list(kept) for kept in dict.fromkeys(tuple(kept) for kept in sets)]
 
 
 def scope_works(scope: list[str]) -> bool:
@@ -739,16 +753,18 @@ def scope_works(scope: list[str]) -> bool:
     return probe.returncode == 0
 
 
-def low_priority(argv: list[str], pool: str, limit: int | None, sidecar: Path) -> tuple[list[str], int | None]:
+def low_priority(argv: list[str], pool: str, limit: int | None, sidecar: Path,
+                 swap: int | None = None) -> tuple[list[str], int | None]:
     """On Linux, run argv in a transient scope (low CPU weight, optional memory limit) when the user manager
     allows it, under the gate's `inscope` wrapper, which records the scope's memory numbers in `sidecar`.
     Returns the argv to start and the memory limit actually applied."""
     if not LINUX or not shutil.which("systemd-run") or not (SLICE_DIR / "gate.slice").is_file():
         return argv, None
     # systemd before 253 has no OOMPolicy for scopes; the kernel still enforces MemoryMax without it.
-    tries = [(limit, True), (limit, False), (None, False)] if limit else [(None, False)]
-    for applied, stop_on_oom in tries:
-        scope = scope_prefix(pool, applied, stop_on_oom)
+    extras = ["OOMPolicy=stop", *([f"MemorySwapMax={swap}"] if swap else [])]
+    tries = [*((limit, kept) for kept in extra_sets(extras)), (None, [])] if limit else [(None, [])]
+    for applied, kept in tries:
+        scope = scope_prefix(pool, applied, kept)
         if scope_works(scope):
             break
     else:
@@ -779,6 +795,7 @@ def install_slices() -> list[str]:
 # ---------------------------------------------------------------- memory limits and peaks
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+OOM_SCORE_ADJ = Path("/proc/self/oom_score_adj")
 PROC_SELF_CGROUP = Path("/proc/self/cgroup")
 MEM_LOG_MAX = 4 * 2**20
 
@@ -796,6 +813,18 @@ def run_limit(cfg: dict, pool: str, requested: int | None) -> int | None:
         return mem_size(value)
     except ValueError as exc:
         print(f"gate: ignoring mem.{pool} in {CONFIG}/config.json: {exc}", file=sys.stderr)
+        return None
+
+
+def swap_limit(cfg: dict) -> int | None:
+    """MemorySwapMax for a limited scope, so a leak is stopped instead of spilling into swap. None: no swap limit."""
+    value = cfg["mem"].get("swap_max")
+    if value is None or value == "":
+        return None
+    try:
+        return mem_size(value)
+    except ValueError as exc:
+        print(f"gate: ignoring mem.swap_max in {CONFIG}/config.json: {exc}", file=sys.stderr)
         return None
 
 
@@ -828,6 +857,15 @@ def oom_kills(cgroup: Path) -> int:
     return int(counts.get("oom_kill", 0))
 
 
+def oom_first() -> None:
+    """In the command's process before exec: raise its oom_score_adj by 500 (allowed unprivileged), so the kernel
+    kills the command before the wrapper and the peak still gets recorded."""
+    try:
+        OOM_SCORE_ADJ.write_text(str(min(1000, int(OOM_SCORE_ADJ.read_text()) + 500)))
+    except (OSError, ValueError):
+        pass
+
+
 def inscope(args: argparse.Namespace) -> int:
     """Run the command inside its scope, then write the scope's memory peak and OOM kills to the sidecar.
     It outlives the command, so the numbers are read before systemd removes the scope, also when a memory
@@ -837,7 +875,7 @@ def inscope(args: argparse.Namespace) -> int:
     cgroup = own_cgroup()
     write_json(sidecar, {"cgroup": str(cgroup) if cgroup else None})
     try:
-        child = subprocess.Popen(command)
+        child = subprocess.Popen(command, preexec_fn=oom_first if LINUX else None)
     except OSError as exc:
         print(f"gate: {exc}", file=sys.stderr)
         return 127
@@ -1100,8 +1138,8 @@ On Linux it also wrote `~/.config/systemd/user/gate.slice` and `gate-background.
 
 Memory (Linux only; macOS ignores all of it), in `~/.config/resource-gate/config.json`:
 
-- `"mem_enforce": false` (the default) applies no memory limit anywhere. Set it back to false to stop the `gate job` limit (`mem.job`, default 8G, OOMPolicy=stop) and `--mem` limits; runs already started keep theirs.
-- `"mem": {"admit_gb": {"heavy": 0, "job": 0}}` turns off the free-memory reserve checked before admitting a run (defaults 4 and 8 GB).
+- `"mem_enforce": false` (the default) applies no memory limit anywhere. Set it back to false to stop the `gate job` limit (`mem.job`, default 8G, OOMPolicy=stop, MemorySwapMax `mem.swap_max` 1G) and `--mem` limits; runs already started keep theirs.
+- `"mem": {"admit_gb": {"heavy": 0, "job": 0}}` turns off the free-memory reserve checked before admitting a run (the smaller of 4 / 8 GB and 12.5% / 25% of RAM).
 - `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory, read by `gate mem-report`); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
 
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.

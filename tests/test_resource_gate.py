@@ -395,19 +395,20 @@ class MemoryTest(unittest.TestCase):
         (self.root / "config").mkdir()
         self.meminfo = self.root / "meminfo"
         self.set_available(16)
+        (self.root / "oom_score_adj").write_text("0\n")
         self.cgroup_files()
         self.cfg = gate.merged(gate.DEFAULTS, {key: value for key, value in RELAXED.items() if key != "mem"})
         self.state = self.root / "state"
         for name, value in (("LINUX", True), ("STATE", self.state), ("MEMINFO", self.meminfo),
                             ("CGROUP_ROOT", self.root / "cgroup"), ("PROC_SELF_CGROUP", self.root / "self-cgroup"),
                             ("SLICE_DIR", self.root / "slices"), ("CONFIG", self.root / "config"),
-                            ("OFF", self.root / "config/off")):
+                            ("OFF", self.root / "config/off"), ("OOM_SCORE_ADJ", self.root / "oom_score_adj")):
             patch = mock.patch.object(gate, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
     def set_available(self, gb, total_gb=32):
-        self.meminfo.write_text(f"MemTotal: {total_gb * 2**20} kB\nMemFree: 1 kB\nMemAvailable: {int(gb * 2**20)} kB\n")
+        self.meminfo.write_text(f"MemTotal: {int(total_gb * 2**20)} kB\nMemFree: 1 kB\nMemAvailable: {int(gb * 2**20)} kB\n")
 
     def cgroup_files(self, current=GiB, peak=2 * GiB, oom_kill=0):
         (self.scope / "memory.current").write_text(f"{current}\n")
@@ -451,7 +452,21 @@ class MemoryTest(unittest.TestCase):
 
     def test_memory_reads_meminfo(self):
         self.set_available(8, total_gb=32)
-        self.assertEqual(gate.memory(), (25.0, 8.0))
+        self.assertEqual(gate.memory(), (25.0, 8.0, 32.0))
+
+    def test_reserve_scales_down_on_a_small_host(self):
+        self.set_available(0.4, total_gb=3.8)
+        snap = gate.snapshot()
+        self.assertEqual(gate.overloads(snap, self.cfg, "heavy"),
+                         ["memory 0.4 GB available (a new heavy run reserves 0.5 GB, 12.5% of 3.8 GB RAM)"])
+        self.assertEqual(gate.overloads(snap, self.cfg, "job"),
+                         ["memory 0.4 GB available (a new job run reserves 0.9 GB, 25% of 3.8 GB RAM)"])
+        self.set_available(1.2, total_gb=3.8)
+        snap = gate.snapshot()
+        self.assertEqual(gate.overloads(snap, self.cfg, "heavy"), [])
+        self.assertEqual(gate.overloads(snap, self.cfg, "job"), [])
+        self.assertEqual(gate.overloads(snap, self.cfg, "heavy", 2 * GiB),
+                         ["memory 1.2 GB available (a new heavy run reserves 2 GB, --mem)"])
 
     def test_heavy_and_job_runs_need_their_memory_reserve(self):
         self.set_available(6)
@@ -504,7 +519,8 @@ class MemoryTest(unittest.TestCase):
     def test_config_merges_nested_memory_settings(self):
         self.assertFalse(gate.DEFAULTS["mem_enforce"])
         self.assertEqual(gate.merged(gate.DEFAULTS, {"mem": {"job": "6G"}})["mem"],
-                         {"job": "6G", "admit_gb": {"heavy": 4, "job": 8}})
+                         {"job": "6G", "swap_max": "1G", "admit_gb": {"heavy": 4, "job": 8},
+                          "admit_share": {"heavy": 0.125, "job": 0.25}})
         self.assertEqual(gate.merged(gate.DEFAULTS, {"mem": {"admit_gb": {"job": 12}}})["mem"]["admit_gb"],
                          {"heavy": 4, "job": 12})
 
@@ -533,12 +549,19 @@ class MemoryTest(unittest.TestCase):
         self.assertFalse(any("Memory" in arg for arg in argv))
         self.assertEqual(argv[argv.index("--") + 1:], wrapper)
         enforced = {**self.cfg, "mem_enforce": True}
-        argv, limit = gate.low_priority(["blender", "-b"], "job", gate.run_limit(enforced, "job", None), sidecar)
+        self.assertEqual(gate.swap_limit(enforced), GiB)
+        self.assertIsNone(gate.swap_limit({**enforced, "mem": {**enforced["mem"], "swap_max": None}}))
+        argv, limit = gate.low_priority(["blender", "-b"], "job", gate.run_limit(enforced, "job", None), sidecar,
+                                        gate.swap_limit(enforced))
         self.assertEqual(limit, 8 * GiB)
-        properties = ["-p", f"MemoryMax={8 * GiB}", "-p", f"MemoryHigh={7 * GiB}", "-p", "OOMPolicy=stop"]
-        self.assertEqual(argv[argv.index("--") - 6:argv.index("--")], properties)
-        self.assertEqual(calls[-1][-7:], [*properties, "true"])
+        properties = ["-p", f"MemoryMax={8 * GiB}", "-p", f"MemoryHigh={7 * GiB}", "-p", "OOMPolicy=stop",
+                      "-p", f"MemorySwapMax={GiB}"]
+        self.assertEqual(argv[argv.index("--") - 8:argv.index("--")], properties)
+        self.assertEqual(calls[-1][-9:], [*properties, "true"])
         self.assertIsNone(gate.run_limit(enforced, "heavy", None))
+        argv, limit = gate.low_priority(["npm", "test"], "heavy", gate.run_limit(self.cfg, "heavy", None), sidecar,
+                                        gate.swap_limit(enforced))
+        self.assertFalse(any("Swap" in arg for arg in argv))
         argv, limit = gate.low_priority(["npm", "test"], "heavy", gate.run_limit(enforced, "heavy", 10 * GiB), sidecar)
         self.assertEqual(limit, 10 * GiB)
         self.assertIn("--slice=gate.slice", argv)
@@ -559,11 +582,20 @@ class MemoryTest(unittest.TestCase):
         self.fake_systemd(fail_on="OOMPolicy=")
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            argv, limit = gate.low_priority(["blender"], "job", 8 * GiB, self.state / "scopes/1.json")
+            argv, limit = gate.low_priority(["blender"], "job", 8 * GiB, self.state / "scopes/1.json", GiB)
         self.assertEqual(limit, 8 * GiB)
         self.assertIn(f"MemoryMax={8 * GiB}", argv)
+        self.assertIn(f"MemorySwapMax={GiB}", argv)
         self.assertNotIn("OOMPolicy=stop", argv)
         self.assertEqual(err.getvalue(), "")
+
+    def test_limit_without_swap_property_support_keeps_the_rest(self):
+        self.fake_systemd(fail_on="MemorySwapMax=")
+        with contextlib.redirect_stderr(io.StringIO()):
+            argv, limit = gate.low_priority(["blender"], "job", 8 * GiB, self.state / "scopes/1.json", GiB)
+        self.assertEqual(limit, 8 * GiB)
+        self.assertIn("OOMPolicy=stop", argv)
+        self.assertFalse(any("Swap" in arg for arg in argv))
 
     def test_memory_features_are_no_ops_on_macos(self):
         self.fake_systemd()
@@ -583,6 +615,17 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "exit 3"), 3)
         self.assertEqual(json.loads(sidecar.read_text()),
                          {"cgroup": str(self.scope), "peak_bytes": 3 * GiB, "oom_kill": 1})
+
+    def test_wrapper_makes_the_command_the_oom_killers_first_choice(self):
+        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", "true"), 0)
+        self.assertEqual((self.root / "oom_score_adj").read_text().strip(), "500")
+        (self.root / "oom_score_adj").write_text("800\n")
+        self.in_wrapper(self.state / "scopes/1.json", "true")
+        self.assertEqual((self.root / "oom_score_adj").read_text().strip(), "1000")
+        (self.root / "oom_score_adj").write_text("0\n")
+        with mock.patch.object(gate, "LINUX", False):
+            self.in_wrapper(self.state / "scopes/1.json", "true")
+        self.assertEqual((self.root / "oom_score_adj").read_text().strip(), "0")
 
     def test_wrapper_falls_back_to_memory_current_and_reports_signals_like_a_shell(self):
         self.cgroup_files(current=GiB, peak=None)
