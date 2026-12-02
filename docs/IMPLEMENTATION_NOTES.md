@@ -2616,3 +2616,37 @@ content hash) brought back the review screen, and after the refresh the next
 start had none. Not verified: whether the one launch during which Codex
 itself downloads a new pstack version still shows the review before this
 runs again.
+
+## Gated work runs below the agents (Linux)
+
+Slots alone did not keep mmc-bot responsive. Two gated `npm run test` runs
+each fan out to several workers, and they ran in the calling agent's unit
+inside `app.slice`, at the same CPU weight as herdr-core and every agent TUI.
+On 2026-12-01 that left `app.slice` CPU pressure at 64 to 78% and stretched
+every 20 ms burst of foreground work to 2.3 to 2.7 times its CPU time.
+
+`gate install` now writes `~/.config/systemd/user/gate.slice` (`CPUWeight=20`)
+and `gate-background.slice` (`CPUWeight=10`). Weight is only relative to
+siblings, so the earlier `CPUWeight=20` on each `gate job` service, inside an
+unweighted slice, did nothing. `gate run` starts its command with
+`systemd-run --user --scope --slice=gate.slice` after a cheap probe. If the
+user manager refuses, it runs the command directly. Gated work still uses idle
+CPUs at full speed and yields when agents or Herdr need them. On macOS the
+child runs at `nice 10`.
+
+Measured on lovely-bot (8 CPUs), with two loads of 8 busy processes for 25 s
+and the probe in `app.slice` (`burst stretch` = wall/CPU time of 20 ms bursts):
+in `app.slice`, p50 2.45 and p90 3.12, app pressure 50%. Through `gate run`,
+p50 1.08 and p90 1.62, app pressure 16%.
+
+The classifier also drops heredoc bodies before reading commands and
+substitutions: an edit script whose heredoc mentioned `systemd-run` was
+denied as a background job.
+
+A process waiting in `gate run --wait` keeps the code it loaded. After this
+change was installed, runs queued before it were admitted on the old code and
+ran in `app.slice` (on mmc-bot one held a slot for 20 minutes with agents'
+CPU pressure at 72%). A waiter that runs the installed file now checks that
+file's mtime and size every poll. If they change, it re-executes the installed
+gate with the same arguments before taking a slot. A run that is already
+executing is not moved.

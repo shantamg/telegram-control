@@ -49,6 +49,9 @@ class ClassifyTest(unittest.TestCase):
             "git -C repo worktree add ../wt -b feat": "disk",
             "git worktree list": None,
             "# run the suite\nnpm test": "heavy",
+            "python3 - <<'EOF'\nsubprocess.run(['systemd-run', 'x'])\nnpm test\nEOF": None,
+            "cat > f <<EOF\nnpx jest\nEOF\nnpm test": "heavy",
+            "cat >> notes.md <<'EOF'\nstarts `systemd-run --user --scope` after a probe\nEOF": None,
             "nice -n 10 npm test": "heavy",
             "env -u CI npx jest": "heavy",
             "flock -w 10 /tmp/heavy.lock pnpm build": "heavy",
@@ -152,6 +155,24 @@ class GateProcessTest(unittest.TestCase):
         self.assertIn("gate: waiting", waited.stderr)
         self.assertGreater(time.time() - started, 2)
         holder.wait()
+
+    def test_waiter_continues_on_a_gate_updated_while_it_waits(self):
+        home = Path(self.directory.name) / "home"
+        installed = home / ".local/share/herdr-tools/resource-gate.py"
+        installed.parent.mkdir(parents=True)
+        installed.write_text(GATE.read_text())
+        env = {**self.env, "HOME": str(home)}
+        holder = subprocess.Popen([sys.executable, str(installed), "run", "--name", "holder", "--", "sleep", "8"],
+                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        waiter = subprocess.Popen([sys.executable, str(installed), "run", "--wait", "--", "echo", "ran"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(2)
+        installed.write_text(GATE.read_text() + "\n# updated\n")
+        out, err = waiter.communicate(timeout=60)
+        holder.wait()
+        self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
+        self.assertIn("updated while waiting", err)
 
     def test_crashed_holder_lease_is_reclaimed(self):
         holder = self.hold_slot()
