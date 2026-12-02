@@ -5,6 +5,9 @@ for codex_binary in "$HOME/.local/share/herdr-tools/bin/codex" /opt/homebrew/bin
     [ -x "$codex_binary" ] && break
 done
 [ -x "$codex_binary" ] || { echo 'Codex CLI is missing.' >&2; exit 127; }
+# Re-approve hooks of allowlisted plugins (pstack) after they update, so no launch stops at "Hooks need review".
+plugin_trust="${XDG_DATA_HOME:-$HOME/.local/share}/telegram-control/app/deploy/codex-plugin-trust.py"
+[ ! -f "$plugin_trust" ] || /usr/bin/python3 "$plugin_trust" </dev/null || true
 if [ -n "${HC_TERMINAL_ID:-}" ]; then
     case "${1:-}" in
         --herdr-review)
