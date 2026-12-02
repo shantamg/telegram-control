@@ -20,6 +20,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -108,7 +109,7 @@ def snapshot() -> dict:
 
 
 def overloads(snap: dict, cfg: dict, pool: str) -> list[str]:
-    reasons = []
+    reasons = hold_reasons()
     if POOLS[pool]["cpu"]:
         if snap["cpu_pressure_pct"] is not None:
             if snap["cpu_pressure_pct"] >= cfg["cpu_pressure_pct"]:
@@ -168,6 +169,41 @@ def write_json(path: Path, data: dict) -> None:
     with os.fdopen(fd, "w") as stream:
         json.dump(data, stream)
     os.replace(staged, path)
+
+
+# runaway-watch writes this while the host is short of memory; not *.json, so leases() never reads it.
+HOLD = STATE / "hold.flag"
+MAX_HOLD_S = 3600
+
+
+def hold_reasons() -> list[str]:
+    """A current hold refuses every admission like an overload. Anything odd about it (expired, too long,
+    written for more than an hour, malformed, oversized, not a regular file, a symlink) fails open: the hold is
+    ignored."""
+    try:
+        fd = os.open(HOLD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return []
+            data = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        if len(data) > 4096:
+            return []
+        hold = json.loads(data)
+        until = hold["until"]
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or not -1e12 < until < 1e12:
+            return []
+        if float(until) - info.st_mtime > MAX_HOLD_S:
+            return []  # written for more than an hour: never let a far-future until turn on in its last hour
+        left = float(until) - time.time()
+        reason = str(hold.get("reason") or "host memory pressure")[:200]
+    except Exception:  # a broken hold must never break the gate
+        return []
+    if not 0 < left <= MAX_HOLD_S:
+        return []
+    return [f"hold set by runaway-watch: {reason} (lifts when pressure eases, at most {age(left)})"]
 
 
 def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:

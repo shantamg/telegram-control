@@ -2729,3 +2729,78 @@ A waiter touches its marker on every poll. Queue order skips any waiter whose
 marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
+
+## runaway-watch: memory and disk runaways (report-only)
+
+`deploy/runaway-watch.py` is a watchdog for the Linux bots, written after the
+2026-12-02 mmc-bot outage, in which a `gate job` Blender grew about 1.4 GB/h
+for seven hours until the kernel OOM-killed it at 9.7 GB, amid four heavy
+gate runs. It groups processes into units (a gate scope, or the tree below
+an agent's direct child) and attributes each unit to an owner: gate lease,
+then the process's own `HC_TERMINAL_ID`, then the nearest agent ancestor,
+else unowned. It fits each unit's size over 5, 10 and 60 minute windows and
+reports a steady leak (0.5 GB/h for 60 min, R² 0.9, at least 10% of RAM) to
+the owner. When the host is short of memory it escalates to the owner and the
+configured coordinator. It would stop a runaway only while the host is
+critical. When the host is under pressure but nothing is a runaway, it never
+kills; instead it holds gate admissions.
+
+Enforcement is two config switches, both off: `enforce_signals` (SIGTERM, then
+SIGKILL, to one memory-runaway process, through a verified pidfd) and
+`enforce_hold`. Disk pressure is only reported: it names the top writers as
+evidence, not proof, and sets the hold. With them off, it
+logs and `hc send`s what it WOULD do. It runs as a system unit with
+`User=ubuntu`, so systemd can give it `OOMScoreAdjust=-1000`, `Nice=-5` and
+realtime IO, but it has no more power than the agents it watches. Design,
+thresholds, install and undo: [runaway-watch.md](runaway-watch.md).
+
+The gate change is one reason in `overloads()`. While
+`~/.local/state/resource-gate/hold.flag` holds a future `until` no more than
+an hour away, every admission (heavy, narrow, job, spawn, and the hook's
+advice) is refused with the hold's reason. `gate run --wait` keeps waiting.
+The file is not `*.json`, so `leases()`, including an older installed gate,
+never reads it as a lease. The read is bounded to 4 KB, from a regular file
+opened without following symlinks, and fails open on any error. A hold whose
+`until` is more than an hour after the file's mtime is ignored.
+
+Three independent reviews shaped the current version.
+- The first found 9 high and 5 medium issues, each fixed with a regression
+  test written first. Examples: the SIGKILL after the grace period
+  re-verifies identity and protection; a stop target must explain the unit's
+  growth; a startup grace keeps test-run ramps from outranking a leak; argv
+  is redacted before joining; the config is read through one descriptor
+  opened without following symlinks.
+- After the second review, the scope was reduced rather than patched
+  further:
+  - disk pressure became report-only, which removed SIGSTOP and SIGCONT, the
+    pause records and their recovery, the postgres, libpq and unix-peer
+    guard, and the netlink parser;
+  - log tails were removed from messages, which now give the job log's path;
+  - per-process growth is keyed by unit as well as pid and start time;
+  - every state file goes through one bounded, non-blocking, no-follow
+    reader;
+  - a prior hold is no longer cleared at startup;
+  - the hold report states its real outcome;
+  - lease trust allows 1 s;
+  - C1 controls are stripped;
+  - the startup grace is 5 min.
+- The third review cut further:
+  - repeat-offender tracking is gone, and with it the watchdog's own state
+    files;
+  - unit reports no longer speak for the hold. The hold notification reports
+    set, would hold, FAILED, cleared or clear FAILED;
+  - the log path is given only for a job name that redaction leaves alone.
+
+  It also fixed:
+  - each signal now follows a fresh check of identity, protection (with a
+    fresh parent read) and unit membership;
+  - a declined SIGTERM gives way to the next candidate;
+  - an adopted hold must have a sane `until`;
+  - the gate bounds `until` by the file's mtime.
+
+Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
+3.9, against fake `/proc`, cgroup, PSI and meminfo trees. In the outage
+replay, the owner gets a NOTICE at 02:17:30. At 06:59:40 a WARN goes to the
+owner and coordinator, along with a WOULD-hold, when the last jest run pushes
+headroom under 5% of RAM. At 07:00:00 the watchdog would stop Blender (pid
+2001), and nothing else. It has not run on a bot.

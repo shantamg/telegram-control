@@ -349,6 +349,64 @@ class GateProcessTest(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())["hooks"]["PreToolUse"], [other])
             self.assertEqual(json.loads(path.read_text())["model"], "x")
 
+    def test_runaway_watch_hold_refuses_admission_until_it_lifts(self):
+        hold = Path(self.directory.name) / "state/resource-gate/hold.flag"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        hold.write_text(json.dumps({"reason": "memory 3% available", "until": time.time() + 600, "set_by": "runaway-watch"}))
+        refused = self.gate("run", "--", "true")
+        self.assertEqual(refused.returncode, gate.REFUSED)
+        self.assertIn("hold set by runaway-watch: memory 3% available", refused.stderr)
+        self.assertIn("hold set by runaway-watch", self.hook("npm test")["permissionDecisionReason"])
+        self.assertEqual(self.gate("check", "spawn").returncode, gate.REFUSED)
+        self.assertIn("hold set by runaway-watch", self.gate("status").stdout)
+        self.assertIsNone(self.hook("git worktree add ../wt"))  # only the disk limit gates worktrees
+        waiter = subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--", "echo", "ran"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(6)
+        self.assertIsNone(waiter.poll())  # waiters keep waiting through a hold
+        hold.unlink()
+        out, err = waiter.communicate(timeout=60)
+        self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
+        for stale in ({"until": time.time() - 1}, {"until": time.time() + 7200}, {"reason": "no until"}, ["x"]):
+            hold.write_text(json.dumps(stale))
+            self.assertEqual(self.gate("run", "--", "true").returncode, 0, stale)
+        hold.write_text("{not json")
+        self.assertEqual(self.gate("run", "--", "true").returncode, 0)
+
+    def test_a_hostile_hold_file_fails_open(self):
+        hold = Path(self.directory.name) / "state/resource-gate/hold.flag"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        cases = {
+            "400-digit until": '{"until": 1' + "0" * 400 + "}",
+            "negative huge": '{"until": -1' + "0" * 400 + "}",
+            "bool until": '{"until": true}',
+            "nan": '{"until": NaN}',
+            "oversized": json.dumps({"until": time.time() + 600, "reason": "x" * 100_000}),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                hold.write_text(text)
+                run = self.gate("run", "--", "true")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+        hold.unlink()
+        real = hold.with_name("elsewhere.txt")
+        real.write_text(json.dumps({"until": time.time() + 600, "reason": "via a link"}))
+        os.symlink(real, hold)
+        self.assertEqual(self.gate("run", "--", "true").returncode, 0)  # a symlink is not followed
+
+    def test_a_hold_written_for_more_than_an_hour_never_becomes_active(self):
+        """A far-future `until` would otherwise turn on in its last hour; `until` minus the file's mtime must be
+        at most an hour."""
+        hold = Path(self.directory.name) / "state/resource-gate/hold.flag"
+        hold.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        hold.write_text(json.dumps({"reason": "written long ago", "until": now + 600, "set_by": "runaway-watch"}))
+        os.utime(hold, (now - 9000, now - 9000))  # written 2.5 h ago for 2h40m
+        self.assertEqual(self.gate("run", "--", "true").returncode, 0)
+        os.utime(hold, (now - 60, now - 60))  # written a minute ago for 11 min
+        self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
+
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
         self.gate("off", "testing")
