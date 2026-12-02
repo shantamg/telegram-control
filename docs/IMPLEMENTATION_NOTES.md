@@ -2430,6 +2430,49 @@ provider fixtures to close and reopen both kinds of terminal, restore a whole
 tab or one split pane, retain live and closed parents, check the saved provider
 configuration, and retry without spawning a duplicate.
 
+### Resuming under a parent on another machine
+
+A core can attach a new terminal only to its own terminals or to ones on
+machines it reaches. A Codex child that the Mac started on mmc-bot records its
+parent as `mac/t33` there, and mmc-bot cannot reach `mac`, so passing that
+parent to `terminal.run` failed with `unknown machine "mac"`. For a qualified
+address, `herdr-resume` now asks the remote host to plan the resume with
+`--defer-foreign-parent`. When the live parent sits on another machine the
+remote returns the run instead of starting it. The caller starts it with
+`on=<machine>` and its own parent address when its local terminal is live and
+has the same `created_ms` the remote saw, so the child is attached and can
+report back as before. Otherwise the remote resumes with `no_parent`. Both
+paths keep `agent.parent` and fall back cleanly against an older remote
+release. Tests cover the planned hand-off, the identity check and both
+fallbacks with a stubbed core.
+
+## Herdr launches use the workspace account
+
+Herdr launches now honor `.ai-account.local` the way `ai-accounts run` does.
+The installed Codex wrapper and a new `herdr-account` launcher pass through
+`herdr_accounts.bound_launch`, which resolves the binding from the launch
+directory, or Codex's `-C`, then sets the profile's `CLAUDE_CONFIG_DIR` or
+`CODEX_HOME`. It clears the inherited provider credentials and adds Codex's
+file credential store option after any `--herdr-review` or `--herdr-writer`
+role flag. A null profile directory means the CLI default. Unbound directories
+and hosts without profiles, such as the bots, launch as before, and a broken
+binding refuses the launch with the ai-accounts error. Templates run on the
+target host, so `herdr-spawn`, including `--on`, gets the same behavior. `install`
+prefixes the host's own `claude.md` template command with `herdr-account
+claude`, once, and saves the original as `claude.md.before-herdr-account`.
+The history recorder then reads the provider home from the process and records
+`agent.config_dir`.
+
+A resumed conversation must reopen in the home it was recorded in, not in the
+directory's current binding. `herdr-resume` passes `HERDR_AGENT_HOME` with the
+recorded directory, or empty for the CLI default when no directory was
+recorded, and the Codex wrapper applies it instead of the binding and removes
+it from the agent's environment. Claude resumes start the CLI directly with
+the recorded `CLAUDE_CONFIG_DIR`. Tests cover bound, unbound, null, pinned,
+`-C` and broken bindings, the template rewrite and the resume environment.
+Checked by hand in the HFS-bound scheduler4 and plate-capture checkouts and an
+unbound directory.
+
 ## Herdr photo delivery
 
 The `herdr-telegram photo` command reads a local PNG or JPEG up to 10 MB.

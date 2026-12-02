@@ -32,6 +32,13 @@ git submodule update --remote vendor/ai-accounts
 Commit the new submodule pointer, then queue a restart with
 `./telegram_control.py request-restart`.
 
+## Use the binding in Herdr
+
+Claude and Codex sessions started from Herdr templates, `herdr-spawn` and
+`herdr-resume` use the same binding without a picker. A resumed session reopens
+in the profile it was first started with. Unbound directories start with each
+CLI's default sign-in.
+
 ## Use the binding in Telegram
 
 Bind the Telegram group to its workspace as usual. A managed topic uses its
