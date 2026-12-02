@@ -1,3 +1,4 @@
+import ast
 import base64
 import contextlib
 import hashlib
@@ -148,7 +149,7 @@ class Harness:
         self.host.add(500, 400, "herdr-core", ["herdr-core", "serve"], rss=0.2 * GB)
 
     def build(self):
-        return rw.Observer(self.cfg, self.host.fs, self.emit, gate_state=self.gate_state, pid=99999)
+        return rw.Observer(self.cfg, self.host.fs, self.emit, gate_state=self.gate_state, pid=99999, history=2000)
 
     def emit(self, record):
         out = io.StringIO()
@@ -235,6 +236,9 @@ class RedactionTest(unittest.TestCase):
         "docker run -p 8080:80 nginx",
         "curl --user-agent probe https://x",
         "echo done | tee log.txt",
+        "rsync --bypass x y",
+        "ffmpeg -i in.mp4 --passthrough out.mp4",
+        "htpasswd -D /etc/nginx/htpasswd alice",
     ]
 
     def test_secrets_are_redacted(self):
@@ -266,6 +270,15 @@ class RedactionTest(unittest.TestCase):
             f"mysql -uroot -p{PW} app",
             f"echo {PW} | sudo -S apt-get update",
             f"printf '%s\\n' {PW} | sudo --stdin true",
+            f"htpasswd -b /etc/nginx/htpasswd alice {PW}",
+            f"htpasswd -nbB alice {PW}",
+            f"twine upload -u __token__ -p {PW} dist/*",
+            f"twine upload --password={PW} dist/*",
+            f"lftp -u alice,{PW} sftp://files.example",
+            f"smbclient //srv/share -U alice%{PW}",
+            f"smbclient //srv/share --user=alice%{PW}",
+            f"node migrate.js --db-pass {PW}",
+            f"tool --pass={PW} run",
         ]
         for command in commands:
             # A pipe exists only inside a shell string, so `echo x | sudo -S` is checked there alone.
@@ -275,6 +288,12 @@ class RedactionTest(unittest.TestCase):
                     out = rw.redact_argv(argv)
                     self.assertNotIn(PW, out)
                     self.assertIn("[REDACTED]", out)
+
+    def test_the_user_is_kept_where_a_tool_takes_user_and_password_together(self):
+        self.assertEqual(rw.redact_argv(["lftp", "-u", f"alice,{PW}", "host"]), "lftp -u alice,[REDACTED] host")
+        self.assertEqual(rw.redact_argv(["smbclient", "//s/x", "-U", f"alice%{PW}"]), "smbclient //s/x -U alice%[REDACTED]")
+        self.assertEqual(rw.redact_argv(["curl", "-u", f"alice:{PW}", "https://x"]), "curl -u alice:[REDACTED] https://x")
+        self.assertEqual(rw.redact_argv(["htpasswd", "-b", "f", "alice", PW]), "htpasswd -b f alice [REDACTED]")
 
     def test_argv_values_with_spaces_are_redacted_before_joining(self):
         for argv, secret in ((["curl", "--password", "two words here"], "words here"),
@@ -767,7 +786,27 @@ class DiskTest(unittest.TestCase):
         self.assertIn("evidence, not proof", event["writers_note"])
         self.assertIn("/dev/shm/ (deleted files) (1)", event["open_directories"])
         self.assertIn(str(h.host.disk / "out") + "/ (1)", event["open_directories"])
-        self.assertEqual(event["owner"], "t1")
+        self.assertEqual(event["writers"][0]["owner"], "t1")
+
+    def test_one_disk_event_per_level_per_episode_listing_writers_from_every_unit(self):
+        h, before = disk_writer(self)
+        h.agent(1100, "t2")
+        h.host.add(1105, 1100, "bash", ["/bin/bash", "-c", "node logs.js"])
+        h.host.add(1106, 1105, "node", ["node", "logs.js"], rss=0.1 * GB)
+
+        def both(t):
+            before(t)
+            h.host.set(1106, wbytes=int((t - T0) * 20 * 2 ** 20))
+        h.host.disk_free = 2 * GB
+        h.run(T0, T0 + 3 * 3600, before=both)
+        events = h.events("disk-critical")
+        self.assertEqual(len(events), 1)  # three hours of one episode: one event, not one per unit or per 30 min
+        self.assertEqual([(w["pid"], w["owner"]) for w in events[0]["writers"]], [(1006, "t1"), (1106, "t2")])
+        h.host.disk_free = 40 * GB  # the episode ends
+        h.run(T0 + 3 * 3600, T0 + 3 * 3600 + 120, before=both)
+        h.host.disk_free = 2 * GB  # and a new one starts
+        h.run(T0 + 3 * 3600 + 120, T0 + 3 * 3600 + 240, before=both)
+        self.assertEqual(len(h.events("disk-critical")), 2)
 
     def test_a_filling_disk_is_assessed_only_when_the_table_changes(self):
         h, before = disk_writer(self)
@@ -795,15 +834,36 @@ class RateLimitTest(unittest.TestCase):
         self.assertTrue(wd.report(T0 + 10, "warn", "u2", lambda: {}))     # another unit
         self.assertTrue(wd.report(T0 + 1800, "warn", "u1", lambda: {}))
 
-    def test_the_host_logs_at_most_max_events_per_hour_and_counts_what_it_held_back(self):
+    def test_the_host_logs_at_most_max_events_per_hour_and_counts_what_it_held_back_by_kind(self):
         h = Harness(self, {"max_events_per_hour": 5})
         wd = h.wd
         logged = [wd.report(T0 + i, "warn", f"u{i}", lambda: {}) for i in range(12)]
-        self.assertEqual(logged, [True] * 5 + [False] * 7)
+        logged += [wd.report(T0 + 20, "notice", "u0", lambda: {}), wd.report(T0 + 21, "disk-warn", "disk", lambda: {})]
+        logged.append(wd.report(T0 + 22, "warn", "u11", lambda: {}))  # the same one again counts once
+        self.assertEqual(logged, [True] * 5 + [False] * 10)
         self.assertEqual(len(h.lines), 5)
         self.assertTrue(wd.report(T0 + 3600.5, "warn", "u99", lambda: {}))
-        self.assertEqual(json.loads(h.lines[-1])["suppressed_events"], 7)
+        self.assertEqual(json.loads(h.lines[-1])["suppressed_events"], {"disk-warn": 1, "notice": 1, "warn": 7})
         self.assertNotIn("suppressed_events", json.loads(h.lines[0]))
+
+    def test_would_stop_and_host_critical_are_never_held_back(self):
+        h = Harness(self, {"max_events_per_hour": 2})
+        wd = h.wd
+        for i in range(2):
+            self.assertTrue(wd.report(T0 + i, "warn", f"u{i}", lambda: {}))
+        self.assertFalse(wd.report(T0 + 2, "warn", "u2", lambda: {}))
+        self.assertTrue(wd.report(T0 + 3, "host-critical", "host", lambda: {}))
+        for i in range(5):
+            self.assertTrue(wd.report(T0 + 4, "would-stop", f"u{i}", lambda: {}))
+        self.assertEqual(json.loads(h.lines[2])["suppressed_events"], {"warn": 1})
+        self.assertFalse(wd.report(T0 + 5, "warn", "u3", lambda: {}))  # they do not use up the cap either way
+
+    def test_a_failed_build_records_nothing_as_sent(self):
+        h = Harness(self, {"max_events_per_hour": 1})
+        with self.assertRaises(ZeroDivisionError):
+            h.wd.report(T0, "warn", "u1", lambda: 1 / 0)
+        self.assertEqual((h.wd.sent, len(h.wd.recent), h.lines), ({}, 0, []))
+        self.assertTrue(h.wd.report(T0 + 1, "warn", "u1", lambda: {}))
 
     def test_a_runaway_hour_stays_within_the_caps(self):
         h, before = runaway(self)
@@ -819,6 +879,54 @@ class RateLimitTest(unittest.TestCase):
 
 
 class OutputTest(unittest.TestCase):
+    def test_production_keeps_no_event_history(self):
+        observer = rw.make_observer(dict(rw.DEFAULTS))
+        self.assertEqual(observer.events.maxlen, 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            observer.host = SimpleNamespace()
+            observer.report(T0, "warn", "u1", lambda: {})
+        self.assertEqual(len(observer.events), 0)
+        self.assertEqual(json.loads(out.getvalue())["event"], "warn")
+
+    def test_the_worst_case_line_is_under_16_kb(self):
+        """Every string an agent controls at its longest, in characters that JSON escapes to six bytes each."""
+        wide = " ".join(["\u00fc" * 250] * 20)
+        cmd = ["blender"] + [wide] * 40
+        h, before = runaway(self, cmd=tuple(cmd))
+        for i in range(12):  # a full unit table of long commands
+            h.host.add(5000 + i, 500, "node", ["node"] + [wide] * 40, rss=(0.5 + i / 10) * GB,
+                       env={"HC_TERMINAL_ID": "t5"})
+        for pid in (2001, 5000):
+            for fd in range(10, 16):
+                os.symlink("/" + "/".join(["\u00e9" * 60] * 6) + f"/{fd}", h.host.proc / str(pid) / "fd" / str(fd))
+            h.host.set(pid, wbytes=0)
+
+        def worst(t):
+            before(t)
+            for pid in (2001, 5000):
+                h.host.set(pid, wbytes=int((t - T0) * 40 * 2 ** 20))
+            h.host.disk_free = 2 * GB
+        h.run(T0, T0 + 3600, before=worst)
+        kinds = {json.loads(line)["event"] for line in h.lines}
+        self.assertTrue({"would-stop", "host-critical", "disk-critical", "warn"} <= kinds, kinds)
+        longest = max(len(line.encode()) for line in h.lines)
+        print(f"\nlongest line {longest} bytes over {len(h.lines)} lines")
+        self.assertLess(longest, 16 * 1024)
+        for line in h.lines:
+            for row in json.loads(line).get("units", []):
+                self.assertLessEqual(len(row["command"]), rw.TABLE_COMMAND_CHARS + 5)
+
+    def test_any_record_is_cut_to_the_line_limit(self):
+        huge = {"t": T0, "event": "warn", "host": "h", "unit": "\u00fc" * 5000,
+                **{f"f{i}": ["\u00e9" * 5000] * 50 for i in range(50)}}
+        line = rw.render(huge)
+        self.assertLessEqual(len(line.encode()), rw.LINE_MAX_BYTES)
+        self.assertTrue(json.loads(line)["clipped"])
+        self.assertEqual(json.loads(line)["event"], "warn")
+        small = {"t": T0, "event": "warn", "command": "node x.js"}
+        self.assertEqual(json.loads(rw.render(small)), small)
+
     def test_each_event_is_one_json_line(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -918,15 +1026,75 @@ class ConfigTest(unittest.TestCase):
 class ObserveOnlyTest(unittest.TestCase):
     """The source can only observe: nothing in it can signal, start a process, message or write a file."""
 
-    def test_the_source_has_no_way_to_act(self):
-        source = SOURCE.read_text()
-        for word in ("subprocess", "os.kill", "pidfd", "send_signal", "hold.flag", "mkstemp", "os.replace",
-                     ".unlink(", "killpg", "os.system", "os.exec", "os.spawn", "os.fork", "popen", "Popen",
-                     ".write_text(", ".write_bytes(", "os.write(", "rename", "XDG_RUNTIME_DIR"):
-            with self.subTest(word=word):
-                self.assertFalse(word in source, word)
-        self.assertNotRegex(source, r"open\([^)]*['\"][wax]b?\+?['\"]")
-        self.assertNotRegex(source, r"O_(WRONLY|RDWR|CREAT|TRUNC|APPEND)")
+    IMPORTS = {"argparse", "collections", "fnmatch", "gc", "json", "math", "os", "re", "signal", "socket", "stat",
+               "sys", "time", "pathlib"}
+    OS = {"environ", "getuid", "getpid", "open", "read", "close", "fstat", "listdir", "readlink", "statvfs",
+          "sysconf", "path", "O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"}
+    OS_PATH = {"basename", "dirname"}
+    OPEN_FLAGS = {"O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"}
+    SOCKET = {"gethostname", "socket", "AF_UNIX", "SOCK_DGRAM"}  # and .sendto on the notify socket
+    SIGNAL = {"signal", "SIGTERM", "SIGINT"}
+    # Methods that write, delete, connect or start something, on whatever object.
+    NEVER = {"write_text", "write_bytes", "unlink", "rename", "replace", "mkdir", "rmdir", "touch", "chmod", "chown",
+             "symlink_to", "hardlink_to", "truncate", "bind", "listen", "accept", "connect", "connect_ex", "send",
+             "sendall", "sendmsg", "sendfile", "kill", "killpg", "system", "popen", "fork", "spawn", "write"}
+
+    def tree(self):
+        return ast.parse(SOURCE.read_text())
+
+    def test_imports_are_exactly_the_read_only_set(self):
+        imported = set()
+        for node in ast.walk(self.tree()):
+            if isinstance(node, ast.Import):
+                imported |= {alias.name for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+                imported.add(node.module)
+        self.assertEqual(imported, self.IMPORTS)
+
+    def test_os_socket_and_signal_are_used_only_through_an_allow_list(self):
+        for node in ast.walk(self.tree()):
+            if not isinstance(node, ast.Attribute):
+                continue
+            self.assertNotIn(node.attr, self.NEVER, ast.dump(node)[:200])
+            base = node.value
+            if isinstance(base, ast.Name):
+                allowed = {"os": self.OS, "socket": self.SOCKET, "signal": self.SIGNAL}.get(base.id)
+                if allowed is not None:
+                    self.assertIn(node.attr, allowed, f"{base.id}.{node.attr}")
+            elif isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name) and base.value.id == "os":
+                allowed = {"path": self.OS_PATH, "environ": {"get"}}[base.attr]
+                self.assertIn(node.attr, allowed, f"os.{base.attr}.{node.attr}")
+            elif node.attr == "open":
+                self.fail(f"{ast.dump(base)[:80]}.open: only os.open and the builtin open are allowed")
+
+    def test_files_are_opened_read_only(self):
+        calls = [n for n in ast.walk(self.tree()) if isinstance(n, ast.Call)]
+        builtin_open = [c for c in calls if isinstance(c.func, ast.Name) and c.func.id == "open"]
+        self.assertTrue(builtin_open)
+        for call in builtin_open:
+            self.assertEqual(len(call.args), 2)
+            self.assertEqual(call.keywords, [])
+            self.assertIsInstance(call.args[1], ast.Constant)
+            self.assertEqual(call.args[1].value, "rb")
+        os_open = [c for c in calls if isinstance(c.func, ast.Attribute) and c.func.attr == "open"
+                   and isinstance(c.func.value, ast.Name) and c.func.value.id == "os"]
+        self.assertEqual(len(os_open), 2)
+        for call in os_open:
+            flags = call.args[1]
+            for node in ast.walk(flags):
+                self.assertIsInstance(node, (ast.BinOp, ast.BitOr, ast.Attribute, ast.Name, ast.Load))
+            self.assertEqual({n.attr for n in ast.walk(flags) if isinstance(n, ast.Attribute)}, self.OPEN_FLAGS)
+
+    def test_no_dynamic_access_or_code_execution(self):
+        for node in ast.walk(self.tree()):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                self.assertNotIn(node.func.id, {"exec", "eval", "compile", "__import__", "globals", "vars", "breakpoint"})
+                if node.func.id in {"getattr", "hasattr", "setattr", "delattr"} and node.args:
+                    target = node.args[0]
+                    self.assertFalse(isinstance(target, ast.Name) and target.id in {"os", "signal", "socket", "sys"},
+                                     f"{node.func.id}({target.id}, ...)")
+            if isinstance(node, ast.Name):
+                self.assertNotIn(node.id, {"__builtins__", "importlib"})
 
     def test_hc_appears_only_as_a_process_name_to_recognise(self):
         """`hc` is a manager that cuts process trees into units and a name never to target; it is never run."""
@@ -947,6 +1115,8 @@ class ObserveOnlyTest(unittest.TestCase):
         self.assertTrue(settings["ExecStart"].startswith("/usr/bin/python3 -I "), settings["ExecStart"])
         self.assertEqual(settings["LimitCORE"], "0")
         self.assertEqual(settings["MemoryMax"], "256M")
+        self.assertEqual(settings["MemoryHigh"], "192M")
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", text)
         for gone in ("MemoryMin", "CPUWeight", "IOSchedulingClass", "IOSchedulingPriority"):
             self.assertNotIn(gone, settings)
         self.assertNotIn("XDG_RUNTIME_DIR", text)

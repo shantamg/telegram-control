@@ -2753,22 +2753,26 @@ hosts show what it would have done.
 
 Logging is capped twice: the same event for the same unit at most once per
 30 minutes, and at most 60 events an hour across the host, with the next
-logged event counting what was dropped. Command lines are clipped (256
+logged event counting what was dropped by kind. `would-stop` and
+`host-critical` are never held back. Low disk is one host episode, logged
+once per level with the writers from every unit inside. Every line is
+bounded to 15 KB, well under journald's 48 KB `LineMax`. Command lines are clipped (256
 characters per argument, 4 KB in all, cut back to a space) before redaction,
 which bounds its cost; the redaction now also covers secrets given to curl,
 sshpass, docker login, redis-cli, openssl, mysql and `sudo -S` inside shell
-strings. Every would-stop candidate is logged with its rank, not just the
+strings (and htpasswd, twine, lftp, smbclient and `--pass` flags). Every would-stop candidate is logged with its rank, not just the
 first. Tree units are sized by summed RSS, with the shared-page caveat in
 each event, because reading PSS from `smaps_rollup` every 30 s is not cheap on
 a thrashing host.
 
 The service is a system unit run as the agents' user, started with
-`python3 -I`, `MemoryMax=256M` and `LimitCORE=0`; `OOMScoreAdjust` and `Nice`
+`python3 -I`, `MemoryHigh=192M`, `MemoryMax=256M` and `LimitCORE=0`; `OOMScoreAdjust` and `Nice`
 stay because it starts no children. How to read the log, install and undo:
 [runaway-watch.md](runaway-watch.md).
 
 Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
 3.9: fake `/proc` and cgroup trees through the real parsers, the outage
 replay (notice 02:17:30, warn 06:59:40, would-stop 07:00:00, 14 log lines in
-seven hours), the caps, redaction timing and a source scan for anything that
-could act. Not yet run on a bot.
+seven hours), the caps, redaction timing, the worst-case line length, and an
+allow-list over the module's syntax tree (imports, `os`, `socket` and
+`signal` names, read-only opens) so nothing in it can act. Not yet run on a bot.

@@ -93,7 +93,7 @@ holds.
 | `warn` | a growing unit, and projected exhaustion < 30 min or the host at warn or critical |
 | `would-stop` | a runaway while the host is critical. Every such unit gets one, ranked by evidence: steady leak, then sustained, then fast growth, then slope (`rank` of `of`) |
 | `host-warn`, `host-critical` | the host level, its reasons and the ten largest units |
-| `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB) |
+| `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB). One event per level per low-disk episode for the whole host, listing the top writers from every unit |
 | `scan-skipped` | memory PSI `full avg10` >= 20%: the full scan is skipped and the cached unit table used for up to 5 min |
 | `tick-failed` | an exception in one tick (the observer carries on) |
 | `started` | at startup, with any config problems |
@@ -108,21 +108,33 @@ threads and the protected names (`sshd`, `tailscaled`, `systemd*`,
 the observer, and the config's `protected` patterns) are never named. When
 nothing qualifies, `no_target` says why.
 
-Disk events list the top writers by `/proc/<pid>/io` `write_bytes` rate (at
-least 2 MB/s, up to three) and their open directories, including
-deleted-but-open files such as Chrome's `/dev/shm`. `write_bytes` counts
+Disk is a host episode: it starts at the first disk notice, warn or critical
+and ends when free space is out of all three. Each level is logged once per
+episode. The event lists the top writers by `/proc/<pid>/io` `write_bytes`
+rate (at least 2 MB/s, up to three, from any unit), with each writer's unit
+and owner, and the top writer's open directories, including deleted-but-open
+files such as Chrome's `/dev/shm`. `write_bytes` counts
 writes to every filesystem, so this is evidence, not proof, and the event
 says so.
 
 ## How often it logs
 
 - The same event for the same unit (or the host) at most once every
-  `event_repeat_min` (30 min).
-- At most `max_events_per_hour` (60) events in any hour, across the host.
-  Events over the cap are dropped. The next event that is logged carries
-  `suppressed_events`, the number of distinct events held back.
+  `event_repeat_min` (30 min). Disk levels are once per episode, as above.
+- At most `max_events_per_hour` (60) events in any hour, across the host,
+  except `would-stop` and `host-critical`, which are never held back (and do
+  not count toward the cap). Events over the cap are dropped. The next event
+  that is logged carries `suppressed_events`: for each event kind, the
+  number of distinct events held back.
 - An event's fields (command lines, cwd, open files) are read and redacted
-  only when the event is actually logged.
+  only when the event is actually logged. If building them fails, nothing
+  is recorded as sent, so the event is tried again.
+- Every line is at most 15 KB, well under journald's 48 KB `LineMax`, so a
+  record is never split. The unit table in a host event clips each command
+  to 300 characters, and so are open-directory names. A record that would
+  still be longer has its strings clipped (and says `"clipped": true`).
+- The program keeps no history of what it logged beyond the dedup times;
+  the event list exists only when tests ask for one.
 
 The outage replay below produces 14 lines in seven hours.
 
@@ -148,8 +160,12 @@ its log and its `journalctl` command.
   - secrets given to well-known tools, as separate arguments or inside a
     `bash -c` string: `curl -u user:pw` (and `--user`, `-U`,
     `--proxy-user`), `sshpass -p`, `docker login -p`/`--password`,
-    `redis-cli -a`, `openssl … pass:…` and `-k`, `mysql -pPW`, and
-    `echo PW | sudo -S` (or `printf … | sudo --stdin`);
+    `redis-cli -a`, `openssl … pass:…` and `-k`, `mysql -pPW`,
+    `echo PW | sudo -S` (or `printf … | sudo --stdin`), `htpasswd -b`,
+    `twine -p`/`--password`, `lftp -u user,pw`, `smbclient -U user%pw`, and
+    flags named `--pass` or ending in `-pass`/`_pass` (`--db-pass`, not
+    `--bypass` or `--passthrough`). Where a tool takes `user:pw`,
+    `user,pw` or `user%pw`, the user is kept;
   - Bearer and Basic credentials, and `user:pass@` (or `:pass@`) in URLs;
   - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens, and JWTs;
   - hex strings of 32 or more characters, mixed-case base64 strings of 32 or
@@ -174,13 +190,30 @@ entries; other users' processes are visible but never named as targets.
   before it switches user, so the observer outlives the pressure it reports.
   They are safe here only because it starts no child process that could
   inherit them; the tests check the source cannot start one.
-- `MemoryMax=256M` bounds the observer itself, and `LimitCORE=0` means a
-  crash never writes a core dump of memory that held command lines.
+- `MemoryHigh=192M` and `MemoryMax=256M` bound the observer itself
+  (reclaim, then the OOM kill), and `LimitCORE=0` means a crash never writes
+  a core dump of memory that held command lines.
 - `Type=notify` with `WatchdogSec=60`: it reports ready and pings the
   watchdog over the notify socket (stdlib `socket`), so a hung tick restarts
   it.
 - No listener, `NoNewPrivileges`, `ProtectSystem=full` and related
   hardening. It needs no `XDG_RUNTIME_DIR` and no user session.
+
+**Hardening to try on the bot during install.** These are not in the unit
+yet because none has been tried on a bot. Add them one at a time in a
+drop-in (`sudo systemctl edit runaway-watch@ubuntu`), restart, and check
+that `started` and later events still appear:
+
+- `ProtectSystem=strict` (the observer writes nothing);
+- `PrivateNetwork=yes` (it needs no network; the notify socket is a Unix
+  socket, which this still allows);
+- `SystemCallFilter=@system-service` with `SystemCallErrorNumber=EPERM`;
+- `ProtectHome=read-only` (it reads lease files under the user's home);
+- `RestrictAddressFamilies=AF_UNIX`, `MemoryDenyWriteExecute=yes`,
+  `CapabilityBoundingSet=` (empty).
+
+If `once` or the unit stops seeing other processes' `/proc` entries, the
+setting that did it is too strict for this observer.
 
 The code and config are root-owned (`/usr/local/lib/runaway-watch/`,
 `/etc/runaway-watch/config.json`). The config is opened once without
@@ -202,6 +235,22 @@ sudo -u ubuntu /usr/bin/python3 -I /usr/local/lib/runaway-watch/runaway-watch.py
 sudo systemctl daemon-reload
 sudo systemctl enable --now runaway-watch@ubuntu.service
 ```
+
+Check, in the `once` output, that no unit is rooted at the `hc` holder or
+core. `hc` is a boundary that cuts process trees into units. If the real
+process is not recognised as `hc` (it is matched on the command name, and
+on the script name when an interpreter runs it), every agent session it
+started is lumped into one unit headed by it:
+
+```sh
+sudo -u ubuntu /usr/bin/python3 -I /usr/local/lib/runaway-watch/runaway-watch.py once \
+  | jq -c 'select(.event == "unit") | {pid, processes, command}'
+ps -o pid,args -p "$(pgrep -d, -f '(^|/)hc( |$)')"     # the hc processes, to compare against
+```
+
+No row should have an `hc` pid, or a command that is the `hc` core, with
+more than a handful of `processes`. If one does, add its name to the
+`MANAGERS` list in the code before relying on the attribution.
 
 ## Reading its log
 
@@ -248,13 +297,24 @@ goes through the real stdout logger. It covers:
   explain the growth, the startup grace (first fast-path target 570 s after
   a unit appears) and a startup ramp never outranking a leak;
 - disk events with the writers in order;
-- the per-unit and per-hour caps, and fields built only for logged events;
+- the per-unit and per-hour caps, `would-stop` and `host-critical` never
+  capped, suppressed counts by kind, disk episodes, a failed build recording
+  nothing, and fields built only for logged events;
+- the worst-case line (every agent-controlled string at its longest, in
+  characters JSON escapes to six bytes) under 16 KB;
 - redaction, including the tools above, and a 128 KB argument (several
   pathological shapes) costing under 50 ms;
-- config validation, the unit file's settings, and a source scan: the
-  module contains no `subprocess`, `os.kill`, `pidfd`, `send_signal`,
-  `hold.flag`, `mkstemp`, `os.replace`, `.unlink(`, file writes or write
-  flags, and `hc` only as a process name to recognise;
+- config validation and the unit file's settings;
+- an allow-list over the module's syntax tree: exactly the imports
+  `argparse`, `collections`, `fnmatch`, `gc`, `json`, `math`, `os`, `re`,
+  `signal`, `socket`, `stat`, `sys`, `time` and `pathlib`; `os` only
+  through a read-only set of names; builtin `open` only with a literal
+  `"rb"`; `os.open` only with `O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`;
+  `socket` only `gethostname`, `socket` (a Unix datagram socket) and
+  `sendto`; `signal` only `signal`, `SIGTERM` and `SIGINT`; no method that
+  writes, deletes, connects or starts a process; no `getattr` on `os`,
+  `signal` or `socket`; no `exec`, `eval` or `__import__`. `hc` appears
+  only as a process name to recognise;
 - no token-shaped literal in the test file (fixtures are built at runtime).
 
 **Outage replay** (`OutageReplayTest`, revision R1). The trace runs from

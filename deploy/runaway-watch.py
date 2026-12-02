@@ -42,12 +42,16 @@ SHELLS = {"bash", "sh", "zsh", "dash", "fish"}
 INTERPRETERS = re.compile(r"(python\d?(\.\d+)?|node|bun|deno|ruby|perl)$")
 NOTICE, WARN, STOP = 1, 2, 3
 INF = float("inf")
-CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+CLK_TCK = os.sysconf("SC_CLK_TCK")
 CONFIG_MAX_BYTES = 64 * 1024
 LEASE_MAX_BYTES = 16 * 1024
 ARG_MAX_CHARS = 256      # each argument is cut to this before redaction
 ARGV_MAX_CHARS = 4096    # and the whole command line to this
 TEXT_MAX_CHARS = 4096    # any other text is cut to this before redaction
+TABLE_COMMAND_CHARS = 300  # a command in a host event's unit table
+LINE_MAX_BYTES = 15 * 1024  # one log line, well under journald's LineMax (48K)
+# Never held back by max_events_per_hour: the events an operator most needs.
+UNCAPPED = {"would-stop", "host-critical"}
 
 # ---------------------------------------------------------------- config
 
@@ -131,7 +135,7 @@ def load_config(path: Path) -> tuple[dict, list[str]]:
     One descriptor, opened without following a symlink, is checked (regular file, owner, mode, size) and then
     read, so the file checked is the file parsed."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return dict(DEFAULTS), []
     except OSError as exc:
@@ -169,7 +173,7 @@ def read_state_json(path: Path, limit: int):
     """JSON from at most `limit` bytes of a regular file, opened without following a symlink or blocking (a FIFO
     or device is refused, not waited on). None for anything else: missing, oversized, odd or malformed."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return None
     try:
@@ -212,6 +216,12 @@ REDACTIONS = [
     (re.compile(rf"(\bsshpass\b{UPTO}\s-p\s*){VALUE}"), r"\1[REDACTED]"),
     (re.compile(rf"(\bdocker\s+login\b{UPTO}\s(?:-p|--password)(?:\s+|=)){VALUE}"), r"\1[REDACTED]"),
     (re.compile(rf"(\bredis-cli\b{UPTO}\s(?:-a|--pass)(?:\s+|=)){VALUE}"), r"\1[REDACTED]"),
+    (re.compile(rf"(\btwine\b{UPTO}\s(?:-p\s*|--password(?:\s+|=))){VALUE}"), r"\1[REDACTED]"),
+    (re.compile(rf"(\blftp\b{UPTO}\s-u\s+[^\s,]*,){VALUE}"), r"\1[REDACTED]"),  # lftp -u user,PW
+    (re.compile(rf"(\bsmbclient\b{UPTO}\s(?:-U\s*|--user(?:\s+|=))[^\s%]*%){VALUE}"), r"\1[REDACTED]"),  # -U user%PW
+    # htpasswd -b (batch) takes the password as its last argument.
+    (re.compile(rf"(\bhtpasswd\b{UPTO}\s-[A-Za-z]*b[A-Za-z]*\s[^\n;&|]*\s){VALUE}(?=\s*(?:$|[\n;&|]))"), r"\1[REDACTED]"),
+    (re.compile(rf"((?<![\w-])--?(?:[\w.]+[-_])?pass)(?![\w-])(=|\s+){VALUE}"), r"\1\2[REDACTED]"),  # --pass, --db-pass
     (re.compile(rf"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b{UPTO}\s-p)(?=[^\s]){VALUE}"), r"\1[REDACTED]"),
     (re.compile(rf"\b(echo|printf)\b[^|\n;&]*(\|\s*sudo\b{UPTO}\s(?:-S|--stdin)\b)"), r"\1 [REDACTED] \2"),
     (re.compile(rf"\bpass:{VALUE}"), "pass:[REDACTED]"),  # openssl -pass/-passin/-passout pass:SECRET
@@ -229,7 +239,13 @@ SECRET_OPTIONS = {
     "redis-cli": {"-a", "--pass"},
     "openssl": {"-pass", "-passin", "-passout", "-k"},
     "docker": {"-p", "--password"},  # only for `docker login`
+    "twine": {"-p", "--password"},
+    "lftp": {"-u"},
+    "smbclient": {"-U", "--user"},
 }
+# For these, the option's value is user<sep>password: the user is kept.
+USER_SEPARATOR = {"curl": ":", "lftp": ",", "smbclient": "%"}
+PASS_FLAG = re.compile(r"--?(?:[\w.]+[-_])?pass")  # --pass, --db-pass (not --bypass or --passthrough)
 PASSWORD_ATTACHED = {"mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump"}  # -pSECRET only
 LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # candidates; _long_secret decides
 HEX = re.compile(r"[0-9a-fA-F]{32,}")
@@ -308,11 +324,20 @@ def redact_argv(argv) -> str:
     if program == "docker" and "login" not in argv[1:3]:
         options = set()  # docker run -p is a port
     short = [opt for opt in options if len(opt) == 2]
+    separator = USER_SEPARATOR.get(program)
+    batch_password = None  # htpasswd -b: the password is the last positional argument
+    if program == "htpasswd" and any(re.fullmatch(r"-[A-Za-z]*b[A-Za-z]*", arg) for arg in argv[1:]):
+        positional = [i for i, arg in enumerate(argv) if i and not arg.startswith("-")]
+        batch_password = positional[-1] if positional else None
     out, hide_next = [], False
-    for arg in argv:
+    for index, arg in enumerate(argv):
         if hide_next:
-            out.append("[REDACTED]")
+            user, sep, _ = arg.partition(separator) if separator else ("", "", "")
+            out.append(f"{user}{sep}[REDACTED]" if sep else "[REDACTED]")
             hide_next = False
+            continue
+        if index == batch_password:
+            out.append("[REDACTED]")
             continue
         name, eq, _ = arg.partition("=")
         if arg in options:
@@ -324,7 +349,7 @@ def redact_argv(argv) -> str:
             out.append(arg[:2] + "[REDACTED]")
         elif program in PASSWORD_ATTACHED and arg.startswith("-p") and len(arg) > 2 and not arg.startswith("--"):
             out.append("-p[REDACTED]")
-        elif arg.startswith("-") and SENSITIVE_NAME.search(name):
+        elif arg.startswith("-") and (SENSITIVE_NAME.search(name) or PASS_FLAG.fullmatch(name)):
             if eq:
                 out.append(f"{name}=[REDACTED]")
             else:
@@ -580,7 +605,7 @@ class Unit:
 # ---------------------------------------------------------------- the observer
 
 class Observer:
-    def __init__(self, cfg: dict, fs, emit, gate_state: Path | None = None, pid: int | None = None):
+    def __init__(self, cfg: dict, fs, emit, gate_state: Path | None = None, pid: int | None = None, history: int = 0):
         self.cfg, self.fs, self.emit = cfg, fs, emit
         self.gate_state = gate_state or XDG_STATE / "resource-gate"
         self.pid = pid or os.getpid()
@@ -605,29 +630,33 @@ class Observer:
         self.psi_high_since: float | None = None
         self.sent: dict[tuple, float] = {}
         self.recent: collections.deque = collections.deque()
-        self.suppressed: set[str] = set()
-        self.events: collections.deque = collections.deque(maxlen=2000)
+        self.suppressed: dict[str, set] = {}  # event kind -> scopes held back by the hourly cap
+        self.disk_logged: set[str] = set()  # disk levels already logged in the current low-disk episode
+        self.events: collections.deque = collections.deque(maxlen=history)  # tests only; 0 keeps nothing
 
     # ------------------------------------------------ logging (the only output)
 
     def report(self, now: float, event: str, scope: str, build) -> bool:
-        """Log one event: the same event for the same scope (a unit, or the host) at most once every
-        event_repeat_min, and at most max_events_per_hour events in all. `build` makes the fields only when the
-        event is actually logged, so nothing is read or redacted for an event that is not."""
+        """Log one event: the same event for the same scope (a unit, the host or the disk) at most once every
+        event_repeat_min, and at most max_events_per_hour events in all, except would-stop and host-critical,
+        which are never held back. `build` makes the fields only when the event is actually logged, so nothing
+        is read or redacted for an event that is not; if it fails, nothing is recorded as sent."""
         key = (scope, event)
         last = self.sent.get(key)
         if last is not None and now - last < self.cfg["event_repeat_min"] * 60:
             return False
         while self.recent and self.recent[0] <= now - 3600:
             self.recent.popleft()
-        if len(self.recent) >= self.cfg["max_events_per_hour"]:
-            self.suppressed.add(key)
+        capped = event not in UNCAPPED
+        if capped and len(self.recent) >= self.cfg["max_events_per_hour"]:
+            self.suppressed.setdefault(event, set()).add(scope)
             return False
-        self.sent[key] = now
-        self.recent.append(now)
         record = {"t": round(now, 1), "event": event, "host": HOST, **build()}
-        if self.suppressed:
-            record["suppressed_events"] = len(self.suppressed)  # distinct events held back by the hourly cap
+        self.sent[key] = now
+        if capped:
+            self.recent.append(now)
+        if self.suppressed:  # distinct events held back by the hourly cap since the last logged event, by kind
+            record["suppressed_events"] = {kind: len(scopes) for kind, scopes in sorted(self.suppressed.items())}
             self.suppressed.clear()
         self.events.append(record)
         self.emit(record)
@@ -1000,7 +1029,8 @@ class Observer:
     def unit_table(self, rows: int = 10) -> list[dict]:
         top = sorted(self.units.values(), key=lambda u: u.size, reverse=True)[:rows]
         return [{"size_bytes": u.size, "slope_gb_h": rounded(u.slope * 3600 / GB) if u.growth else None,
-                 "owner": u.owner.get("terminal") or None, "pid": u.root.pid, "command": u.root.command()} for u in top]
+                 "owner": u.owner.get("terminal") or None, "pid": u.root.pid, "processes": len(u.members),
+                 "command": clip(u.root.command(), TABLE_COMMAND_CHARS)} for u in top]
 
     # ------------------------------------------------ disk
 
@@ -1014,34 +1044,37 @@ class Observer:
         return sorted(rows, key=lambda row: row[2], reverse=True)[:count]
 
     def evaluate_disk(self, now: float) -> None:
-        """Log which processes look like the writers. write_bytes counts writes to every filesystem, so this is
-        evidence, not proof."""
+        """Low disk is a host episode: from the first notice, warn or critical until the disk is out of all three.
+        Each level is logged once per episode, listing the processes that look like the writers. write_bytes
+        counts writes to every filesystem, so that list is evidence, not proof."""
         c, host = self.cfg, self.host
         critical = host.disk_free < c["stop_disk_free_gb"] * GB
         assessed = (self.table_at, critical)  # rates and the fill fit change only with the unit table
-        if assessed == self.disk_assessed:
-            return
+        if assessed == self.disk_assessed or not self.write_interval:
+            return  # unchanged, or the first scan: no write rates yet to name the writers by
         self.disk_assessed = assessed
-        writers = self.top_writers()
-        if not writers:
-            return
         result = fit(self.disk_hist, now, c["sustained_window_min"] * 60)
         loss = -result[0] if result and result[0] < 0 else 0.0
         proj = host.disk_free / loss / 60 if loss else INF
         level = ("critical" if critical else "warn" if proj < c["warn_projection_min"] else
                  "notice" if proj < c["notice_projection_min"] else None)
         if level is None:
+            self.disk_logged.clear()  # the episode is over
             return
-        unit = writers[0][0]
+        if level in self.disk_logged:
+            return
 
         def build() -> dict:
+            writers = self.top_writers()
             return {"level": level, "disk_path": c["disk_path"], "disk_free_bytes": host.disk_free,
                     "fill_gb_h": rounded(loss * 3600 / GB), "projected_full_min": rounded(proj, 1),
-                    "writers": [{"pid": p.pid, "command": p.command(), "mb_s": rounded(rate / MB, 1)}
-                                for _, p, rate in writers],
+                    "writers": [{"pid": p.pid, "command": p.command(), "mb_s": rounded(rate / MB, 1),
+                                 "unit": redact(unit.key), "owner": unit.owner.get("terminal") or None,
+                                 "owner_via": unit.owner["via"]} for unit, p, rate in writers],
                     "writers_note": "evidence, not proof: write_bytes counts writes to every filesystem",
-                    "open_directories": self.directories(unit), **self.unit_fields(unit, now)}
-        self.report(now, f"disk-{level}", unit.key, build)
+                    "open_directories": self.directories(writers[0][0]) if writers else []}
+        if self.report(now, f"disk-{level}", "disk", build):
+            self.disk_logged.add(level)
 
     def directories(self, unit: Unit) -> list[str]:
         counts: collections.Counter = collections.Counter()
@@ -1055,7 +1088,7 @@ class Observer:
                 target = target[:-10] if deleted else target
                 if target.startswith("/") and (not target.startswith(("/dev/", "/proc/", "/sys/")) or target.startswith("/dev/shm/")):
                     counts[os.path.dirname(target) + ("/ (deleted files)" if deleted else "/")] += 1
-        return [f"{redact(d)} ({n})" for d, n in counts.most_common(5)]
+        return [f"{clip(redact(d), TABLE_COMMAND_CHARS)} ({n})" for d, n in counts.most_common(5)]
 
 
 # ---------------------------------------------------------------- service plumbing
@@ -1078,10 +1111,35 @@ class Notifier:
                 pass
 
 
+def shrink(value, chars: int):
+    """Every string in a record clipped to `chars` (after redaction, so clipping hides more, never less)."""
+    if isinstance(value, str):
+        return clip(value, chars)
+    if isinstance(value, list):
+        return [shrink(item, chars) for item in value[:20]]
+    if isinstance(value, dict):
+        return {key: shrink(item, chars) for key, item in value.items()}
+    return value
+
+
+def render(record: dict) -> str:
+    """One JSON line of at most LINE_MAX_BYTES; ASCII only, so control characters arrive escaped. A record that
+    would be longer has its strings clipped, and in the last resort keeps only what identifies it."""
+    line = json.dumps(record, default=str, ensure_ascii=True)
+    for chars in (512, 96):
+        if len(line) <= LINE_MAX_BYTES:
+            return line
+        line = json.dumps({**shrink(record, chars), "clipped": True}, default=str, ensure_ascii=True)
+    if len(line) <= LINE_MAX_BYTES:
+        return line
+    keep = {key: shrink(record[key], 96) for key in ("t", "event", "host", "unit", "pid") if key in record}
+    return json.dumps({**keep, "clipped": True}, default=str, ensure_ascii=True)
+
+
 def stdout_log(record: dict) -> None:
-    """One JSON object per line on stdout; ASCII only, so control characters arrive escaped."""
+    """One JSON object per line on stdout."""
     try:
-        print(json.dumps(record, default=str, ensure_ascii=True), flush=True)
+        print(render(record), flush=True)
     except (OSError, ValueError):
         pass
 
