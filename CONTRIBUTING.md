@@ -19,8 +19,8 @@ everyone's behavior.
 
 ## Development setup
 
-The supported development environment is macOS with Python 3.9 or newer. The
-test suite has no third-party Python dependencies:
+The supported development environment is macOS with Python 3.9 or newer, plus Linux
+for server code (see [Verification](#verification)). The test suite has no third-party Python dependencies:
 
 ```sh
 git clone --recurse-submodules https://github.com/shantamg/telegram-control.git
@@ -71,10 +71,17 @@ gate run '/usr/bin/python3 -m unittest tests.test_app_config -v'
 git diff --check
 ```
 
+If `gate run` refuses, use `gate run --wait`. Leave it out on a computer that doesn't
+have it.
+
 CI has no Linux run. Run the full `tests/` suite on Linux too if you changed `deploy/`,
-`linux_transcribe.py`, or code that behaves differently on Linux (`helper_paths.py`,
-`herdr_history.py`, `telegram_control.py`):
-`gate run 'python3 -m unittest discover -s tests -v'`.
+`linux_transcribe.py`, or any file that checks `sys.platform` or
+`helper_paths.IS_LINUX`. To list those files:
+`git grep -lE 'sys\.platform|IS_LINUX' -- '*.py' ':!tests' ':!vendor'`.
+
+```sh
+gate run 'python3 -m unittest discover -s tests -v'
+```
 
 Do not merge until CI passes on the exact head commit.
 
