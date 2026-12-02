@@ -38,19 +38,24 @@ def hold_reason(deploy):
 
 
 def refresh(deploy):
+    # A held host skips the lock, so it never waits on an update in progress.
+    if hold_reason(deploy) is None and update(deploy):
+        return
+    print("Herdr updates are on hold on this host. See: herdr-host.py hold-status", file=sys.stderr)
+
+
+def update(deploy):
+    """Install a newer main unless a hold appeared while waiting for the lock."""
     app = deploy / "app"
     with (deploy / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        # Checked under the lock: once `herdr-host.py hold` returns, no update can start.
-        reason = hold_reason(deploy)
-        if reason is not None:
-            print(f"Herdr updates are on hold on this host ({deploy / '.hold-updates'}): {reason}. "
-                  "Remove the file to resume.", file=sys.stderr)
-            return
+        # Rechecked under the lock: once `herdr-host.py hold` returns, no update can start.
+        if hold_reason(deploy) is not None:
+            return False
         checked = deploy / ".last-update-check"
         restart = deploy / ".receiver-reload-pending"
         if checked.exists() and not restart.exists() and 0 <= time.time() - checked.stat().st_mtime < 300:
-            return
+            return True
         remote = git(app, "ls-remote", "--exit-code", "origin", "refs/heads/main", timeout=8)
         revision, ref = remote.split()
         if ref != "refs/heads/main" or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
@@ -81,6 +86,7 @@ def refresh(deploy):
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             restart.unlink()
         checked.touch()
+    return True
 
 
 def main():

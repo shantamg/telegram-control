@@ -169,12 +169,14 @@ A merge to `main` reaches every host on its next use. To roll a change out
 one host at a time, put the other hosts on hold. A host is on hold while the
 file `~/.local/share/telegram-control/.hold-updates` exists. While it is on
 hold, launchers make no network call, install nothing and apply no receiver
-reload, including one that was already queued. They run the installed release
-as usual and print one line on each use, with the first line of the file as
-the reason. An empty file still holds. So does anything at that path that is
-not a readable regular file, such as a symlink, a directory or a pipe. In
-those cases the line says so without echoing the content. Only releases that
-include this switch honour the file.
+reload, including one that was already queued. They do not wait for an update
+in progress. They run the installed release as usual and print one fixed line
+on each use: `Herdr updates are on hold on this host. See: herdr-host.py
+hold-status`. The first line of the file is the reason that `hold-status`
+shows. An empty file still holds. So does anything at that path that is not a
+readable regular file, such as a symlink, a directory or a pipe. For those,
+`hold-status` gives a generic reason and does not echo the content. Only
+releases that include this switch honour the file.
 
 `hold` waits for any update already running on the host, for up to five
 minutes, before it writes the file. Once `hold` returns, no update is in
@@ -191,7 +193,8 @@ python3 $host release
 
 `hold-status` prints the installed release, its revision, whether the host is
 on hold and why, and whether a receiver reload is waiting to be submitted. `release` deletes
-the hold and the last check time, so the next launcher use updates at once.
+the last check time and then the hold, so the next launcher use updates at
+once. If `release` fails, the host stays on hold.
 
 To stage a rollout:
 

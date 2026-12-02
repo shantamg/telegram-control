@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -36,6 +36,11 @@ def write_file(destination: Path, data: bytes, mode: int) -> None:
     if destination.is_file() and destination.read_bytes() == data:
         destination.chmod(mode)
         return
+    replace_file(destination, data, mode)
+
+
+def replace_file(destination: Path, data: bytes, mode: int) -> None:
+    """Atomically replace whatever is at destination without reading it."""
     fd, staged = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -291,22 +296,11 @@ LOCK_TIMEOUT = 300
 
 
 def hold_reason(deploy: Path) -> str | None:
-    """Return why updates are held on this host, or None. Matches herdr-run.py."""
-    try:
-        fd = os.open(deploy / HOLD_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return "the hold file is not a readable regular file"
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return "the hold file is not a readable regular file"
-        text = os.read(fd, 1024).decode("utf-8", "replace")
-    except OSError:
-        return "the hold file is not a readable regular file"
-    finally:
-        os.close(fd)
-    return (text.splitlines() or [""])[0].strip() or "no reason given"
+    """Read the hold with the launcher's own bounded reader."""
+    spec = importlib.util.spec_from_file_location("herdr_run", ROOT / "deploy/herdr-run.py")
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    return launcher.hold_reason(deploy)
 
 
 @contextlib.contextmanager
@@ -351,7 +345,7 @@ def hold_status(home: Path) -> dict:
 def hold(home: Path, reason: str) -> dict:
     _, deploy, _ = base_paths(home)
     with update_lock(deploy):
-        write_file(deploy / HOLD_FILE, (reason.strip() + "\n").encode(), 0o644)
+        replace_file(deploy / HOLD_FILE, (reason.strip() + "\n").encode(), 0o644)
     return hold_status(home)
 
 
@@ -359,7 +353,8 @@ def release(home: Path) -> dict:
     _, deploy, _ = base_paths(home)
     with update_lock(deploy):
         # Clearing the check time makes the next launcher use fetch main right away.
-        for name in (HOLD_FILE, ".last-update-check"):
+        # The hold goes last, so a failure leaves the host held.
+        for name in (".last-update-check", HOLD_FILE):
             (deploy / name).unlink(missing_ok=True)
     return hold_status(home)
 
