@@ -2537,6 +2537,8 @@ reason `killed` before its test record was removed.
 
 Herdr checks upstream main at most once per five minutes after a successful check. Pending receiver reloads and failed checks are retried on the next invocation. Removing .last-update-check in the install directory forces a refresh. Launch codex-review for a read-only shell or codex-writer from a linked feature worktree for workspace-write. These shell modes do not restrict independently authorized connectors. Herdr resume preserves the role. The tree reads full terminal records and matches spawn labels against older parents. A parent's creation timestamp distinguishes identical addresses on different machines for new cross-machine spawns.
 
+A per-host hold stops these updates. While `.hold-updates` exists in the install directory, `refresh()` makes no `ls-remote` call, installs nothing and does not apply a pending `.receiver-reload-pending`, so a hold means nothing changes on that host. The launcher still dispatches the installed release. It reads at most 1 KB of the file, and an empty or unreadable file still holds. It prints one stderr line at most every 300 s, timed by `.hold-notice`. The check runs before the update lock, so an update already in progress finishes. `herdr-host.py hold REASON`, `release` and `hold-status` manage the file. `release` also deletes `.last-update-check`, so the next use checks main at once. Tests with a temporary install directory and faked git and subprocess cover held and unheld refreshes, rate limiting, unreadable files, dispatch and the commands.
+
 ## Standalone Herdr text and button questions
 
 A linked Herdr session could post only voice notes and photos outside a

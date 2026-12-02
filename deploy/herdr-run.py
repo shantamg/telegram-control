@@ -16,7 +16,34 @@ def git(checkout, *args, timeout=30):
     ).strip()
 
 
+def hold_reason(deploy):
+    """Return why updates are held on this host, or None when they are not."""
+    hold = deploy / ".hold-updates"
+    if not os.path.lexists(hold):
+        return None
+    try:
+        with hold.open("rb") as stream:
+            text = stream.read(1024).decode("utf-8", "replace")
+    except OSError as exc:
+        # The file only stops updates, so a hold that cannot be read still holds.
+        return f"could not read it ({exc})"
+    return (text.splitlines() or [""])[0].strip() or "no reason given"
+
+
 def refresh(deploy):
+    reason = hold_reason(deploy)
+    if reason is not None:
+        # A hold leaves this host as it is: no check, no install and no queued receiver reload.
+        notice = deploy / ".hold-notice"
+        try:
+            if notice.exists() and 0 <= time.time() - notice.stat().st_mtime < 300:
+                return
+            notice.touch()
+        except OSError:
+            pass
+        print(f"Herdr updates are on hold on this host ({deploy / '.hold-updates'}): {reason}. "
+              "Remove the file to resume.", file=sys.stderr)
+        return
     app = deploy / "app"
     with (deploy / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

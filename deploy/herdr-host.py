@@ -282,9 +282,53 @@ def check(host: Path) -> dict:
     return info
 
 
+HOLD_FILE = ".hold-updates"
+
+
+def hold_status(home: Path) -> dict:
+    """Show the installed release and whether this host's updates are on hold."""
+    _, deploy, _ = base_paths(home)
+    app, hold = deploy / "app", deploy / HOLD_FILE
+    revision = subprocess.run(["git", "-C", str(app), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=False)
+    info = {
+        "release": str(app.resolve()),
+        "revision": revision.stdout.strip() if revision.returncode == 0 else None,
+        "held": os.path.lexists(hold),
+        "hold_file": str(hold),
+        "receiver_reload_pending": (deploy / ".receiver-reload-pending").exists(),
+    }
+    if info["held"]:
+        # Match the launcher: an unreadable hold still holds.
+        try:
+            with hold.open("rb") as stream:
+                text = stream.read(1024).decode("utf-8", "replace")
+            info["reason"] = (text.splitlines() or [""])[0].strip() or "no reason given"
+        except OSError as exc:
+            info["reason"] = f"could not read it ({exc})"
+    return info
+
+
+def hold(home: Path, reason: str) -> dict:
+    _, deploy, _ = base_paths(home)
+    write_file(deploy / HOLD_FILE, (reason.strip() + "\n").encode(), 0o644)
+    return hold_status(home)
+
+
+def release(home: Path) -> dict:
+    _, deploy, _ = base_paths(home)
+    # Clearing the check time makes the next launcher use fetch main right away.
+    for name in (HOLD_FILE, ".last-update-check", ".hold-notice"):
+        (deploy / name).unlink(missing_ok=True)
+    return hold_status(home)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["install", "check", "enable-history"])
+    parser.add_argument("command", choices=["install", "check", "enable-history",
+                                            "hold", "release", "hold-status"])
+    parser.add_argument("reason", nargs="?",
+                        help="With hold, why this host's automatic updates are paused.")
     parser.add_argument("--home", type=Path, default=Path.home(),
                         help="Account directory used for installation and test environments.")
     parser.add_argument("--compare-branch", metavar="BRANCH",
@@ -292,9 +336,15 @@ def main() -> int:
     args = parser.parse_args()
     if args.compare_branch and args.command != "check":
         parser.error("--compare-branch requires check")
+    if (args.command == "hold") != bool(args.reason and args.reason.strip()):
+        parser.error("hold requires a reason, and only hold takes one")
     try:
-        action = {"install": install, "check": check, "enable-history": enable_history}
-        result = action[args.command](args.home)
+        if args.command == "hold":
+            result = hold(args.home, args.reason)
+        else:
+            action = {"install": install, "check": check, "enable-history": enable_history,
+                      "release": release, "hold-status": hold_status}
+            result = action[args.command](args.home)
         if args.compare_branch:
             branch = "refs/heads/" + args.compare_branch
             output = subprocess.check_output(
@@ -310,7 +360,7 @@ def main() -> int:
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, indent=2))
-    if not all(result["tools"].values()):
+    if not all(result.get("tools", {}).values()):
         return 1
     return 2 if result.get("matches_remote") is False else 0
 

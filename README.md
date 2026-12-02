@@ -76,6 +76,8 @@ For the human checkpoints, troubleshooting, and uninstall details, follow the
 Installed Herdr fleet commands check this repository’s `main` branch on use
 and install new revisions before dispatch. See the
 [host installation and update guide](docs/getting-started/linux-herdr.md#updates-on-use).
+To roll a change out one host at a time, [hold updates](docs/getting-started/linux-herdr.md#hold-updates-on-a-host)
+on the other hosts.
 Run `herdr-tree --all` to browse closed Herdr terminals and `herdr-resume <terminal>`
 to reopen a saved Codex or Claude conversation. The history recorder is enabled
 once per host. See [session history setup](docs/getting-started/linux-herdr.md#session-history).

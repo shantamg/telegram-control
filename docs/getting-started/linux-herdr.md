@@ -163,6 +163,45 @@ python3 ~/.local/share/telegram-control/app/deploy/herdr-host.py check --compare
 Exit code 0 means the revision matches and all tools are present. Exit code 2
 means the installed and published revisions differ.
 
+### Hold updates on a host
+
+A merge to `main` reaches every host on its next use. To roll a change out
+one host at a time, put the other hosts on hold. A host is on hold while the
+file `~/.local/share/telegram-control/.hold-updates` exists. While it is on
+hold, launchers make no network call, install nothing and apply no receiver
+reload, including one that was already queued. They run the installed release
+as usual and print one line at most every five minutes, with the first line of
+the file as the reason. An empty or unreadable hold file still holds. A check
+that had already started when the hold was set still finishes. Only releases
+that include this switch honour the file.
+
+```sh
+host=~/.local/share/telegram-control/app/deploy/herdr-host.py
+python3 $host hold "Canary on slam-bot for PR 123"
+python3 $host hold-status
+python3 $host release
+```
+
+`hold-status` prints the installed release, its revision, whether the host is
+on hold and why, and whether a receiver reload is waiting. `release` deletes
+the hold and the last check time, so the next launcher use updates at once.
+
+To stage a rollout:
+
+1. On every host except the canary, run `hold` with a reason and confirm the
+   hold with `hold-status`.
+2. Merge the change into `main`.
+3. On the canary, run any Herdr command, such as `herdr-tree`, then
+   `check --compare-branch main`. Exit code 0 means it took the new revision.
+   Verify the change there.
+4. Run `release` on the held hosts, one at a time if you like, use a Herdr
+   command on each, and check that `hold-status` shows no hold and the new
+   revision.
+
+To abandon a rollout, leave the holds in place and revert the change on
+`main`. The canary takes the revert on its next use, and the held hosts never
+install the change.
+
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming
 handler path as well as the installed revision. The inbox worker reads the
