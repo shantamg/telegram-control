@@ -147,6 +147,8 @@ class ResumeTest(unittest.TestCase):
         self.resume.core = core
         self.resume.rpc = lambda calls: [parent_reply]
         self.resume.show = lambda address, layout, source: {"terminal": address}
+        # CI runners have no codex CLI; the command line itself isn't under test here.
+        self.resume.agent_command = lambda kind, identity, template: [kind, "resume", identity]
 
     def closed(self, parent, labels=()):
         return {"t1k": {
