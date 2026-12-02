@@ -92,6 +92,7 @@ class GateProcessTest(unittest.TestCase):
         root = Path(self.directory.name)
         self.env = {**os.environ, "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
                     "HC_TERMINAL_ID": "t9z"}
+        self.env.pop("GATE_LEASE", None)
         self.config = root / "config/resource-gate"
         self.config.mkdir(parents=True)
         self.limits(RELAXED, heavy_slots=1)
@@ -153,8 +154,116 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(waited.returncode, 0, waited.stderr)
         self.assertEqual(waited.stdout.strip(), "ran")
         self.assertIn("gate: waiting", waited.stderr)
+        self.assertRegex(waited.stderr, r"admitted after \d+s\.")
         self.assertGreater(time.time() - started, 2)
         holder.wait()
+
+    def waiter(self, name, log, env=None, gate_file=GATE):
+        return subprocess.Popen([sys.executable, str(gate_file), "run", "--wait", "--name", name, "--",
+                                 "sh", "-c", f"echo {name} >> {log}"],
+                                env=env or self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def await_status(self, text):
+        deadline = time.time() + 10
+        while text not in self.gate("status").stdout:
+            self.assertLess(time.time(), deadline, f"{text} never appeared in status")
+            time.sleep(0.1)
+
+    def test_nested_gate_runs_inside_its_parents_slot(self):
+        started = time.time()
+        nested = self.gate("run", "--", sys.executable, str(GATE), "run", "--wait", "--max-wait", "6", "--", "echo", "hi")
+        self.assertEqual((nested.returncode, nested.stdout.strip()), (0, "hi"), nested.stderr)
+        self.assertLess(time.time() - started, 4)
+
+    def test_forged_lease_variable_does_not_bypass_the_gate(self):
+        holder = self.hold_slot()
+        try:
+            forged = subprocess.run([sys.executable, str(GATE), "run", "--", "true"], capture_output=True, text=True,
+                                    env={**self.env, "GATE_LEASE": f"heavy-1:{holder.pid}"}, timeout=60)
+            self.assertEqual(forged.returncode, gate.REFUSED, forged.stderr)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_plain_run_is_refused_while_others_wait(self):
+        holder = self.hold_slot()
+        log = Path(self.directory.name) / "order"
+        waiter = self.waiter("first", log)
+        try:
+            self.await_status("wait:heavy")
+            holder.kill()
+            holder.wait()
+            refused = self.gate("run", "--", "true")
+            self.assertEqual(refused.returncode, gate.REFUSED)
+            self.assertIn("1 earlier request is waiting for a heavy slot", refused.stderr)
+            self.assertIn("waiting for a heavy slot", self.hook("npm test")["permissionDecisionReason"])
+        finally:
+            waiter.kill()
+            waiter.communicate()
+
+    def test_oldest_waiter_takes_the_freed_slot(self):
+        log = Path(self.directory.name) / "order"
+        holder = self.hold_slot("7")
+        older = self.waiter("older", log)
+        time.sleep(3)
+        newer = self.waiter("newer", log)
+        holder.wait()
+        self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
+        for process in (older, newer):
+            process.communicate(timeout=60)
+            self.assertEqual(process.returncode, 0)
+        self.assertEqual(log.read_text().split(), ["older", "newer"])
+
+    def test_waiter_keeps_its_place_across_a_gate_update(self):
+        home = Path(self.directory.name) / "home"
+        installed = home / ".local/share/herdr-tools/resource-gate.py"
+        installed.parent.mkdir(parents=True)
+        installed.write_text(GATE.read_text())
+        env = {**self.env, "HOME": str(home)}
+        log = Path(self.directory.name) / "order"
+        holder = subprocess.Popen([sys.executable, str(installed), "run", "--name", "holder", "--", "sleep", "11"],
+                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.await_status("holder")
+        older = self.waiter("older", log, env, installed)
+        time.sleep(2)
+        newer = self.waiter("newer", log, env, installed)
+        time.sleep(4)
+        installed.write_text(GATE.read_text() + "\n# updated\n")
+        for process in (older, newer):
+            _, err = process.communicate(timeout=60)
+            self.assertEqual(process.returncode, 0, err)
+            self.assertIn("updated while waiting", err)
+        holder.wait()
+        self.assertEqual(log.read_text().split(), ["older", "newer"])
+
+    def test_timed_out_waiter_does_not_list_itself(self):
+        holder = self.hold_slot()
+        try:
+            refused = self.gate("run", "--wait", "--max-wait", "1", "--", "true")
+            self.assertEqual(refused.returncode, gate.REFUSED)
+            self.assertIn("holder", refused.stderr)
+            self.assertNotIn("wait:heavy", refused.stderr)
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_long_holders_are_flagged(self):
+        holder = self.hold_slot()
+        try:
+            fresh = json.loads(self.gate("status", "--json").stdout)["leases"][0]
+            self.assertFalse(fresh["long"])
+            self.limits(RELAXED, heavy_slots=1, long_hold_minutes=0.01)
+            time.sleep(1)
+            lease = json.loads(self.gate("status", "--json").stdout)["leases"][0]
+            self.assertTrue(lease["long"])
+            self.assertGreaterEqual(lease["age_s"], 1)
+            self.assertIn("LONG", self.gate("status").stdout)
+            refused = self.gate("run", "--", "true").stderr
+            self.assertIn("LONG: held over 0.01m", refused)
+            self.assertIn("hc send t9z", refused)
+        finally:
+            holder.kill()
+            holder.wait()
 
     def test_waiter_continues_on_a_gate_updated_while_it_waits(self):
         home = Path(self.directory.name) / "home"
