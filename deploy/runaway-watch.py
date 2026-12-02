@@ -664,10 +664,12 @@ class Observer:
         return True
 
     def failed(self, now: float, exc: BaseException, during: str) -> None:
-        """Log an exception as tick-failed, once per error type every event_repeat_min, and carry on."""
+        """Log an exception as tick-failed, once per error type every event_repeat_min, and carry on. Only its
+        type, the event it broke and where in this file it happened are logged, never its message: a message can
+        quote anything the observer read, and redaction only knows secret-shaped text."""
         error = type(exc).__name__
-        detail = redact(str(exc)[:300])
-        self.report(now, "tick-failed", "host:" + error, lambda: {"error": f"{error}: {detail}", "during": during})
+        self.report(now, "tick-failed", "host:" + error,
+                    lambda: {"error": error, "during": during, "where": raised_at(exc)})
 
     def report_safely(self, now: float, event: str, scope: str, build) -> bool:
         """report(), with a failure to build one event logged as tick-failed instead of ending the tick, so the
@@ -1125,6 +1127,16 @@ class Notifier:
                 self.sock.sendto(message.encode(), self.address)
             except OSError:
                 pass
+
+
+def raised_at(exc: BaseException) -> str | None:
+    """`runaway-watch.py:<line>` of the last traceback frame in this file, or None if none is."""
+    where, tb = None, exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == __file__:
+            where = f"{Path(__file__).name}:{tb.tb_lineno}"
+        tb = tb.tb_next
+    return where
 
 
 def shrink(value, chars: int):

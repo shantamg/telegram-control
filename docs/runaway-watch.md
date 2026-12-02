@@ -95,7 +95,7 @@ holds.
 | `host-warn`, `host-critical` | the host level, its reasons and the ten largest units |
 | `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB). One event per level per low-disk episode for the whole host, listing the top writers from every unit |
 | `scan-skipped` | memory PSI `full avg10` >= 20%: the full scan is skipped and the cached unit table used for up to 5 min |
-| `tick-failed` | an exception, once per error type every 30 min, with `during` naming the event (or the tick) it broke. A failure to build one event does not stop the rest of the tick: the other units, the host, disk and would-stop events are still evaluated |
+| `tick-failed` | an exception, once per error type every 30 min: only its type, `during` (the event, or the tick, it broke) and `where` (`runaway-watch.py:<line>` of the last frame in this file). Never the message, which can quote anything the observer read. A failure to build one event does not stop the rest of the tick: the other units, the host, disk and would-stop events are still evaluated |
 | `started` | at startup, with any config problems |
 
 A `would-stop` names the one process it would have chosen (`target`): the

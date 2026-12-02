@@ -904,9 +904,34 @@ class RateLimitTest(unittest.TestCase):
         self.assertEqual({e["unit"] for e in h.events() if e["event"] in ("warn", "would-stop")}, {unit_key("run-r2001")})
         failures = h.events("tick-failed")
         self.assertTrue(all(b["t"] - a["t"] >= 1800 for a, b in zip(failures, failures[1:])))  # once per error type
-        self.assertEqual(failures[0]["error"].split(":")[0], "KeyError")
+        self.assertEqual(failures[0]["error"], "KeyError")
+        self.assertRegex(failures[0]["where"], r"^runaway-watch\.py:\d+$")
         self.assertEqual(failures[0]["during"], "notice")  # the first event built for the failing unit
         self.assertNotIn(FAKE_GITHUB, h.output())
+
+    def test_tick_failed_logs_the_type_event_and_line_never_the_message(self):
+        h = Harness(self)
+        ordinary = "the quiet heron counted seven lanterns"  # nothing about it looks like a secret
+
+        def boom():
+            raise ValueError(ordinary)
+        h.wd.report_safely(T0, "warn", "u1", boom)
+        try:
+            h.wd.fs.cgroup_bytes(None)  # a real failure inside this module
+        except Exception as exc:
+            h.wd.failed(T0, exc, "tick")
+        self.assertEqual(len(h.lines), 2)
+        first, second = (json.loads(line) for line in h.lines)
+        self.assertEqual({k: first[k] for k in ("event", "error", "during")},
+                         {"event": "tick-failed", "error": "ValueError", "during": "warn"})
+        self.assertRegex(first["where"], r"^runaway-watch\.py:\d+$")
+        self.assertEqual((second["error"], second["during"]), ("AttributeError", "tick"))
+        line = int(second["where"].split(":")[1])
+        self.assertIn("lstrip", SOURCE.read_text().splitlines()[line - 1])  # the line that raised
+        for word in ordinary.split():
+            self.assertNotIn(word, h.output())
+        self.assertNotIn("NoneType", h.output())
+        self.assertIsNone(rw.raised_at(ValueError("never raised")))
 
     def test_a_failed_build_records_nothing_as_sent(self):
         h = Harness(self, {"max_events_per_hour": 1})
