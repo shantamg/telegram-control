@@ -194,8 +194,19 @@ class UpdateHoldTest(unittest.TestCase):
             sys.executable, [sys.executable, str(self.deploy / "app/herdr_telegram.py"), "new"])
 
 
+def install_launcher(home, deploy, release="app-first"):
+    """Lay out an installed release and the herdr-telegram launcher that runs it."""
+    (deploy / release / "deploy").mkdir(parents=True, exist_ok=True)
+    (deploy / release / "deploy/herdr-run.py").touch()
+    (deploy / "app").symlink_to(release)
+    launcher = home / ".local/bin/herdr-telegram"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(f"#!/bin/sh\nexec /usr/bin/python3 {deploy}/app/deploy/herdr-run.py "
+                        'herdr-telegram "$@"\n')
+
+
 class HoldCommandTest(unittest.TestCase):
-    def home(self):
+    def home(self, install=True):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         home = Path(directory.name).resolve()
@@ -203,8 +214,38 @@ class HoldCommandTest(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         deploy = home / ".local/share/telegram-control"
-        deploy.mkdir(parents=True)
+        if install:
+            install_launcher(home, deploy)
         return home, deploy
+
+    def test_hold_commands_use_the_launchers_directory_when_xdg_data_home_differs(self):
+        home, deploy = self.home()
+        other = home / "other-data"
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(other)}):
+            self.assertEqual(herdr_host.hold(home, "canary")["hold_file"],
+                             str(deploy / ".hold-updates"))
+            self.assertEqual(herdr_run.hold_reason(deploy), "canary")
+            self.assertEqual(herdr_host.hold_status(home)["reason"], "canary")
+            herdr_host.release(home)
+            self.assertIsNone(herdr_run.hold_reason(deploy))
+        self.assertFalse(other.exists())
+
+    def test_hold_commands_refuse_without_an_installed_launcher(self):
+        home, deploy = self.home(install=False)
+        for command in (lambda: herdr_host.hold(home, "canary"),
+                        lambda: herdr_host.release(home), lambda: herdr_host.hold_status(home)):
+            with self.assertRaisesRegex(ValueError, "No installed Herdr launcher"):
+                command()
+        self.assertFalse(deploy.exists())
+        # A launcher whose release is gone points at nothing to hold either.
+        elsewhere = home / "elsewhere/telegram-control"
+        install_launcher(home, elsewhere)
+        for path in (elsewhere / "app", elsewhere / "app-first/deploy/herdr-run.py"):
+            path.unlink()
+        with self.assertRaisesRegex(ValueError, "No installed Herdr launcher"):
+            herdr_host.hold(home, "canary")
+        self.assertFalse((elsewhere / ".hold-updates").exists())
+        self.assertFalse(deploy.exists())
 
     def test_hold_waits_for_an_update_in_progress(self):
         home, deploy = self.home()
@@ -252,15 +293,12 @@ class HoldCommandTest(unittest.TestCase):
         home, deploy = self.home()
         run = Mock(side_effect=FileNotFoundError("git"))
         with patch.object(herdr_host.subprocess, "run", run):
-            self.assertEqual(herdr_host.hold(home, "canary\nmore"), {
+            self.assertEqual(herdr_host.hold(home, "\n canary\nmore"), {
                 "held": True, "reason": "canary", "hold_file": str(deploy / ".hold-updates")})
             run.assert_not_called()
             status = herdr_host.hold_status(home)
             self.assertEqual((status["release"], status["revision"], status["held"]),
-                             (None, None, True))
-            (deploy / "app-first").mkdir()
-            (deploy / "app").symlink_to("app-first")
-            self.assertEqual(herdr_host.hold_status(home)["revision"], None)
+                             (str(deploy / "app-first"), None, True))
             self.assertEqual(run.call_count, 1)
             self.assertEqual(herdr_host.release(home), {
                 "held": False, "hold_file": str(deploy / ".hold-updates")})
@@ -298,8 +336,6 @@ class HoldCommandTest(unittest.TestCase):
 
     def test_status_reads_the_revision_from_the_resolved_release(self):
         home, deploy = self.home()
-        (deploy / "app-first").mkdir()
-        (deploy / "app").symlink_to("app-first")
         run = Mock(return_value=subprocess.CompletedProcess([], 0, OLD + "\n"))
         with patch.object(herdr_host.subprocess, "run", run):
             status = herdr_host.hold_status(home)
@@ -319,7 +355,7 @@ class HoldCommandTest(unittest.TestCase):
                 subprocess.run(["git", "-C", str(checkout), *args], check=True, env=env)
             revision = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"],
                                                text=True).strip()
-            (deploy / "app").symlink_to(checkout.name)
+            install_launcher(home, deploy, checkout.name)
 
             def host(*args, check=True):
                 return subprocess.run([sys.executable, str(DEPLOY_SCRIPTS / "herdr-host.py"),
@@ -351,6 +387,12 @@ class HoldCommandTest(unittest.TestCase):
             for reason in ("why", "", "  "):
                 self.assertEqual(host("release", reason, check=False).returncode, 2)
                 self.assertEqual(host("hold-status", reason, check=False).returncode, 2)
+            self.assertEqual(herdr_run.hold_reason(deploy), "still held")
+
+            (home / ".local/bin/herdr-telegram").unlink()
+            refused = host("release", check=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("No installed Herdr launcher", refused.stderr)
             self.assertEqual(herdr_run.hold_reason(deploy), "still held")
 
 

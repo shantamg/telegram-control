@@ -149,7 +149,9 @@ Push shared changes through the Telegram Control repository and merge them into
 their checkout’s Git origin for the latest commit on `main`. Direct receiver
 and relay invocations also check. If an update is available, the host downloads
 a separate checkout with its pinned submodules, installs its skills and tools,
-and runs the requested command from the new release. Simultaneous checks share
+and runs the requested command from the new release. After a check, a host
+does not check again for five minutes, so a merge can take up to five minutes
+to reach a host that was used just before it. Simultaneous checks share
 a host lock. A failed check prints a warning and continues with the active
 installation. The Linux receiver requests a drained supervisor reload.
 
@@ -192,25 +194,33 @@ python3 $host release
 ```
 
 `hold-status` prints the installed release, its revision, whether the host is
-on hold and why, and whether a receiver reload is waiting to be submitted. `release` deletes
-the last check time and then the hold, so the next launcher use updates at
-once. If `release` fails, the host stays on hold.
+on hold and why, and whether a receiver reload is waiting to be submitted.
+`hold`, `release` and `hold-status` act on the directory that the installed
+`herdr-telegram` launcher uses, whatever `XDG_DATA_HOME` is set to in the
+current shell. Without an installed launcher they change nothing and exit
+with code 1. `release` deletes the last check time and then the hold, so the
+next launcher use updates at once. If `release` fails, the host stays on hold.
 
 To stage a rollout:
 
 1. Before merging, while no update is pending, run `hold` with a reason on
    every host except the canary. Confirm each with `hold-status`.
 2. Merge the change into `main`.
-3. On the canary, run any Herdr command, such as `herdr-tree`, then
-   `check --compare-branch main`. Exit code 0 means it took the new revision.
-   Verify the change there.
+3. On the canary, run `release`. The canary has no hold, so this only deletes
+   its last check time and skips the five-minute wait. Then run any Herdr
+   command, such as `herdr-tree`, and `check --compare-branch main`. Exit code
+   0 means it took the new revision. Exit code 2 means it still runs the old
+   one: the update check failed or has not run, so read the launcher's warning
+   and repeat this step. Verify the change there.
 4. Run `release` on the held hosts, one at a time if you like, use a Herdr
    command on each, and check that `hold-status` shows no hold and the new
    revision.
 
 To abandon a rollout, leave the holds in place and revert the change on
-`main`. The canary takes the revert on its next use, and the held hosts never
-install the change.
+`main`. On the canary, run `release`, a Herdr command and
+`check --compare-branch main` as in step 3. Exit code 0 means it took the revert.
+Without `release`, the canary takes the revert on its first use five minutes
+or more after its last check. The held hosts never install the change.
 
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming

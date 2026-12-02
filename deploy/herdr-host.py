@@ -321,7 +321,6 @@ def first_line(text: str) -> str:
 @contextlib.contextmanager
 def update_lock(deploy: Path):
     """Wait for any launcher update in progress, then keep new ones out."""
-    deploy.mkdir(parents=True, exist_ok=True)
     with (deploy / ".update.lock").open("a") as lock:
         deadline = time.monotonic() + LOCK_TIMEOUT
         while True:
@@ -336,9 +335,23 @@ def update_lock(deploy: Path):
         yield
 
 
+def launcher_deploy(home: Path) -> Path:
+    """Return the directory the installed launchers update, which may differ from base_paths."""
+    launcher = home / ".local/bin/herdr-telegram"
+    try:
+        words = shlex.split(launcher.read_text().splitlines()[1])
+    except (OSError, UnicodeDecodeError, IndexError, ValueError):
+        words = []
+    script = Path(words[2]) if len(words) > 2 and words[0] == "exec" else Path()
+    if script.is_absolute() and script.parts[-3:] == ("app", "deploy", "herdr-run.py") \
+            and script.is_file():
+        return script.parents[2]
+    raise ValueError(f"No installed Herdr launcher found at {launcher}. Nothing was changed.")
+
+
 def hold_status(home: Path) -> dict:
     """Show the installed release and whether this host's updates are on hold."""
-    _, deploy, _ = base_paths(home)
+    deploy = launcher_deploy(home)
     release_path = (deploy / "app").resolve()
     revision = None
     if release_path.is_dir():
@@ -364,14 +377,15 @@ def hold_status(home: Path) -> dict:
 
 
 def hold(home: Path, reason: str) -> dict:
-    _, deploy, _ = base_paths(home)
+    deploy = launcher_deploy(home)
+    reason = reason.strip()
     with update_lock(deploy):
-        replace_file(deploy / HOLD_FILE, (reason.strip() + "\n").encode(), 0o644)
+        replace_file(deploy / HOLD_FILE, (reason + "\n").encode(), 0o644)
     return {"held": True, "reason": first_line(reason), "hold_file": str(deploy / HOLD_FILE)}
 
 
 def release(home: Path) -> dict:
-    _, deploy, _ = base_paths(home)
+    deploy = launcher_deploy(home)
     with update_lock(deploy):
         # Clearing the check time makes the next launcher use fetch main right away.
         # The hold goes last, so a failure leaves the host held.
