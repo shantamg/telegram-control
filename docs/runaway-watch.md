@@ -36,7 +36,11 @@ cgroup. Its size is the summed RSS plus swap.
 **Owner**, in order:
 
 1. a gate scope: the gate lease (`~/.local/state/resource-gate/*.json`) whose
-   holder pid is an ancestor of the scope, and that lease's terminal;
+   holder pid is an ancestor of the scope, and that lease's terminal. The
+   lease is trusted only if its holder is the process that wrote it: the
+   lease's `started` is after boot (`btime`) and no earlier than the holder's
+   own start time (5 s slack). A lease left by a recycled pid is ignored;
+   attribution falls through to the next rule;
 2. `HC_TERMINAL_ID` from the process's own `/proc/<pid>/environ`;
 3. the nearest `claude` or `codex` ancestor's `HC_TERMINAL_ID`;
 4. otherwise unowned (uid and redacted command).
@@ -47,10 +51,16 @@ Each unit's history (one sample per full tick) is fitted by least squares
 over three windows. The repeat-offender factor `f` is 1, or 0.5 after two
 stops of the same terminal and command within 24 h.
 
+A new unit's first `startup_grace_min` (10 min) is startup, not growth. Those
+samples are left out of every fit. A test run whose workers take 5 or 6
+minutes to come up is therefore never "growing". A unit already running when
+the watchdog starts is dated from its process start time, so it gets no
+grace.
+
 | Growth class | Condition |
 | --- | --- |
 | steady leak | slope >= `f`×0.5 GB/h over a full 60 min window, R² >= 0.9, size >= `f`×10% RAM |
-| sustained growth | slope > `f`×1 GB/h over a full 10 min window, R² > 0.8 |
+| sustained growth | slope > `f`×1 GB/h over a full 10 min window, R² > 0.8, and the last 5 min still above half that |
 | fast growth | slope > `f`×0.5 GB/min over 5 min, R² >= 0.8, and the last 2.5 min still above half that |
 
 Size alone never qualifies. Postgres at 1.3 GB and a steady 2.4 GB `tsc` are
@@ -75,10 +85,17 @@ not growing, so they are never flagged.
 | WARN | growing, and projected exhaustion < 30 min or the host at WARN or STOP | owner and coordinator |
 | STOP | a runaway while the host is at STOP | owner and coordinator; with `enforce_signals`, SIGTERM, then SIGKILL 10 s later |
 
-- **Who gets stopped.** One unit per 60 s, the fastest grower. In a gate
-  scope, every process the watchdog may signal is stopped. In a process tree,
-  only the process that grew most since it was first seen. Agents, their
-  shells and the protected names are never stopped.
+- **Who gets stopped.** At most one process per 60 s. A runaway is chosen
+  by strength of evidence: an hour-long steady leak first, then 10-minute
+  growth, then the fast path, then slope.
+  - The target is one process: the eligible member that grew most over the
+    unit's qualifying window. Growth is tracked per pid and start time, so a
+    recycled pid starts from zero.
+  - That process must explain at least half of the unit's growth. If none
+    does (for example, the growth is in a protected child), nothing is
+    killed: the unit is reported and new admissions are held.
+  - A unit is never stopped wholesale and never for its size alone.
+  - Agents, their shells and the protected names are never stopped.
 - **Pressure with no runaway** (several ordinary test runs at once). When the
   host reaches WARN or STOP, the watchdog never kills anything. It writes
   `~/.local/state/resource-gate/hold.flag` (`{reason, until, set_by,
@@ -86,30 +103,68 @@ not growing, so they are never flagged.
   pressure lasts and removes the flag after 2 min below WARN. It sends the
   coordinator one report with the unit table. The hold is also set while a
   runaway is being handled.
-- **Disk.** When free space on `disk_path` is under 3 GB and a unit writes at
-  least 2 MB/s (from `/proc/<pid>/io` deltas), that unit's top writer is
-  paused with SIGSTOP. Nothing is lost while it is paused, and no file is
-  ever deleted. It is resumed with SIGCONT once free space is above 5 GB. A
-  process resumed by hand is dropped from the list. Pauses are kept in
-  `~/.local/state/runaway-watch/paused.json`, so a restarted watchdog still
-  resumes them. Before free space gets that low, the owner gets a NOTICE or
-  WARN with the fill rate. Every disk report lists the writer's open
-  directories, including deleted-but-open files such as Chrome's `/dev/shm`,
-  and, if configured, `du` of `du_dirs` run every 10 min at idle IO priority.
+- **Disk.** When free space on `disk_path` is under 3 GB, the watchdog looks
+  at the single process with the highest recent `write_bytes` rate (at least
+  2 MB/s). Only that pid is paused with SIGSTOP, and only if all of these
+  hold:
+  - it may be signalled (it is not protected);
+  - it has a regular file open on the same filesystem as `disk_path`
+    (`st_dev` of its `/proc/<pid>/fd` targets);
+  - it passes the postgres checks below.
+
+  `write_bytes` is per process, not per filesystem, so the open-file check
+  ties the writes to the full disk. When any check fails, it reports and
+  pauses nothing. It never falls back to another process.
+  - Nothing is lost while a process is paused, and no file is ever deleted.
+  - It is resumed with SIGCONT once free space is above 5 GB, but only if
+    the pid is still the same process (start time and cmdline) and still
+    stopped. A process resumed by hand is dropped from the list.
+  - Before free space gets that low, the owner gets a NOTICE or WARN with
+    the fill rate. The disk candidate is reassessed only when the unit table
+    changes or free space crosses the stop line, not every 5 s.
+  - Every disk report lists the writer's open directories, including
+    deleted-but-open files such as Chrome's `/dev/shm`, and, if configured,
+    `du` of `du_dirs` run every 10 min at idle IO priority.
 
 ### Safety rules in the code
 
-- **PID reuse (R3).** Before any signal it calls `os.pidfd_open(pid)`, then
-  re-reads the start time (`/proc/<pid>/stat` field 22) and the cmdline and
-  compares them with what it observed. It signals with
-  `signal.pidfd_send_signal`. On any mismatch it drops the action. The later
-  SIGKILL or SIGCONT uses the same pidfd.
-- **SIGSTOP and postgres (R5).** It never pauses postgres, or a process with
-  a TCP socket on port 5432 (`/proc/<pid>/net/tcp*`) or a unix socket
-  connected to `.s.PGSQL.*`. Socket peers come from netlink `sock_diag`, the
-  data `ss -x` shows, read with the stdlib. If it cannot tell, it refuses and
-  reports instead. Every pause report says how to resume: `kill -CONT <pid>`,
-  and that the watchdog resumes it by itself.
+- **PID reuse and exec (R3).** Before any signal it calls
+  `os.pidfd_open(pid)`, then re-reads the start time (`/proc/<pid>/stat`
+  field 22) and the cmdline and compares them with what it observed. It
+  signals with `signal.pidfd_send_signal`. On any mismatch it drops the
+  action. The SIGKILL 10 s after a SIGTERM goes through the same pidfd and
+  is preceded by the same checks plus the protection rules. A target that
+  exec'd another program during the grace period, such as an agent, is not
+  killed.
+- **Report-only really is.** With `enforce_signals` off, nothing is ever
+  signalled. That includes a pause left in `paused.json` by an earlier
+  enforcing run: such pauses are adopted only when enforcing, and only if
+  each pid is still the same process and still stopped. `once` builds an
+  observe-only watchdog with no adoption, no hold changes and no signals.
+- **Pauses are recorded before they happen.** The pause is written to
+  `~/.local/state/runaway-watch/paused.json` (atomic rename plus `fsync` of
+  the file and its directory) before the SIGSTOP. If that write fails, the
+  pause is declined. A restart therefore always knows what to resume. The
+  resume command in the report lists only the pid actually paused.
+- **SIGSTOP and postgres (R5).** It never pauses:
+  - postgres itself, or a process that looks like a client of it: `psql`,
+    `pg_dump`, `pg_restore`, `pgbench` and the like by name, or anything
+    with `libpq` in `/proc/<pid>/maps` (psycopg, ruby-pg, and so on);
+  - a process with a TCP socket on port 5432 (always checked;
+    `postgres_ports` can only add ports), read from the target's own network
+    namespace (`/proc/<pid>/net/tcp*`);
+  - a process with a unix socket bound to, or connected to, `.s.PGSQL.*`,
+    read from `/proc/<pid>/net/unix`. Socket peers come from netlink
+    `sock_diag`, the data `ss -x` shows, read with the stdlib. A peer it
+    cannot resolve, unix sockets in a different network namespace (whose
+    peers netlink cannot see from here), or any error means it declines and
+    reports instead.
+
+  A pure-JavaScript client such as node `pg` loads no library, so it is
+  caught only through its socket. A connection opened in the milliseconds
+  between the check and the SIGSTOP is not caught. Every pause report says
+  how to resume: `kill -CONT <pid>`, and that the watchdog resumes it by
+  itself.
 - **Protected.** `sshd`, `tailscaled`, `systemd*`, `journald`, `postgres`,
   `hc`, `herdr*`, `tmux`, `claude` and `codex` processes and their direct
   shells, the gate, the watchdog and its ancestors, kernel threads, every
@@ -136,15 +191,24 @@ for 10 min, or fails to receive it. Everything is logged to the journal.
 
 - From `/proc/<pid>/environ` only `HC_TERMINAL_ID` is kept. The rest is
   discarded at once and never logged.
-- Commands and log lines are redacted before they leave the process:
+- Commands and log lines are redacted before they leave the process.
+  Commands are redacted one argument at a time before joining, so a value
+  with spaces in it (`--password 'two words'`, `API_TOKEN=a b c`) is hidden
+  whole. Redacted forms:
   - `name=value`, `name: value` and `--flag value` where the name contains
     token, secret, key, password, passwd, auth, credential, cookie or
-    session;
+    session, and `mysql -pSECRET`;
   - Bearer and Basic credentials;
   - `user:pass@` in URLs;
-  - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens;
+  - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens, and JWTs;
   - hex strings of 32 or more characters, and mixed-case base64 strings of
-    32 or more characters.
+    32 or more characters, with or without digits.
+- The repeat-offender record (`~/.local/state/runaway-watch/offenders.json`)
+  stores a 16-character SHA-256 id of the command shape, never its
+  arguments.
+- NUL and terminal control characters are stripped from every message. The
+  sender thread survives any error in one message, and the main loop
+  restarts it if it ever dies.
 - The last 20 lines of a gate job's log (its `jobs/<name>.log`, or
   `journalctl --user -u gate-job-<name>`) go to the owner terminal only,
   never to the coordinator.
@@ -174,10 +238,12 @@ The unit opens no listening port and runs with `NoNewPrivileges`,
 
 The code and config are root-owned (`/usr/local/lib/runaway-watch/`,
 `/etc/runaway-watch/config.json`), so agents cannot change the switches or
-the protected list. At startup the config must be owned by root or by the
-service user and must not be group- or world-writable. It is checked against
-a schema with bounds and cross-checks. Any problem means it starts anyway on
-the built-in defaults, which are report-only, and logs why.
+the protected list. At startup the config is opened once without following
+symlinks. That descriptor is checked and then read, so the file checked is
+the file parsed. It must be a regular file of at most 64 KB, owned by root or
+by the service user, and not group- or world-writable. Its contents are
+checked against a schema with bounds and cross-checks. Any problem means it
+starts anyway on the built-in defaults, which are report-only, and logs why.
 
 The watchdog does as little as possible in its loop:
 
@@ -266,9 +332,33 @@ cover:
 - invalid configs;
 - the netlink parser.
 
+`ReviewRegressionTest` adds one regression test per finding of the
+independent review of PR #33. Each was written first and seen failing:
+- SIGKILL aborted after an exec;
+- report-only and `once` never adopting or resuming, and resume only while
+  still stopped;
+- writer attribution: per pid, filesystem, no fallback;
+- the postgres guard: 5432 always checked, the target's namespace,
+  unresolved peers, libpq;
+- the target must explain the unit's growth;
+- growth history keyed by pid and start time;
+- a startup ramp never outranking a leak;
+- redaction of argv values with spaces, digit-less base64 and JWTs;
+- opaque repeat ids;
+- the durable pause intent;
+- recycled lease holders;
+- no tail to a coordinator that owns the unit;
+- control characters, and a sender thread that survives errors;
+- no expensive work on suppressed reports;
+- a symlinked or oversized config.
+
 `tests/test_resource_gate.py` covers the hold. Admission, the hook and
 `check spawn` refuse while it is current. Waiters keep waiting and are
 admitted when it lifts. An expired, too-long or malformed hold is ignored.
+The gate reads at most 4 KB, from a regular file opened without following
+symlinks, range-checks `until` before converting it, and ignores the hold
+on any error: a 400-digit `until`, NaN, a boolean, a 100 KB file or a
+symlink.
 
 **Outage replay** (`OutageReplayTest`, revision R1). The trace runs from
 00:00 to 07:08:50 in 5 s steps:
@@ -292,6 +382,12 @@ It produces:
 | STOP (would) of pid 2001, Blender's scope | 07:00:00 | headroom 1.0 GB, Blender projected to exhaust it in 43 min |
 
 The replay checks that nothing else is ever flagged or targeted.
+
+A second replay (`test_replay_with_slow_staggered_test_startup`) starts each
+jest run's four workers 90 s apart, so each run takes 5.5 min to plateau. It
+produces NOTICE 02:17:30, WARN and WOULD-hold 07:00:20, and WOULD-STOP
+07:01:45. Blender is still the only target, and no test run is ever counted
+as growing.
 
 Not verified: a run on a real bot. No real pidfd signal, netlink dump,
 cgroup or `hc send` has been exercised by these tests.

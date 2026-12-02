@@ -22,6 +22,10 @@ APP = f"{USER}/app.slice/herdr.service"
 GATE = f"{USER}/gate.slice"
 
 
+T0 = 1_800_000_000.0
+BOOT = T0 - 1_000_000  # process start ticks (pid*10, 100 Hz) land shortly after boot
+
+
 def scope(name):
     return f"{GATE}/{name}.scope"
 
@@ -35,6 +39,11 @@ class FakeHost:
         (self.proc / "net").mkdir()
         (self.proc / "net/unix").write_text("Num       RefCount Protocol Flags    Type St Inode Path\n")
         self.cg.mkdir()
+        (self.proc / "stat").write_text(f"cpu  1 2 3 4\nbtime {int(BOOT)}\n")
+        (self.proc / "self/ns").mkdir(parents=True)
+        os.symlink("net:[4026531840]", self.proc / "self/ns/net")
+        self.disk = root / "disk"
+        (self.disk / "out").mkdir(parents=True)
         self.total = int(total_gb * GB)
         self.disk_free = 50 * GB
         self.peers = {}
@@ -58,10 +67,14 @@ class FakeHost:
                 f"full avg10={a10:.2f} avg60={a60:.2f} avg300=0.00 total=0\n")
 
     def add(self, pid, ppid, comm, cmdline, rss=0, uid=UID, env=None, cgroup=APP, start=None, cpu=0, wbytes=0,
-            state="S"):
+            state="S", netns="net:[4026531840]", maps=""):
         directory = self.proc / str(pid)
         (directory / "fd").mkdir(parents=True, exist_ok=True)
         (directory / "net").mkdir(exist_ok=True)
+        (directory / "ns").mkdir(exist_ok=True)
+        if not (directory / "ns/net").is_symlink():
+            os.symlink(netns, directory / "ns/net")
+        (directory / "maps").write_text(maps)
         env = env or {}
         (directory / "environ").write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in env.items()))
         (directory / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in cmdline))
@@ -123,9 +136,19 @@ class FakeHost:
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
             f"   0: 0100007F:A1B2 0100007F:{remote_port:04X} 01 00000000:00000000 00:00000000 00000000  1000 0 {inode}\n")
 
-    def unix(self, inode, path=""):
-        with open(self.proc / "net/unix", "a") as stream:
+    def unix(self, pid, inode, path=""):
+        """A unix socket in pid's network namespace table (/proc/<pid>/net/unix)."""
+        table = self.proc / str(pid) / "net/unix"
+        if not table.exists():
+            table.write_text("Num       RefCount Protocol Flags    Type St Inode Path\n")
+        with open(table, "a") as stream:
             stream.write(f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode} {path}\n")
+
+    def disk_file(self, pid, fd, name):
+        """An open regular file on the pressured filesystem."""
+        target = self.disk / "out" / name
+        target.write_bytes(b"x")
+        os.symlink(str(target), self.proc / str(pid) / "fd" / str(fd))
 
 
 class Harness:
@@ -140,7 +163,7 @@ class Harness:
         self.gate_state.mkdir()
         self.own_state = root / "own-state"
         self.logs, self.sent, self.signals, self.opened = [], [], [], []
-        self.cfg = {**rw.DEFAULTS, "coordinator": "coord", **(cfg or {})}
+        self.cfg = {**rw.DEFAULTS, "coordinator": "coord", "disk_path": str(self.host.disk), **(cfg or {})}
         self.messenger = rw.Messenger("hc", self.log, runner=self.runner, threaded=False)
         self.signaller = rw.Signaller(self.host.fs, pidfd_open=self.pidfd_open, send=self.pidfd_send)
         self.wd = self.build()
@@ -174,7 +197,9 @@ class Harness:
     def agent(self, pid, terminal, comm="claude", rss=0.6 * GB):
         self.host.add(pid, 500, comm, [comm, "--dangerously-skip-permissions"], rss=rss, env={"HC_TERMINAL_ID": terminal})
 
-    def lease(self, name, pid, terminal, pool="heavy", slot=1, job="run", command="npm test", started=0.0):
+    def lease(self, name, pid, terminal, pool="heavy", slot=1, job="run", command="npm test", started=None):
+        if started is None:  # written by the holder just after it started
+            started = BOOT + self.host.state[pid]["start"] / 100 + 1
         (self.gate_state / f"{name}.json").write_text(json.dumps(
             {"pool": pool, "slot": slot, "pid": pid, "terminal": terminal, "name": job, "command": command,
              "cwd": "/home/ubuntu/work", "started": started}))
@@ -195,8 +220,6 @@ class Harness:
     def events(self, kind=None, unit=None):
         return [e for e in self.wd.events if (kind is None or e["kind"] == kind) and (unit is None or e.get("unit") == unit)]
 
-
-T0 = 1_800_000_000.0
 
 
 class RedactionTest(unittest.TestCase):
@@ -534,7 +557,7 @@ class DiskTest(unittest.TestCase):
         h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "node dump.js"])
         h.host.add(1006, 1005, "node", ["node", "dump.js"], rss=0.3 * GB)
         os.symlink("/dev/shm/chrome-blob (deleted)", h.host.proc / "1006/fd/7")
-        os.symlink("/home/ubuntu/work/out/big.bin", h.host.proc / "1006/fd/8")
+        h.host.disk_file(1006, 8, "big.bin")
         h.host.disk_free = 2 * GB
 
         def before(t):
@@ -554,8 +577,8 @@ class DiskTest(unittest.TestCase):
     def test_a_process_connected_to_the_postgres_unix_socket_is_not_paused(self):
         h, before = self.build()
         h.host.socket(1006, 5, 555)
-        h.host.unix(555, "")
-        h.host.unix(999, "/var/run/postgresql/.s.PGSQL.5432")
+        h.host.unix(1006, 555, "")
+        h.host.unix(1006, 999, "/var/run/postgresql/.s.PGSQL.5432")
         h.host.peers = {555: 999, 999: 555}
         h.run(T0, T0 + 120, before=before)
         refused = h.events("pause-refused")
@@ -566,8 +589,8 @@ class DiskTest(unittest.TestCase):
     def test_unknown_unix_peers_fail_closed(self):
         h, before = self.build()
         h.host.socket(1006, 5, 555)
-        h.host.unix(555, "")
-        h.host.unix(999, "/run/postgresql/.s.PGSQL.5432")
+        h.host.unix(1006, 555, "")
+        h.host.unix(1006, 999, "/run/postgresql/.s.PGSQL.5432")
 
         def broken():
             raise OSError("netlink unavailable")
@@ -584,6 +607,7 @@ class DiskTest(unittest.TestCase):
         self.assertIn("kill -CONT 1006", text)
         self.assertIn("resumes it by itself", text)
         self.assertIn("/dev/shm/ (deleted files)", text)
+        self.assertIn(str(h.host.disk / "out") + "/", text)
         h.host.disk_free = 20 * GB
         h.run(T0 + 120, T0 + 180, before=before)
         self.assertEqual(h.signals[-1], (1006, signal.SIGCONT))
@@ -704,6 +728,359 @@ class MessengerTest(unittest.TestCase):
         self.assertEqual(sent[1], ("coord", "hello"))
 
 
+class ReviewRegressionTest(unittest.TestCase):
+    """One regression test per finding of the independent review of PR #33."""
+
+    def runaway(self, cfg=None):
+        """A 6 GB/h scope leak (pid 2001, owner t1) that becomes a STOP-level runaway about 50 min in."""
+        h = Harness(self, cfg)
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "gate job render"])
+        h.host.add(2000, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "--pool", "job"])
+        h.lease("job-1", 2000, "t1", pool="job", job="render")
+        update = leaky(h, 2001, "t1", 6.0, 4.0, T0, cgroup=scope("run-r2001"))
+
+        def before(t):
+            update(t)
+            h.host.memory(h.host.total - 22 * GB - h.host.state[2001]["rss"])
+        return h, before
+
+    # 1
+    def test_sigkill_is_aborted_when_the_target_execs_something_else_during_the_grace(self):
+        h, before = self.runaway({"enforce_signals": True})
+        exec_done = []
+
+        def exec_after_term(t):
+            before(t)
+            if (2001, signal.SIGTERM) in h.signals and not exec_done:
+                h.host.set_cmdline(2001, ["claude", "--resume"])  # same pid and start time, new image
+                h.host.set(2001, comm="claude")
+                exec_done.append(t)
+        h.run(T0, T0 + 3600, step=5, before=exec_after_term)
+        self.assertTrue(exec_done)
+        self.assertNotIn((2001, signal.SIGKILL), h.signals)
+        self.assertTrue(any(r["event"].startswith("SIGKILL aborted") for r in h.logs))
+
+    # 2
+    def paused_record(self, h, state):
+        h.host.add(1006, 500, "node", ["node", "dump.js"], rss=0.3 * GB, state=state)
+        h.own_state.mkdir(parents=True, exist_ok=True)
+        (h.own_state / "paused.json").write_text(json.dumps([{"pid": 1006, "start": h.host.state[1006]["start"],
+                                                              "cmdline": ["node", "dump.js"], "unit": "u", "terminal": "t1"}]))
+        h.host.disk_free = 40 * GB
+
+    def test_report_only_startup_never_adopts_or_resumes(self):
+        h = Harness(self)
+        self.paused_record(h, "T")
+        h.wd = h.build()
+        h.run(T0, T0 + 120, step=5)
+        self.assertEqual((h.opened, h.signals), ([], []))
+
+    def test_adopted_pause_is_resumed_only_if_still_stopped_and_the_same_process(self):
+        h = Harness(self, {"enforce_signals": True})
+        self.paused_record(h, "S")  # someone already resumed it
+        h.wd = h.build()
+        h.run(T0, T0 + 120, step=5)
+        self.assertEqual(h.signals, [])
+        h2 = Harness(self, {"enforce_signals": True})
+        self.paused_record(h2, "T")
+        h2.wd = h2.build()
+        h2.run(T0, T0 + 60, step=5)
+        self.assertEqual(h2.signals, [(1006, signal.SIGCONT)])
+
+    def test_once_is_observe_only(self):
+        h = Harness(self, {"enforce_signals": True, "enforce_hold": True})
+        self.paused_record(h, "T")
+        wd = rw.Watchdog(h.cfg, h.host.fs, h.messenger, h.signaller, h.log, gate_state=h.gate_state,
+                         own_state=h.own_state, pid=99999, observe_only=True)
+        self.assertFalse(wd.enforce_signals or wd.enforce_hold)
+        h.host.memory(0.01 * h.host.total)
+        wd.light_tick(T0)
+        wd.full_tick(T0)
+        self.assertEqual((h.opened, h.signals), ([], []))
+
+    # 3
+    def writer(self, cfg=None):
+        h = Harness(self, {"enforce_signals": True, **(cfg or {})})
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "gate run npm test"])
+        h.host.add(1010, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "npm test"])
+        h.host.disk_free = 2 * GB
+        return h
+
+    def test_only_the_pid_writing_to_the_pressured_filesystem_is_paused(self):
+        h = self.writer()
+        for pid in (1011, 1012, 1013):
+            h.host.add(pid, 1010, "node", ["node", "worker", str(pid)], cgroup=scope("run-r1011"), rss=0.2 * GB)
+        h.host.disk_file(1012, 9, "cache.bin")
+
+        def before(t):
+            h.host.set(1012, wbytes=int((t - T0) * 50 * 2 ** 20))
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual([s for s in h.signals if s[1] == signal.SIGSTOP], [(1012, signal.SIGSTOP)])
+
+    def test_a_writer_with_nothing_open_on_that_filesystem_is_not_paused(self):
+        h = self.writer()
+        h.host.add(1011, 1005, "node", ["node", "dump.js"], rss=0.2 * GB)
+        os.symlink("/elsewhere/other.bin", h.host.proc / "1011/fd/9")
+
+        def before(t):
+            h.host.set(1011, wbytes=int((t - T0) * 50 * 2 ** 20))
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertIn("cannot tie", h.events("pause-refused")[0]["why"])
+
+    def test_a_protected_top_writer_is_not_replaced_by_a_non_writer(self):
+        h = self.writer({"protected": ["important-daemon"]})
+        h.host.add(1011, 1005, "important-daemon", ["important-daemon"], rss=0.2 * GB)
+        h.host.add(1012, 1011, "sleep", ["sleep", "1000"], rss=0.01 * GB)
+        h.host.disk_file(1011, 9, "db.bin")
+
+        def before(t):
+            h.host.set(1011, wbytes=int((t - T0) * 50 * 2 ** 20))
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertTrue(h.events("pause-refused"))
+
+    # 4
+    def pg_writer(self, cfg=None, **add):
+        h = self.writer(cfg)
+        h.host.add(1011, 1005, "node", ["node", "dump.js"], rss=0.2 * GB, **add)
+        h.host.disk_file(1011, 9, "dump.bin")
+
+        def before(t):
+            h.host.set(1011, wbytes=int((t - T0) * 50 * 2 ** 20))
+        return h, before
+
+    def test_port_5432_is_always_checked_even_when_config_names_other_ports(self):
+        h, before = self.pg_writer({"postgres_ports": [6432]})
+        h.host.socket(1011, 5, 4242)
+        h.host.tcp(1011, 4242, 5432)
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertIn("5432", h.events("pause-refused")[0]["why"])
+
+    def test_unix_sockets_are_read_in_the_targets_namespace_and_an_unresolved_peer_declines(self):
+        h, before = self.pg_writer()
+        h.host.socket(1011, 5, 555)
+        h.host.unix(1011, 555, "")
+        h.host.unix(1011, 999, "/var/run/postgresql/.s.PGSQL.5432")
+        h.host.peers = {}  # netlink cannot resolve the peer
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertIn("unresolved", h.events("pause-refused")[0]["why"])
+
+    def test_another_network_namespace_with_unix_sockets_declines(self):
+        h, before = self.pg_writer(netns="net:[4026532999]")
+        h.host.socket(1011, 5, 555)
+        h.host.unix(1011, 555, "")
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertIn("network namespace", h.events("pause-refused")[0]["why"])
+
+    def test_a_process_with_libpq_mapped_is_never_paused(self):
+        h, before = self.pg_writer(maps="7f00-7f10 r-xp 0 08:01 123 /usr/lib/x86_64-linux-gnu/libpq.so.5.16\n")
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertIn("libpq", h.events("pause-refused")[0]["why"])
+
+    # 5
+    def test_a_target_must_explain_the_units_growth(self):
+        h = Harness(self, {"enforce_signals": True, "protected": ["important-daemon"]})
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash", "-c", "python3 runner.py"])
+        h.host.add(1006, 1005, "python3", ["python3", "runner.py"], rss=0.5 * GB)
+        h.host.add(1007, 1006, "important-daemon", ["important-daemon"], rss=6 * GB)
+
+        def before(t):
+            h.host.set(1007, rss=(6 + 6 * (t - T0) / 3600) * GB)
+            h.host.memory(0.04 * h.host.total)
+        h.run(T0, T0 + 1800, step=10, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertEqual(h.events("stop-action"), [])
+        self.assertTrue([e for e in h.wd.events if e.get("key") == "stop:unexplained"])
+
+    def test_process_growth_is_keyed_by_pid_and_start_time(self):
+        h, before = self.runaway()
+        h.run(T0, T0 + 1800, before=before)
+        h.host.set(2001, start=777777)  # same pid, new process: its growth history starts over
+        h.wd.full_tick(T0 + 1800)
+        self.assertEqual(h.wd.process_growth(h.wd.procs[2001], T0 + 1800, 600), 0)
+
+    # 6
+    def test_a_startup_ramp_never_outranks_a_steady_leak(self):
+        h = Harness(self)
+        h.agent(1000, "t1")
+        h.agent(1100, "t2")
+        blender = leaky(h, 2001, "t1", 1.4, 6.0, T0 - 3 * 3600, cgroup=scope("run-r2001"))
+        h.host.add(1110, 1100, "python3", ["python3", "/x/resource-gate.py", "run", "npm test"])
+        ramp_start = T0 + 3600
+
+        def before(t):
+            blender(t)
+            if t >= ramp_start and 1111 not in h.host.state:
+                h.host.add(1111, 1110, "node", ["node", "jest"], cgroup=scope("run-r1111"))
+            ramp = 3.0 * min(max(t - ramp_start, 0) / 300, 1.0) if t >= ramp_start else 0.0
+            if t >= ramp_start:
+                h.host.set(1111, rss=ramp * GB)
+                h.host.cgroup_memory(scope("run-r1111"), ramp * GB)
+            used = 20 * GB + h.host.state[2001]["rss"] + ramp * GB
+            h.host.memory(h.host.total - used)
+        h.run(T0 - 3 * 3600, T0 + 3600 + 1200, before=before)
+        jest = "scope:" + scope("run-r1111")
+        self.assertNotIn(jest, {e.get("unit") for e in h.wd.events if e["kind"] in ("warn", "stop-action", "stop")})
+        stops = h.events("stop-action")
+        self.assertTrue(stops)
+        self.assertEqual({tuple(e["targets"]) for e in stops}, {(2001,)})
+
+    # 7
+    def test_argv_values_with_spaces_are_redacted_before_joining(self):
+        for argv, secret in ((["curl", "--password", "two words here"], "words here"),
+                             (["env", "API_TOKEN=a b c", "node", "x.js"], "a b c"),
+                             (["mysql", "-psecret pass"], "secret pass"),
+                             (["tool", "--client-secret", "--looks-like-a-flag value"], "looks-like")):
+            with self.subTest(argv=argv):
+                out = rw.redact_argv(argv)
+                self.assertNotIn(secret, out)
+                self.assertIn("[REDACTED]", out)
+        self.assertEqual(rw.redact_argv(["npx", "jest", "--runInBand"]), "npx jest --runInBand")
+
+    def test_base64_without_digits_is_redacted(self):
+        for token in ("AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh", "QmFzZWxpbmVTZWNyZXRWYWx1ZUFiY2RlZg==",
+                      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.QmFzZWxpbmVTZWNyZXRWYWx1ZUFiY2RlZg"):
+            self.assertNotIn(token[:20], rw.redact(f"x {token} y"), token)
+
+    def test_repeat_ids_are_opaque_and_never_hold_argv(self):
+        argv = ("python3", "train.py", "hunter2-secret-operand")
+        sig = rw.signature(argv)
+        self.assertRegex(sig, r"^[0-9a-f]{16}$")
+        self.assertEqual(sig, rw.signature(("python3", "train.py", "hunter2-secret-operand")))
+        h, before = self.runaway()
+        h.host.set_cmdline(2001, list(argv))
+        h.run(T0, T0 + 3600, before=before)
+        self.assertTrue(h.events("stop-action"))
+        stored = (h.own_state / "offenders.json").read_text()
+        self.assertNotIn("hunter2", stored)
+        self.assertNotIn("train.py", stored)
+
+    # 8
+    def test_pause_is_declined_when_the_intent_cannot_be_persisted(self):
+        h, before = self.pg_writer()
+        h.own_state.parent.mkdir(parents=True, exist_ok=True)
+        h.own_state.write_text("not a directory")
+        h.wd.own_state = h.own_state
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(h.signals, [])
+        self.assertIn("could not record", h.events("pause-refused")[0]["why"])
+
+    def test_pause_intent_is_on_disk_before_sigstop_and_only_paused_pids_are_listed(self):
+        h, before = self.pg_writer()
+        seen = []
+        real_send = h.pidfd_send
+
+        def send(fd, signum):
+            if signum == signal.SIGSTOP:
+                seen.append([r["pid"] for r in json.loads((h.own_state / "paused.json").read_text())])
+            real_send(fd, signum)
+        h.signaller.send_signal = send
+        h.run(T0, T0 + 120, before=before)
+        self.assertEqual(seen, [[1011]])
+        text = [t for to, t in h.sent if to == "t1" and "SIGSTOP" in t][0]
+        self.assertIn("kill -CONT 1011.", text)
+
+    # 9 is in tests/test_resource_gate.py
+
+    # 10
+    def test_a_lease_whose_holder_pid_was_recycled_is_not_trusted(self):
+        h = Harness(self)
+        h.agent(2900, "tAgent")
+        h.host.add(2905, 2900, "bash", ["/bin/bash"])
+        h.host.add(3000, 2905, "python3", ["python3", "/x/resource-gate.py", "run", "x"])
+        h.host.add(3001, 3000, "node", ["node", "jest"], rss=GB, cgroup=scope("run-r3001"), env={"HC_TERMINAL_ID": "tEnv"})
+        holder_start = BOOT + h.host.state[3000]["start"] / 100
+        h.lease("heavy-1", 3000, "tLease", started=holder_start - 3600)  # written before this process existed
+        h.lease("heavy-2", 3000, "tOld", started=BOOT - 3600)  # from before the last boot
+        h.wd.light_tick(T0)
+        h.wd.full_tick(T0)
+        unit = h.wd.units["scope:" + scope("run-r3001")]
+        self.assertEqual((unit.owner["terminal"], unit.owner["via"]), ("tEnv", "its environment"))
+
+    # 11
+    def test_a_coordinator_that_owns_the_unit_never_gets_the_log_tail(self):
+        h = Harness(self, {"coordinator": "t1"})
+        h.agent(1000, "t1")
+        h.host.add(1005, 1000, "bash", ["/bin/bash"])
+        h.host.add(2000, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "--pool", "job"])
+        h.lease("job-1", 2000, "t1", pool="job", job="render")
+        (h.gate_state / "jobs").mkdir()
+        (h.gate_state / "jobs/render.log").write_text("tail line\n")
+        update = leaky(h, 2001, "t1", 1.4, 3.5, T0, cgroup=scope("run-r2001"))
+        h.run(T0, T0 + 2 * 3600, before=update)
+        self.assertTrue(h.sent)
+        self.assertFalse(any("tail line" in text for _, text in h.sent))
+
+    # 12
+    def test_control_characters_are_stripped_and_the_sender_survives_errors(self):
+        sent = []
+
+        def runner(argv, **_):
+            if any("\0" in a for a in argv):
+                raise ValueError("embedded null byte")
+            if argv[2] == "boom":
+                raise RuntimeError("unexpected")
+            sent.append(argv[3])
+            return SimpleNamespace(returncode=0)
+        messenger = rw.Messenger("hc", lambda *a, **k: None, runner=runner, threaded=True)
+        messenger.send("boom", "first")
+        messenger.send("t1", "hello\x1b[31m", tail=lambda: ["a\0b", "c\x07d"])
+        deadline = T0
+        import time as _time
+        stop = _time.time() + 5
+        while not sent and _time.time() < stop:
+            _time.sleep(0.02)
+        self.assertTrue(messenger.alive())
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("\0", sent[0])
+        self.assertNotIn("\x1b", sent[0])
+        self.assertIn("ab", sent[0])
+
+    # 13
+    def test_suppressed_reports_do_no_expensive_work(self):
+        h, before = self.pg_writer()
+        h.host.disk_free = 30 * GB
+        free = {"v": 30 * GB}
+
+        def filling(t):
+            before(t)
+            free["v"] -= 30 * 2 ** 20 * 5  # 30 MB/s
+            h.host.disk_free = int(free["v"])
+        calls = []
+        real = h.host.fs.fd_targets
+        h.host.fs.fd_targets = lambda pid: calls.append(pid) or real(pid)
+        h.run(T0, T0 + 600, step=5, before=filling)
+        notices = [e for e in h.wd.events if e.get("key", "").endswith(":disk")]
+        self.assertEqual([e["key"] for e in notices], ["warn:disk"])  # 120 light ticks, one report
+        self.assertLessEqual(len(calls), 3)
+
+    # 14
+    def test_config_must_be_a_regular_file_opened_without_following_links(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        real = Path(directory.name) / "real.json"
+        real.write_text(json.dumps({"enforce_signals": True}))
+        os.chmod(real, 0o600)
+        link = Path(directory.name) / "config.json"
+        os.symlink(real, link)
+        cfg, problems = rw.load_config(link)
+        self.assertTrue(problems)
+        self.assertFalse(cfg["enforce_signals"])
+        big = Path(directory.name) / "big.json"
+        big.write_text('{"protected": [' + ",".join(['"x"'] * 100) + "]" + " " * 70000 + "}")
+        os.chmod(big, 0o600)
+        cfg, problems = rw.load_config(big)
+        self.assertTrue(problems)
+
+
 def clock(hhmm: str) -> float:
     parts = [int(x) for x in hhmm.split(":")]
     return parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
@@ -727,7 +1104,8 @@ class OutageReplayTest(unittest.TestCase):
     MIDNIGHT = T0
     START, END = clock("00:00"), clock("07:08:50")
 
-    def test_replay(self):
+    def replay(self, staggered=False):
+        """Run the trace; with `staggered`, each jest run starts 4 workers 90 s apart, plateauing after 5.5 min."""
         h = Harness(self)
         midnight = self.MIDNIGHT
         noise = random.Random(20261202)
@@ -763,10 +1141,15 @@ class OutageReplayTest(unittest.TestCase):
         jitter = {run[2]: 0.0 for run in runs}
 
         def run_size(run, t):
-            _, _, spid, start, plateau, ramp, _ = run
+            _, _, spid, start, plateau, ramp, cmd = run
             if t < start:
                 return None
-            return plateau * min(1.0, (t - start) / ramp) + (jitter[spid] if t - start >= ramp else 0.0)
+            if staggered and cmd[1] == "jest":
+                ramp = 330
+                size = sum(plateau / 4 * min(1.0, max(t - start - k * 90, 0) / 60) for k in range(4))
+            else:
+                size = plateau * min(1.0, (t - start) / ramp)
+            return size + (jitter[spid] if t - start >= ramp else 0.0)
 
         static = 4 * 0.6 + 0.2 + 1.3 + 3.0 + 0.005
         end_load = static + blender(self.END) + sum(run[4] for run in runs)
@@ -817,8 +1200,11 @@ class OutageReplayTest(unittest.TestCase):
         times["stop"] = stops[0]["t"] - midnight if stops else None
         times["hold"] = holds[0]["t"] - midnight if holds else None
         shown = {k: hhmmss(v) if v is not None else None for k, v in times.items()}
-        print(f"\nreplay 2026-12-02 mmc-bot: {shown}")
-        self.replay_times = shown
+        print(f"\nreplay 2026-12-02 mmc-bot{' (staggered jest startup)' if staggered else ''}: {shown}")
+        return h, times, shown, unit, stops
+
+    def test_replay(self):
+        h, times, shown, unit, stops = self.replay()
 
         # R1 windows.
         self.assertTrue(clock("02:00") <= times["notice"] <= clock("02:30"), shown)
@@ -839,6 +1225,16 @@ class OutageReplayTest(unittest.TestCase):
         self.assertTrue(any("NOTICE" in text and "suspected leak" in text and "Fra:1203" in text for text in to_owner))
         self.assertTrue(any("STOP (report-only)" in text for text in to_coordinator))
         self.assertFalse(any("Fra:1203" in text for text in to_coordinator))
+
+    def test_replay_with_slow_staggered_test_startup(self):
+        """Review finding 6: test runs whose workers take 5-6 min to plateau are never chosen over the leak."""
+        h, times, shown, unit, stops = self.replay(staggered=True)
+        self.assertTrue(clock("02:00") <= times["notice"] <= clock("02:30"), shown)
+        self.assertTrue(stops, shown)
+        self.assertEqual({tuple(e["targets"]) for e in stops}, {(2001,)})
+        flagged = {e["unit"] for e in h.wd.events if e["kind"] in ("notice", "warn", "stop")}
+        self.assertEqual(flagged, {unit}, flagged)
+        self.assertTrue(all(u.growth is None for u in h.wd.units.values() if "jest" in u.root.command()))
 
 
 if __name__ == "__main__":

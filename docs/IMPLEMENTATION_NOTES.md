@@ -2758,7 +2758,27 @@ The gate change is one reason in `overloads()`. While
 an hour away, every admission (heavy, narrow, job, spawn, and the hook's
 advice) is refused with the hold's reason. `gate run --wait` keeps waiting.
 The file is not `*.json`, so `leases()`, including an older installed gate,
-never reads it as a lease.
+never reads it as a lease. The read is bounded to 4 KB, from a regular file
+opened without following symlinks, and fails open on any error.
+
+An independent review of the first version found 9 high and 5 medium issues.
+All were fixed, each with a regression test written first:
+- the SIGKILL after the grace period re-verifies identity and protection;
+- report-only never adopts or resumes a pause;
+- only the one pid writing to the full filesystem is paused, never a
+  fallback;
+- the postgres guard always checks 5432, reads the target's network
+  namespace, declines unresolved peers, and refuses libpq clients;
+- a stop target must explain the unit's growth;
+- a startup grace keeps test-run ramps from outranking a leak;
+- argv redaction happens before joining, and repeat ids are opaque;
+- the pause intent is written durably before SIGSTOP;
+- lease holders are verified against the lease time;
+- a coordinator never gets a log tail;
+- the sender survives bad messages;
+- suppressed reports do no work;
+- the config is read through one descriptor opened without following
+  symlinks.
 
 Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
 3.9, against fake `/proc`, cgroup, PSI and meminfo trees. In the outage
