@@ -97,6 +97,30 @@ def verify_checkout() -> str:
 
 
 SESSION_COMMANDS = ("herdr-show", "herdr-spawn", "herdr-tree", "herdr-resume")
+ACCOUNT_BACKUP_SUFFIX = ".before-herdr-account"
+
+
+def wrap_claude_template(template: Path, launcher: Path) -> None:
+    """Start the host's own Claude template through herdr-account, keeping its command."""
+    if not template.is_file():
+        return
+    text = template.read_text()
+    lines = text.split("\n")
+    if lines[0] != "---" or "---" not in lines[1:]:
+        raise ValueError(f"Unexpected Herdr template format in {template}")
+    end = lines.index("---", 1)
+    index = next((i for i in range(1, end) if lines[i].startswith("command: ")), None)
+    if index is None:
+        raise ValueError(f"No command in the Herdr template {template}")
+    if f"{launcher} claude " in lines[index]:
+        return
+    if re.search(r"[\s'\"#:]", str(launcher)) or lines[index][len("command: "):].startswith(("'", '"')):
+        raise ValueError(f"Add {launcher} claude to the command in {template} by hand.")
+    lines[index] = f"command: {launcher} claude {lines[index][len('command: '):]}"
+    backup = template.with_name(template.name + ACCOUNT_BACKUP_SUFFIX)
+    if not backup.exists():
+        write_file(backup, text.encode(), 0o644)
+    write_file(template, "\n".join(lines).encode(), 0o644)
 HISTORY_SERVICE = "herdr-session-history"
 
 
@@ -169,6 +193,8 @@ def install(home: Path) -> dict:
         install_link(binary / name, guides / relative)
 
     write_file(binary / "herdr-telegram", launcher("herdr-telegram").encode(), 0o755)
+    write_file(binary / "herdr-account", launcher("account").encode(), 0o755)
+    wrap_claude_template(config / "herdr-core/templates/claude.md", binary / "herdr-account")
     # Keep the app link stable because peers store an absolute callback path.
     if app.resolve() != ROOT:
         with tempfile.TemporaryDirectory(prefix=".app-", dir=deploy) as temporary:
@@ -232,7 +258,7 @@ def check(host: Path) -> dict:
     local_bin = host / ".local/bin"
     tools = {
         name: (local_bin / name).is_file() and os.access(local_bin / name, os.X_OK)
-        for name in ("hc", *SESSION_COMMANDS, "herdr-telegram", "codex", "gate")
+        for name in ("hc", *SESSION_COMMANDS, "herdr-telegram", "herdr-account", "codex", "gate")
     }
     app = deploy / "app"
     info = {"checkout": str(app.resolve()), "tools": tools}

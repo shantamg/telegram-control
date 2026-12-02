@@ -67,8 +67,22 @@ def main():
     name = sys.argv[1]
     if name in ("herdr-show", "herdr-spawn", "herdr-tree", "herdr-resume"):
         command = [str(app / "skills/herdr-session/scripts" / name)]
-    elif name == "codex":
-        command = [str(app / "deploy/codex-herdr")]
+    elif name in ("codex", "account"):
+        # Herdr launches use the workspace's ai-accounts profile, as `ai-accounts run` would.
+        sys.path.insert(0, str(app))
+        import ai_accounts
+        import herdr_accounts
+        if name == "codex":
+            provider, command = "codex", [str(app / "deploy/codex-herdr"), *sys.argv[2:]]
+        elif sys.argv[2:3] in (["claude"], ["codex"]) and sys.argv[3:]:
+            provider, command = sys.argv[2], sys.argv[3:]
+        else:
+            raise ValueError("usage: herdr-account claude|codex COMMAND...")
+        try:
+            command, environment = herdr_accounts.bound_launch(provider, command, os.environ)
+        except (ai_accounts.AccountError, OSError) as exc:
+            raise SystemExit(f"Herdr: could not apply this workspace's ai-accounts profile. {exc}")
+        os.execvpe(command[0], command, environment)
     elif name in ("herdr-telegram", "relay-helper", "handler"):
         entry = app / ("on_message.py" if name == "handler" else "herdr_telegram.py")
         if name == "herdr-telegram" and (deploy / "mac-relay-entry.py").is_file():

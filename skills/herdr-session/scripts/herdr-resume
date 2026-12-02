@@ -13,6 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from herdr_history import ADDRESS, HistoryError, PLACEMENT_LABELS, PROVIDER_HOME, SESSION_ID
 from herdr_history import hc_command, result, rpc
+from herdr_accounts import PINNED_HOME
 
 
 def core(method, **params):
@@ -36,19 +37,28 @@ def saved_layout(labels):
     return layout
 
 
-def show(address, layout, source):
-    command = [str(Path(__file__).with_name("herdr-show")), address,
-               "--restore", "--replace-terminal", source]
+def show_arguments(address, layout, source):
+    arguments = [address, "--restore", "--replace-terminal", source]
     for key, option in zip(PLACEMENT_LABELS, ("--space-id", "--space", "--tab-id", "--tab")):
         if key in layout:
-            command.append(f"{option}={layout[key]}")
+            arguments.append(f"{option}={layout[key]}")
+    return arguments
+
+
+def show(address, layout, source):
+    command = [str(Path(__file__).with_name("herdr-show")), *show_arguments(address, layout, source)]
     shown = subprocess.run(command, capture_output=True, text=True, timeout=30)
     if shown.returncode:
         raise HistoryError(f"Resumed as {address}. Could not place the tab: {shown.stderr.strip()}")
     return json.loads(shown.stdout)
 
 
-def resume(target):
+def owns_parent(local, deferred):
+    """Whether this machine's terminal is the live parent the remote core saw."""
+    return local.get("state") == "live" and local.get("created_ms") == deferred["parent_created_ms"]
+
+
+def resume(target, defer_foreign_parent=False):
     old = core("terminal.get", terminal=target)
     source = old["address"]
     if old["state"] != "finished":
@@ -71,10 +81,10 @@ def resume(target):
     parent = old.get("parent") or labels.get("agent.parent")
     # Core will attach to a live parent. Keep the logical link in history even
     # when its original parent has closed or been removed from the registry.
-    live_parent = None
+    live_parent = parent_reply = None
     if parent:
-        parent_reply = rpc([("terminal.get", {"terminal": parent})])[0]
-        if parent_reply.get("result", {}).get("state") == "live":
+        parent_reply = rpc([("terminal.get", {"terminal": parent})])[0].get("result", {})
+        if parent_reply.get("state") == "live":
             live_parent = parent
     carried = {key: labels[key] for key in ("spawned-by",) if key in labels}
     if parent:
@@ -85,39 +95,80 @@ def resume(target):
             raise HistoryError(f"The original {kind} configuration directory is unavailable.")
         carried["agent.config_dir"] = config_dir
         environment[PROVIDER_HOME[kind]] = config_dir
+    if kind == "codex":
+        # The Codex wrapper would otherwise apply the directory's current binding.
+        environment[PINNED_HOME] = config_dir or ""
     template = old.get("template") or labels.get("agent.template")
     if template in {"codex-review", "codex-writer"}:
         carried["agent.template"] = template
-    address = core(
-        "terminal.run", argv=agent_command(kind, identity, template), cwd=old["cwd"], name=old.get("name"),
+    params = dict(
+        argv=agent_command(kind, identity, template), cwd=old["cwd"], name=old.get("name"),
         labels={**carried, **layout, "agent.kind": kind, "agent.session": identity,
-                "agent.resumed_from": source}, parent=live_parent, no_parent=live_parent is None,
+                "agent.resumed_from": source},
         outlive_parent=not old.get("die_with_parent"), no_notify=not old.get("notify"),
         env=environment, wait=False,
-    )["address"]
+    )
+    if live_parent and "/" in live_parent:
+        # A core can attach only its own terminals or ones on machines it reaches.
+        # The parent's machine can, so let a caller there start the run.
+        if defer_foreign_parent:
+            return {"deferred": {"params": params, "parent": live_parent, "layout": layout, "source": source,
+                                 "parent_created_ms": parent_reply.get("created_ms")}}
+        live_parent = None
+    address = core("terminal.run", **params, parent=live_parent, no_parent=live_parent is None)["address"]
     return show(address, layout, source)
+
+
+def resume_on(machine, terminal):
+    """Resume on another machine, attaching to a live parent on this one when it is ours."""
+    def remote(*args):
+        return subprocess.run([
+            hc_command(), "exec", "--on", machine, "--", "sh", "-c",
+            'exec "$HOME/.local/bin/$0" "$@"', *args,
+        ], capture_output=True, text=True, timeout=55)
+
+    reply = remote("herdr-resume", "--defer-foreign-parent", terminal)
+    if reply.returncode == 2 and "--defer-foreign-parent" in reply.stderr:
+        reply = remote("herdr-resume", terminal)  # That machine runs an older release.
+    if reply.returncode:
+        raise HistoryError(reply.stderr.strip().removeprefix("herdr-resume: ") or "remote resume failed")
+    answer = json.loads(reply.stdout)
+    deferred = answer.get("deferred")
+    if deferred is None:
+        return answer
+    local = rpc([("terminal.get", {"terminal": deferred["parent"].rpartition("/")[2]})])[0].get("result", {})
+    if not owns_parent(local, deferred):
+        reply = remote("herdr-resume", terminal)
+        if reply.returncode:
+            raise HistoryError(reply.stderr.strip().removeprefix("herdr-resume: "))
+        return json.loads(reply.stdout)
+    address = core("terminal.run", **deferred["params"], on=machine, parent=local["address"])["address"]
+    shown = remote("herdr-show", *show_arguments(address.rpartition("/")[2], deferred["layout"], deferred["source"]))
+    if shown.returncode:
+        raise HistoryError(f"Resumed as {address}. Could not place the tab: {shown.stderr.strip()}")
+    return json.loads(shown.stdout)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("terminal", help="closed terminal address or name, optionally prefixed by machine/")
-    target = parser.parse_args().terminal
+    parser.add_argument("--defer-foreign-parent", action="store_true", help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    target = options.terminal
     machine, _, terminal = target.rpartition("/")
     if not re.fullmatch(r"[a-z0-9_.-]{1,32}", terminal) or (
         "/" in target and not re.fullmatch(r"[a-zA-Z0-9_.-]+", machine)
     ):
         parser.error("use a terminal address or name, optionally prefixed by machine/")
     try:
-        if machine:
-            return subprocess.run([
-                hc_command(), "exec", "--on", machine, "--", "sh", "-c",
-                'exec "$HOME/.local/bin/herdr-resume" "$1"', "herdr-resume", terminal,
-            ], timeout=55).returncode
         data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "telegram-control"
         data.mkdir(parents=True, exist_ok=True)
         with (data / ".herdr-resume.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            print(json.dumps(resume(terminal)))
+            if machine:
+                print(json.dumps(resume_on(machine, terminal)))
+            else:
+                print(json.dumps(resume(terminal, options.defer_foreign_parent)))
     except (HistoryError, OSError, subprocess.SubprocessError, ValueError) as exc:
         parser.exit(1, f"herdr-resume: {exc}\n")
     return 0
