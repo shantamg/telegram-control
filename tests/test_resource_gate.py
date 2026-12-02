@@ -405,7 +405,7 @@ class MemoryTest(unittest.TestCase):
         self.set_available(16)
         (self.root / "oom_score_adj").write_text("0\n")
         self.cgroup_files()
-        self.cfg = gate.merged(gate.DEFAULTS, {key: value for key, value in RELAXED.items() if key != "mem"})
+        self.cfg = gate.config({key: value for key, value in RELAXED.items() if key != "mem"})
         self.state = self.root / "state"
         for name, value in (("LINUX", True), ("STATE", self.state), ("MEMINFO", self.meminfo),
                             ("CGROUP_ROOT", self.root / "cgroup"), ("PROC_SELF_CGROUP", self.root / "self-cgroup"),
@@ -548,13 +548,30 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(len(polls), 2)
         self.assertIn("a new heavy run reserves 4 GB", err.getvalue())
 
-    def test_config_merges_nested_memory_settings(self):
+    def test_config_merges_and_parses_memory_settings(self):
         self.assertFalse(gate.DEFAULTS["mem_enforce"])
-        self.assertEqual(gate.merged(gate.DEFAULTS, {"mem": {"job": "6G"}})["mem"],
-                         {"job": "6G", "swap_max": "1G", "admit_gb": {"heavy": 4, "job": 8},
-                          "admit_share": {"heavy": 0.125, "job": 0.25}, "max_reserve_share": 0.9})
-        self.assertEqual(gate.merged(gate.DEFAULTS, {"mem": {"admit_gb": {"job": 12}}})["mem"]["admit_gb"],
-                         {"heavy": 4, "job": 12})
+        self.assertEqual(gate.config({"mem": {"job": "6G"}})["mem"],
+                         {"job": 6 * GiB, "heavy": None, "narrow": None, "swap_max": GiB, "max_reserve_share": 0.5,
+                          "admit_gb": {"heavy": 4.0, "job": 8.0}, "admit_share": {"heavy": 0.125, "job": 0.25}})
+        self.assertEqual(gate.config({"mem": {"admit_gb": {"job": 12, "heavy": "2G"}}})["mem"]["admit_gb"],
+                         {"heavy": 2.0, "job": 12.0})
+
+    def test_bad_memory_config_falls_back_to_defaults_with_one_warning(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cfg = gate.config({"mem_enforce": "yes", "mem": {"job": "lots", "swap_max": [1], "max_reserve_share": 3,
+                                                             "admit_gb": {"heavy": "x"}, "admit_share": 0.2}})
+        self.assertEqual(cfg["mem"], gate.config({})["mem"])
+        self.assertIs(cfg["mem_enforce"], False)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        for name in ("mem_enforce", "mem.job", "mem.swap_max", "mem.max_reserve_share", "mem.admit_gb.heavy",
+                     "mem.admit_share"):
+            self.assertIn(name, err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.config({"mem": "8G"})["mem"], gate.config({})["mem"])
+        (self.root / "config/config.json").write_text(json.dumps({**RELAXED, "mem": {"admit_gb": "x"}}))
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(gate.shutil, "which", return_value=None):
+            self.assertEqual(self.run_gate(["true"], config={**RELAXED, "mem": {"admit_gb": "x"}}), 0)
 
     def test_memory_sizes(self):
         self.assertEqual(gate.mem_size("8G"), 8 * GiB)
@@ -581,10 +598,10 @@ class MemoryTest(unittest.TestCase):
         self.assertFalse(any("Memory" in arg for arg in argv))
         self.assertEqual(argv[argv.index("--") + 1:], wrapper)
         enforced = {**self.cfg, "mem_enforce": True}
-        self.assertEqual(gate.swap_limit(enforced), GiB)
-        self.assertIsNone(gate.swap_limit({**enforced, "mem": {**enforced["mem"], "swap_max": None}}))
+        self.assertEqual(enforced["mem"]["swap_max"], GiB)
+        self.assertFalse(hasattr(gate, "swap_limit"))
         argv, limit = gate.low_priority(["blender", "-b"], "job", gate.run_limit(enforced, "job", None), sidecar,
-                                        gate.swap_limit(enforced))
+                                        enforced["mem"]["swap_max"])
         self.assertEqual(limit, 8 * GiB)
         properties = ["-p", f"MemoryMax={8 * GiB}", "-p", f"MemoryHigh={7 * GiB}", "-p", "OOMPolicy=stop",
                       "-p", f"MemorySwapMax={GiB}"]
@@ -592,7 +609,7 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(calls[-1][-9:], [*properties, "true"])
         self.assertIsNone(gate.run_limit(enforced, "heavy", None))
         argv, limit = gate.low_priority(["npm", "test"], "heavy", gate.run_limit(self.cfg, "heavy", None), sidecar,
-                                        gate.swap_limit(enforced))
+                                        enforced["mem"]["swap_max"])
         self.assertFalse(any("Swap" in arg for arg in argv))
         argv, limit = gate.low_priority(["npm", "test"], "heavy", gate.run_limit(enforced, "heavy", 10 * GiB), sidecar)
         self.assertEqual(limit, 10 * GiB)
@@ -650,8 +667,8 @@ class MemoryTest(unittest.TestCase):
 
     def test_wrapper_makes_the_command_the_oom_killers_first_choice(self):
         self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", "true"), 0)
-        self.assertEqual((self.root / "oom_score_adj").read_text().strip(), "500")
-        (self.root / "oom_score_adj").write_text("800\n")
+        self.assertEqual((self.root / "oom_score_adj").read_text().strip(), "100")
+        (self.root / "oom_score_adj").write_text("950\n")
         self.in_wrapper(self.state / "scopes/1.json", "true")
         self.assertEqual((self.root / "oom_score_adj").read_text().strip(), "1000")
         (self.root / "oom_score_adj").write_text("0\n")
@@ -689,17 +706,17 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual([entry["oom_kill"] for entry in self.log_entries()], [1, 1])
         self.assertFalse(hasattr(gate, "MEM_KILLED"))
 
-    def test_refusal_and_waiter_timeout_say_how_to_queue_in_words(self):
+    def test_refusal_and_waiter_timeout_say_what_to_do_in_words(self):
         self.set_available(2, total_gb=32)
-        for options in ({}, {"wait": True, "max_wait": 0.01}):
+        for options, advice in (({}, gate.QUEUE_AGAIN), ({"wait": True, "max_wait": 0.01}, gate.WAIT_LONGER)):
             with self.subTest(**options):
                 err = io.StringIO()
                 with mock.patch.object(gate.time, "sleep", lambda _s: None), contextlib.redirect_stderr(err):
                     self.assertEqual(self.run_gate(["npm test"], mem=10 * GiB, **options), gate.REFUSED)
-                self.assertIn("To queue instead, run the same gate command again with --wait added (keep any --mem).", err.getvalue())
+                self.assertIn(advice, err.getvalue())
                 self.assertNotIn("gate run --wait 'npm test'", err.getvalue())
+        self.assertIn("--wait added (keep any --mem)", gate.QUEUE_AGAIN)
         self.assertFalse(hasattr(gate, "gate_command"))
-
     def test_run_without_a_scope_logs_nothing(self):
         record = gate.lease_record("heavy", "app", "npm test")
         self.assertEqual(gate.finish_run(record, "npm test", self.state / "scopes/9.json", 0, time.time(), None), 0)
@@ -775,11 +792,11 @@ class MemoryTest(unittest.TestCase):
     def test_failed_log_write_keeps_the_exit_code_and_cleans_up(self):
         self.sidecar(pid=os.getpid(), peak_bytes=GiB, oom_kill=0)
         (self.state / "memory.jsonl").mkdir(parents=True)
-        no_systemd = mock.patch.object(gate.shutil, "which", return_value=None)
-        with no_systemd:
+        scoped = mock.patch.object(gate, "low_priority", lambda argv, *_a: ([*argv], None))
+        with scoped, mock.patch.object(gate, "write_sidecar"):
             self.assertEqual(self.run_gate(["sh", "-c", "exit 3"]), 3)
         self.assertEqual(list(self.state.glob("heavy-*.json")), [])
-        with no_systemd, mock.patch.object(gate, "finish_run", side_effect=RuntimeError):
+        with scoped, mock.patch.object(gate, "finish_run", side_effect=RuntimeError):
             with self.assertRaises(RuntimeError):
                 self.run_gate(["true"])
         self.assertEqual(list(self.state.glob("heavy-*.json")), [])
@@ -807,7 +824,7 @@ class MemoryTest(unittest.TestCase):
 
     def test_swap_max_zero_is_kept(self):
         self.fake_systemd()
-        self.assertEqual(gate.swap_limit({"mem": {"swap_max": 0}}), 0)
+        self.assertEqual(gate.config({"mem": {"swap_max": 0}})["mem"]["swap_max"], 0)
         argv, _limit = gate.low_priority(["blender"], "job", 8 * GiB, self.state / "scopes/1.json", 0)
         self.assertIn("MemorySwapMax=0", argv)
 
@@ -833,9 +850,9 @@ class MemoryTest(unittest.TestCase):
     def test_mem_reserve_above_the_ceiling_is_refused_at_once(self):
         self.set_available(31, total_gb=32)
         message = gate.never_fits(self.cfg, "heavy", 30 * GiB)
-        self.assertIn("reserves 30G of memory (--mem), more than mem.max_reserve_share (90%) of the host's 32G", message)
-        self.assertIn("Ask for less with --mem, at most 28.8G", message)
-        self.assertIsNone(gate.never_fits(self.cfg, "heavy", 28 * GiB))
+        self.assertIn("reserves 30G of memory (--mem), more than mem.max_reserve_share (50%) of the host's 32G", message)
+        self.assertIn("Ask for less with --mem, at most 16G", message)
+        self.assertIsNone(gate.never_fits(self.cfg, "heavy", 16 * GiB))
         self.assertIsNone(gate.never_fits(gate.merged(self.cfg, {"mem": {"max_reserve_share": 0.95}}), "heavy", 30 * GiB))
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -852,6 +869,139 @@ class MemoryTest(unittest.TestCase):
         self.set_available(3.96, total_gb=32)
         self.assertEqual(gate.overloads(gate.snapshot(), self.cfg, "heavy"),
                          ["memory 3.9 GB available (a new heavy run reserves 4 GB, mem.admit_gb.heavy)"])
+
+    # ------------------------------------------------------------ follow-up review
+
+    def test_queue_names_a_head_waiter_blocked_on_memory(self):
+        head = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (head.kill(), head.wait()))
+        reason = "memory 3.0 GB available (a new heavy run reserves 10 GB, --mem)"
+        gate.write_json(self.state / f"wait-{head.pid}.json",
+                        {**gate.lease_record("heavy", "head", "npm test"), "pid": head.pid, "pool": "wait:heavy",
+                         "started": time.time() - 60, "reasons": [reason]})
+        fd, reasons = gate.admit("heavy", gate.lease_record("heavy", "newer", "npx tsc"), self.cfg)
+        self.assertIsNone(fd)
+        self.assertEqual(reasons, [f"1 earlier request is waiting to start heavy work (first in line: {reason})"])
+
+    def test_waiter_records_why_it_waits(self):
+        self.set_available(2)
+        record = gate.lease_record("heavy", "waiter", "npm test")
+        seen = []
+
+        def sleep(_seconds):
+            seen.append(json.loads((self.state / f"wait-{os.getpid()}.json").read_text()).get("reasons"))
+            raise KeyboardInterrupt
+
+        with mock.patch.object(gate.time, "sleep", sleep), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                gate.wait_for("heavy", record, self.cfg, ["memory 2.0 GB available (x)"], None)
+        self.assertEqual(seen, [["memory 2.0 GB available (x)"]])
+
+    def test_turning_the_gate_off_releases_waiters(self):
+        self.set_available(2)
+        record = gate.lease_record("heavy", "waiter", "npm test")
+
+        def sleep(_seconds):
+            gate.OFF.write_text("testing\n")
+
+        with mock.patch.object(gate.time, "sleep", sleep), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gate.wait_for("heavy", record, self.cfg, ["x"], None), gate.TURNED_OFF)
+        self.assertEqual(list(self.state.glob("wait-*.json")), [])
+        with mock.patch.object(gate, "wait_for", return_value=gate.TURNED_OFF), \
+                mock.patch.object(gate.os, "execvp", side_effect=SystemExit(9)) as execvp, \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.run_gate(["npm", "test"], wait=True)
+        execvp.assert_called_once_with("npm", ["npm", "test"])
+
+    def test_stale_sidecar_is_ignored_and_removed(self):
+        self.sidecar(pid=os.getpid(), peak_bytes=8 * GiB, oom_kill=1)
+        err = io.StringIO()
+        with mock.patch.object(gate.shutil, "which", return_value=None), contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_gate(["true"]), 0)
+        self.assertNotIn("killed for memory", err.getvalue())
+        self.assertFalse((self.state / "memory.jsonl").exists())
+        self.assertFalse((self.state / f"scopes/{os.getpid()}.json").exists())
+
+    def test_wrapper_leaves_no_signal_blocked(self):
+        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", "sh", "-c", "kill -HUP $$"), 128 + 1)
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        self.assertFalse(blocked & {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+
+    def test_wrapper_forwards_signals_to_the_command(self):
+        sidecar = self.state / "scopes/1.json"
+        script = "trap 'echo got; exit 7' TERM; echo ready; while :; do sleep 0.1; done"
+        wrapper = subprocess.Popen([sys.executable, str(GATE), "inscope", str(sidecar), "--", "sh", "-c", script],
+                                   stdout=subprocess.PIPE, text=True)
+        self.assertEqual(wrapper.stdout.readline().strip(), "ready")
+        wrapper.send_signal(signal.SIGTERM)
+        out, _ = wrapper.communicate(timeout=20)
+        self.assertEqual((wrapper.returncode, out.strip()), (7, "got"))
+
+    def test_wrapper_exit_codes_for_commands_that_cannot_start(self):
+        (self.root / "not-executable").write_text("echo hi\n")
+        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", str(self.root / "not-executable")), 126)
+        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", str(self.root / "missing")), 127)
+
+    def test_install_file_replaces_atomically(self):
+        target = self.root / "bin/gate.py"
+        target.parent.mkdir()
+        target.write_text("old\n")
+        source = self.root / "new.py"
+        source.write_text("new\n")
+        with mock.patch.object(gate.os, "replace", wraps=os.replace) as replace:
+            gate.install_file(source, target)
+        replace.assert_called_once()
+        self.assertEqual((target.read_text(), target.stat().st_mode & 0o777), ("new\n", 0o755))
+        self.assertEqual(sorted(path.name for path in target.parent.iterdir()), ["gate.py"])
+
+    def test_messages_round_consistently_and_say_what_fits_the_situation(self):
+        self.set_available(3.96, total_gb=32)
+        snap = gate.snapshot()
+        self.assertIn("3.9 GB memory available (12.3%)", gate.describe(snap))
+        with mock.patch.object(gate, "busiest", return_value=[]):
+            timed_out = gate.refusal("heavy", ["x"], "npm test", self.cfg, gate.WAIT_LONGER)
+        self.assertIn(gate.WAIT_LONGER, timed_out)
+        self.assertNotIn("--wait added", timed_out)
+        sidecar = self.sidecar(peak_bytes=GiB, oom_kill=1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            gate.finish_run(gate.lease_record("heavy", "app", "x"), "make all\nmake test", sidecar, 1, time.time(), None)
+        self.assertEqual(err.getvalue().strip(), "gate: a process in make all ... was killed for memory (peak 1G).")
+        self.fake_systemd()
+        out = io.StringIO()
+        with mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stdout(out):
+            gate.job(argparse.Namespace(name="render", command=["--", "blender"], mem=None))
+        self.assertIn("It waits for the background slot and enough free memory.", out.getvalue())
+
+    def test_hook_refuses_heavy_work_on_the_memory_reserve(self):
+        self.set_available(2)
+        (self.root / "config/config.json").write_text(json.dumps({key: v for key, v in RELAXED.items() if key != "mem"}))
+        out = io.StringIO()
+        call = json.dumps({"tool_name": "Bash", "tool_input": {"command": "npm test"}})
+        with mock.patch.object(gate.sys, "stdin", io.StringIO(call)), mock.patch.object(gate, "busiest", return_value=[]), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(gate.hook(), 0)
+        reason = json.loads(out.getvalue())["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("memory 2.0 GB available (a new heavy run reserves 4 GB, mem.admit_gb.heavy)", reason)
+        self.assertIn("gate run --wait 'npm test'", reason)
+
+    def test_run_goes_through_the_wrapper_with_enforcement_off(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (bindir / "systemd-run").write_text(FAKE_SYSTEMD_RUN)
+        (bindir / "systemd-run").chmod(0o755)
+        log = self.root / "systemd-run.log"
+        err = io.StringIO()
+        env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log)}
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_gate(["sh", "-c", "exit 5"]), 5)
+        called = log.read_text().splitlines()
+        self.assertIn("inscope", called)
+        self.assertIn("--slice=gate.slice", called)
+        self.assertFalse(any("Memory" in arg for arg in called))
+        self.assertNotIn("memory limit", err.getvalue())
+        self.assertEqual(list((self.state / "scopes").glob("*")), [])
 
     def test_run_wraps_the_command_in_a_limited_scope_and_cleans_up(self):
         bindir = self.root / "bin"

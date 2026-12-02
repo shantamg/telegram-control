@@ -2742,8 +2742,11 @@ Admission now also needs free memory per new run: `MemAvailable` from
 `/proc/meminfo` must be at least the pool's reserve, or the `--mem` size when
 one is given. The reserve is the smaller of `mem.admit_gb.<pool>` (`heavy` 4,
 `job` 8 GB; other pools 0) and `mem.admit_share.<pool>` of `MemTotal` (12.5%
-and 25%). That is 4 and 8 GB on a 32 GB host, and 0.5 and 0.9 GB on slam-bot
-(3.8 GB), where a fixed 4 GB would refuse everything. The refusal shows the
+and 25%). That is 4 and 8 GB on a 32 GB host, and 0.5 and 1 GB on slam-bot
+(3.8 GB; refusals round the reserve up), where a fixed 4 GB would refuse
+everything. `admit_gb` takes numbers or sizes such as `"4G"`. The `mem`
+section is parsed once when the config is read; a value that does not parse
+falls back to its default, with one warning naming it. The refusal shows the
 effective number: `memory 3.1 GB available (a new heavy run reserves 4 GB,
 mem.admit_gb.heavy)` or `(... reserves 0.5 GB, 12.5% of 3.8 GB RAM)`. It is
 one more reason in `overloads`, so waiters keep waiting on it, and the hook's
@@ -2753,14 +2756,19 @@ on Linux, the `kern.memorystatus_level` float on macOS); messages round
 available memory down and the reserve up.
 
 A reserve at or above the host's total memory (say `--mem 64G` on 32 GB), or
-a `--mem` reserve above `mem.max_reserve_share` of it (default 90%), is
+a `--mem` reserve above `mem.max_reserve_share` of it (default 50%), is
 refused at once, before a waiter marker exists: as the oldest waiter it would
-block every later request. `gate job` checks this before starting its unit,
+block every later request. Each waiter writes why it waits into its marker,
+so a request queued behind a head waiter blocked on memory says so (`1
+earlier request is waiting to start heavy work (first in line: memory ...)`)
+rather than blaming a slot. `gate off` releases waiters at their next poll:
+they run the command directly, as `gate run` does when the gate is off. `gate job` checks this before starting its unit,
 unless the gate is off. `--mem` must be above 0.
 
 A refusal or a waiter's timeout from `gate run` says, in words, "To queue
 instead, run the same gate command again with --wait added (keep any
---mem)." It does not rebuild the command. The hook's refusal of an unwrapped
+--mem)." It does not rebuild the command. After a `--wait` timeout it
+suggests a longer `--max-wait` instead. The hook's refusal of an unwrapped
 command still suggests `gate run --wait '<cmd>'`.
 
 `gate run` now starts its command in the scope under a small wrapper
@@ -2776,8 +2784,10 @@ cwd, command, peak_bytes, duration_s, exit, limit_bytes, oom_kill}` to
 command, highest p95 first. `gate status` adds each lease's `memory.current`
 as a column (and `mem_bytes` in `--json`). Heavy runs are only observed. When
 `oom_kill` is above 0 the gate prints one neutral line, `gate: a process in
-<cmd> was killed for memory (peak X, limit L).`, and the run keeps its own
-exit status.
+<cmd> was killed for memory (peak X, limit L).` (first line of the command
+only), and the run keeps its own exit status. The gate removes any scope file
+left under its pid before launching and reads it only when the run used a
+scope.
 
 `gate job` scopes can be limited: with `"mem_enforce": true` in
 `config.json`, the job's scope gets `MemoryMax=mem.job` (default 8G),
@@ -2803,9 +2813,13 @@ lease is released in a `finally`.
 The wrapper outlives the command so it can read the numbers: a scope stopped
 by `OOMPolicy=stop` sends SIGTERM to every process, and the wrapper forwards
 it instead of dying. Before exec, the command's process raises its own
-`oom_score_adj` by 500 (capped at 1000; raising needs no privilege), so the
-kernel's OOM killer picks the command, not the wrapper. Like `gate run`
-itself, the wrapper forwards SIGINT, SIGTERM and SIGHUP to the command.
+`oom_score_adj` by 100 (capped at 1000; raising needs no privilege), so the
+kernel's OOM killer picks the command, not the ~10 MB wrapper. Like `gate run`
+itself, the wrapper forwards SIGINT, SIGTERM and SIGHUP to the command; it
+blocks them until the forwarders are installed, and the command starts with
+them unblocked. A command that cannot be executed exits 126, one that is not
+found 127. `gate install` now copies the gate beside its target and renames
+it into place, so a running or waiting gate never reads a half-written file.
 
 A `gate job`'s command previously ran in a scope in `gate.slice`, because the
 inner `gate run` created its scope there; only the waiting gate process sat in
