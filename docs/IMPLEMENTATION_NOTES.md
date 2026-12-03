@@ -2816,8 +2816,9 @@ it instead of dying. Before exec, the command's process raises its own
 `oom_score_adj` by 100 (capped at 1000; raising needs no privilege), so the
 kernel's OOM killer picks the command, not the ~10 MB wrapper. Like `gate run`
 itself, the wrapper forwards SIGINT, SIGTERM and SIGHUP to the command; it
-blocks them until the forwarders are installed, then restores the signal mask
-it found, which is also the mask the command starts with. A command that cannot be executed exits 126, one that is not
+blocks them before starting the command, which starts with the signal mask
+the wrapper found (see "Gate run records" below for how forwarding works on
+Linux). A command that cannot be executed exits 126, one that is not
 found 127. `gate install` now copies the gate beside its target and renames
 it into place, so a running or waiting gate never reads a half-written file.
 
@@ -2837,3 +2838,50 @@ cgroup files and `systemd-run` (a recording stub and a shell script that runs
 the command after `--`), in `tests/test_resource_gate.py`. Not yet run on a
 Linux host: the real `memory.peak` path, `OOMPolicy` and `MemorySwapMax` on
 the bots' systemd versions, and a real limit kill.
+
+## Gate run records: lost wrappers, signal senders, gone callers (Linux)
+
+Two scoped runs on mmc-bot on 2026-12-02 left no `memory.jsonl` line: the
+gate read and deleted the scope file, found no `peak_bytes` (the `inscope`
+wrapper writes it only after its command exits, so a wrapper killed first
+never does) and returned without logging. Separately, an agent's shell got
+exit 143 while the gate logged exit 0 for the job: the shell above `gate run`
+was killed and the gate kept running, and nothing recorded either the dead
+caller or who sent the signal.
+
+The change only logs. It never stops, refuses or delays a run, the exit code
+is unchanged, and SIGINT, SIGTERM and SIGHUP still reach the command as
+before.
+
+- Every run that used the scope wrapper now logs exactly one record. The
+  wrapper's last write always carries `peak_bytes` and `oom_kill` (null
+  without a memory cgroup or on kernels before 5.19), so a scope file
+  without `peak_bytes`, or a missing or unreadable one, means the wrapper
+  died first: the record then has `peak_bytes: null`, `oom_kill: null` and
+  `"wrapper_lost": true` (absent otherwise). `gate mem-report` skips null
+  peaks.
+- Where `signal.sigtimedwait` exists (Linux), `gate run` and the wrapper
+  block the three signals before starting their child (the child restores
+  the original mask before exec) and keep them blocked until they exit, so
+  a late signal cannot kill the gate before it writes the record. A thread
+  takes each signal, forwards it to the child and notes its sender as
+  `{"signal", "pid", "uid", "comm"}` (si_pid, si_uid, `/proc/<pid>/comm` or
+  null; pid 0 is the kernel, as for a terminal's Ctrl-C). The wrapper
+  rewrites its scope file at each signal, so its senders survive a later
+  SIGKILL of the wrapper. The record's `signal_from` is the gate's list
+  followed by the wrapper's (omitted when both are empty). On macOS the
+  handlers forward as before and no senders are recorded.
+- `gate run` notes its parent pid at start. If the parent differs when the
+  command exits (the caller's shell died and the gate was reparented), the
+  record gets `"caller_gone": true`.
+
+Tested in `tests/test_resource_gate.py`: unit tests for the record shapes,
+and real-CLI tests (`SignalTest`) whose command is a small Python script that
+logs each signal it gets. On macOS and Linux they prove INT, TERM and HUP
+each reach the command and a double Ctrl-C (two SIGINTs 0.5 s apart) reaches
+it twice, with the command's own exit code returned. On Linux only, through
+a stub `systemd-run` so the wrapper sits in between: the forwarding cases
+again, a TERM from the test process naming that pid, uid and comm in
+`signal_from`, a SIGKILLed wrapper leaving a `wrapper_lost` record (exit
+137, as before), and a SIGKILLed caller shell leaving `caller_gone` while
+the job finishes with exit 0.

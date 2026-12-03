@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -784,6 +785,7 @@ def command_argv(command: list[str]) -> list[str]:
 
 
 def run(args: argparse.Namespace) -> int:
+    caller = os.getppid()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("gate run: give a command")
@@ -828,10 +830,12 @@ def run(args: argparse.Namespace) -> int:
         if limit:
             print(f"gate: memory limit {fmt_size(limit)} applied.", file=sys.stderr)
         started = time.time()
-        child = subprocess.Popen(launch, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
-        forward_signals(child)
+        received: list[dict] = []
+        child = start_forwarded(launch, received, setup=(lambda: None) if LINUX else lambda: os.nice(10), env=env)
         code = shell_code(child.wait())
-        return finish_run(record, text, sidecar, code, started, limit) if launch is not argv else code
+        if launch is argv:
+            return code
+        return finish_run(record, text, sidecar, code, started, limit, list(received), os.getppid() != caller)
     finally:
         release(pool, record["pid"])
 
@@ -850,9 +854,46 @@ SLICES = {"gate.slice": 20, "gate-background.slice": 10}
 SLICE_DIR = HOME / ".config/systemd/user"
 
 
-def forward_signals(child: subprocess.Popen) -> None:
-    for signum in FORWARDED:
-        signal.signal(signum, lambda number, _frame: child.send_signal(number))
+def start_forwarded(argv: list[str], received: list[dict], on_signal=lambda: None, setup=lambda: None,
+                    **popen) -> subprocess.Popen:
+    """Start argv with INT, TERM and HUP forwarded to it; it starts with the signal mask this process had.
+    Where sigtimedwait exists (Linux) the signals stay blocked here for good: a thread takes each one, forwards it,
+    appends its sender to `received` and calls on_signal. Elsewhere a handler forwards it."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
+
+    def preexec() -> None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        setup()
+
+    try:
+        child = subprocess.Popen(argv, preexec_fn=preexec, **popen)
+    except BaseException:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        raise
+    if hasattr(signal, "sigtimedwait"):
+        threading.Thread(target=forward_with_senders, args=(child, received, on_signal), daemon=True).start()
+    else:
+        for signum in FORWARDED:
+            signal.signal(signum, lambda number, _frame: child.send_signal(number))
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    return child
+
+
+def forward_with_senders(child: subprocess.Popen, received: list[dict], on_signal) -> None:
+    while child.poll() is None:
+        info = signal.sigtimedwait(FORWARDED, 0.2)
+        if info:
+            child.send_signal(info.si_signo)
+            received.append(sender(info))
+            on_signal()
+
+
+def sender(info) -> dict:
+    try:
+        comm = Path(f"/proc/{info.si_pid}/comm").read_text().strip()
+    except OSError:
+        comm = None
+    return {"signal": signal.Signals(info.si_signo).name, "pid": info.si_pid, "uid": info.si_uid, "comm": comm}
 
 
 def shell_code(code: int) -> int:
@@ -988,10 +1029,9 @@ def write_sidecar(path: Path, data: dict) -> None:
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
-def child_setup(mask: set) -> None:
-    """In the command's process before exec: restore the signal mask the wrapper found, and on Linux raise its
-    oom_score_adj by 100 (allowed unprivileged), so the kernel kills it before the ~10 MB wrapper."""
-    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+def raise_oom_score() -> None:
+    """In the command's process before exec, on Linux: raise its oom_score_adj by 100 (allowed unprivileged),
+    so the kernel kills it before the ~10 MB wrapper."""
     if not LINUX:
         return
     try:
@@ -1003,27 +1043,31 @@ def child_setup(mask: set) -> None:
 def inscope(args: argparse.Namespace) -> int:
     """Run the command inside its scope, then write the scope's memory peak and OOM kills to the sidecar.
     It outlives the command, so the numbers are read before systemd removes the scope, also when a memory
-    limit stops the scope (that sends SIGTERM, which is forwarded, not fatal, here)."""
+    limit stops the scope (that sends SIGTERM, which is forwarded, not fatal, here). The sidecar names each
+    signal's sender as it arrives, so they survive a wrapper killed later; a sidecar without "peak_bytes"
+    means the wrapper never finished."""
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     sidecar = Path(args.sidecar)
     cgroup = own_cgroup()
-    write_sidecar(sidecar, {"cgroup": str(cgroup) if cgroup else None})
-    # Signals stay blocked until the forwarders are in place, so none can kill the wrapper and orphan the command.
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
+    found: dict = {"cgroup": str(cgroup) if cgroup else None}
+    received: list[dict] = []
+    lock = threading.Lock()
+
+    def save(**numbers) -> None:
+        with lock:
+            found.update(numbers)
+            write_sidecar(sidecar, {**found, **({"signal_from": list(received)} if received else {})})
+
+    save()
     try:
-        child = subprocess.Popen(command, preexec_fn=lambda: child_setup(mask))
-        forward_signals(child)
+        code = shell_code(start_forwarded(command, received, save, raise_oom_score).wait())
     except OSError as exc:
         print(f"gate: {exc}", file=sys.stderr)
-        return 126 if isinstance(exc, PermissionError) else 127
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    code = child.wait()
-    if cgroup:
-        # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
-        peak = cgroup_value(cgroup, "memory.peak")
-        write_sidecar(sidecar, {"cgroup": str(cgroup), "peak_bytes": peak, "oom_kill": oom_kills(cgroup)})
-    return shell_code(code)
+        code = 126 if isinstance(exc, PermissionError) else 127
+    # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
+    save(peak_bytes=cgroup_value(cgroup, "memory.peak") if cgroup else None,
+         oom_kill=oom_kills(cgroup) if cgroup else None)
+    return code
 
 
 def lease_memory(lease: dict) -> int | None:
@@ -1037,28 +1081,35 @@ def lease_memory(lease: dict) -> int | None:
     return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
 
 
-def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None) -> int:
-    """Log the finished scope's memory peak and say when a process in it was killed for memory.
-    Returns the run's own exit code."""
+def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None,
+               signal_from: list[dict] = (), caller_gone: bool = False) -> int:
+    """Log one record for a run that used the scope wrapper, also when the wrapper died before writing its
+    numbers, and say when a process in the scope was killed for memory. Returns the run's own exit code."""
     try:
         result = json.loads(sidecar.read_text())
-        sidecar.unlink()
     except (OSError, ValueError):
-        return code
-    if result.get("peak_bytes") is None:
-        return code
+        result = {}
     try:
-        log_peak({"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
-                  "cwd": record["cwd"], "command": record["command"], "peak_bytes": result["peak_bytes"],
-                  "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
-                  "oom_kill": result.get("oom_kill", 0)})
+        sidecar.unlink(missing_ok=True)
+    except OSError:
+        pass
+    peak = result.get("peak_bytes")
+    senders = [*signal_from, *result.get("signal_from", [])]
+    entry = {"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
+             "cwd": record["cwd"], "command": record["command"], "peak_bytes": peak,
+             "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
+             "oom_kill": result.get("oom_kill"), **({"wrapper_lost": True} if "peak_bytes" not in result else {}),
+             **({"signal_from": senders} if senders else {}), **({"caller_gone": True} if caller_gone else {})}
+    try:
+        log_peak(entry)
     except OSError:
         pass
     if result.get("oom_kill"):
-        cap = f", limit {fmt_size(limit)}" if limit else ""
+        numbers = [*([f"peak {fmt_size(peak)}"] if peak is not None else []),
+                   *([f"limit {fmt_size(limit)}"] if limit else [])]
         shown = text.splitlines()[0] + (" ..." if "\n" in text else "")
-        print(f"gate: a process in {shown} was killed for memory (peak {fmt_size(result['peak_bytes'])}{cap}).",
-              file=sys.stderr)
+        detail = f" ({', '.join(numbers)})" if numbers else ""
+        print(f"gate: a process in {shown} was killed for memory{detail}.", file=sys.stderr)
     return code
 
 
