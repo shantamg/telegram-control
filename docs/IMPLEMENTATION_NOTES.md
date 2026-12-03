@@ -2630,6 +2630,31 @@ directory: refusal with holders, `--wait` proceeding once a slot frees, a
 killed holder's lease reclaimed, kill switch, light commands never blocked,
 and a real `claude -p` run following the deny message to `gate run`.
 
+`gate run` also prints one stderr warning, suggesting a built app, when its
+command is a Playwright run aimed at a Vite dev server. On mmc-bot a dev-server
+page made Chrome hold about 1.6 GB of deleted temp files in `/tmp`, against
+5-7 MB for a built app, and the disk filled. `playwright test` is found
+directly, behind `npx`, `pnpm exec`, `env`, `cross-env` or `dotenv`, after `cd`,
+inside `sh -c`, `concurrently`, `npm-run-all`, `run-p` or `run-s`, and through
+package-manager scripts or binaries (`pnpm playwright test`), including
+`-C`, `--dir`, `--prefix` and `--cwd`, whose directory supplies the scripts and
+config. The config is `--config`/`-c` or the nearest `playwright.config.*`. The
+run counts as aimed at a dev server when any quoted branch of a `webServer`
+`command` reaches `vite` (bare, `dev` or `serve`), `astro dev`, `nuxt dev`,
+`nuxi dev`, `remix vite:dev`, `react-router dev` or `svelte-kit dev`, or when the
+base URL (`PLAYWRIGHT_BASE_URL`, `BASE_URL`, config `baseURL`) is a local port
+that `/proc` shows a Vite dev process listening on. It only warns. It prints
+after admission, just before the command starts, so a refusal or `--wait` retry
+prints nothing extra. Any error inside it is swallowed and the exit code is the
+command's. `gate off`, nested runs and `gate job` print nothing. Config and
+`package.json` reads stop at 64 KB, each script expands once, and `/proc/*/fd`
+is walked only when a wanted port is listening. Known gaps: `pnpm --filter` and
+`npm --workspace` would need workspace resolution and are not followed; a
+`webServer` `cwd`, a ternary split over lines, `start-server-and-test`,
+`concurrently`'s `npm:` shorthand and arguments passed to a script after `--`
+are ignored; the base-URL check works only on Linux. Verified with
+`tests/test_resource_gate.py` on the Mac, including a fake `/proc` tree.
+
 ## Re-approving pstack's Codex hooks after plugin updates
 
 Codex pins a plugin hook's approval to two hashes in `config.toml` under
