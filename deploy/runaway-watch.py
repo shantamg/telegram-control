@@ -46,8 +46,9 @@ CONFIG_MAX_BYTES = 64 * 1024
 LEASE_MAX_BYTES = 16 * 1024
 CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
 LINE_MAX_BYTES = 15 * 1024  # one log line, well under journald's LineMax (48K)
-# Never held back by max_events_per_hour: the events an operator most needs.
-UNCAPPED = {"would-stop", "host-critical"}
+# The events an operator most needs: capped by max_urgent_events_per_hour instead of max_events_per_hour.
+URGENT = {"would-stop", "host-critical"}
+WOULD_STOP_PER_TICK = 5
 
 # ---------------------------------------------------------------- config
 
@@ -81,6 +82,7 @@ SCHEMA: dict[str, tuple] = {
     "disk_writer_min_mb_s": (2, float, 0.1, 10000),
     "event_repeat_min": (30, float, 1, 1440),        # the same event for the same unit at most this often
     "max_events_per_hour": (60, int, 1, 3600),      # and at most this many events in any hour
+    "max_urgent_events_per_hour": (10, int, 2, 600),  # and this many would-stop and host-critical
     "protected": ([], list, 0, 100),
     "agent_names": (["claude", "codex"], list, 1, 20),
 }
@@ -589,32 +591,36 @@ class Observer:
         self.psi_high_since: float | None = None
         self.sent: dict[tuple, float] = {}
         self.recent: collections.deque = collections.deque()
-        self.suppressed: dict[str, set] = {}  # event kind -> scopes held back by the hourly cap
+        self.urgent: collections.deque = collections.deque()
+        self.suppressed: dict[str, set] = {}  # event kind -> scopes held back by a cap
         self.disk_logged: set[str] = set()  # disk levels already logged in the current low-disk episode
         self.events: collections.deque = collections.deque(maxlen=history)  # tests only; 0 keeps nothing
 
     # ------------------------------------------------ logging (the only output)
 
-    def report(self, now: float, event: str, scope: str, build) -> bool:
+    def report(self, now: float, event: str, scope: str, build, held: bool = False) -> bool:
         """Log one event: the same event for the same scope (a unit, the host or the disk) at most once every
-        event_repeat_min, and at most max_events_per_hour events in all, except would-stop and host-critical,
-        which are never held back. `build` makes the fields only when the event is actually logged, so nothing
-        is read or summarized for an event that is not; if it fails, nothing is recorded as sent."""
+        event_repeat_min, and at most max_events_per_hour events in all. would-stop and host-critical count
+        against max_urgent_events_per_hour instead, except that the first of each in an hour is always logged.
+        An event over a cap, or `held` by its caller, is counted in the next logged event's suppressed_events.
+        `build` makes the fields only when the event is actually logged, so nothing is read or summarized for an
+        event that is not; if it fails, nothing is recorded as sent."""
         key = (scope, event)
         last = self.sent.get(key)
         if last is not None and now - last < self.cfg["event_repeat_min"] * 60:
             return False
-        while self.recent and self.recent[0] <= now - 3600:
-            self.recent.popleft()
-        capped = event not in UNCAPPED
-        if capped and len(self.recent) >= self.cfg["max_events_per_hour"]:
+        urgent = event in URGENT
+        window = self.urgent if urgent else self.recent
+        while window and window[0][0] <= now - 3600:
+            window.popleft()
+        full = len(window) >= self.cfg["max_urgent_events_per_hour" if urgent else "max_events_per_hour"]
+        if held or full and not (urgent and all(kind != event for _, kind in window)):
             self.suppressed.setdefault(event, set()).add(scope)
             return False
         record = {"t": round(now, 1), "event": event, "host": HOST, **build()}
         self.sent[key] = now
-        if capped:
-            self.recent.append(now)
-        if self.suppressed:  # distinct events held back by the hourly cap since the last logged event, by kind
+        window.append((now, event))
+        if self.suppressed:  # distinct events held back since the last logged event, by kind
             record["suppressed_events"] = {kind: len(scopes) for kind, scopes in sorted(self.suppressed.items())}
             self.suppressed.clear()
         self.events.append(record)
@@ -629,11 +635,11 @@ class Observer:
         self.report(now, "tick-failed", "host:" + error,
                     lambda: {"error": error, "during": during, "where": raised_at(exc)})
 
-    def report_safely(self, now: float, event: str, scope: str, build) -> bool:
+    def report_safely(self, now: float, event: str, scope: str, build, held: bool = False) -> bool:
         """report(), with a failure to build one event logged as tick-failed instead of ending the tick, so the
         remaining units, the host, disk and would-stop events are still evaluated."""
         try:
-            return self.report(now, event, scope, build)
+            return self.report(now, event, scope, build, held)
         except Exception as exc:
             self.failed(now, exc, event)
             return False
@@ -934,8 +940,9 @@ class Observer:
         self.evaluate_disk(now)
 
     def would_stop(self, now: float) -> None:
-        """Every STOP-level runaway gets its own would-stop event, ranked by evidence: an hour-long steady leak first,
-        then 10-minute growth, then the fast path, then slope. Nothing is ever stopped."""
+        """The WOULD_STOP_PER_TICK highest STOP-level runaways get a would-stop event each, ranked by evidence: an
+        hour-long steady leak first, then 10-minute growth, then the fast path, then slope. The rest are counted
+        as suppressed. Nothing is ever stopped."""
         evidence = {"steady leak": 3, "sustained growth": 2, "fast growth": 1}
         runaways = sorted((u for u in self.units.values() if u.stage == STOP),
                           key=lambda u: (u.leak, evidence.get(u.growth, 0), u.slope), reverse=True)
@@ -948,7 +955,7 @@ class Observer:
                 else:
                     fields["no_target"] = why_not
                 return fields
-            self.report_safely(now, "would-stop", unit.key, build)
+            self.report_safely(now, "would-stop", unit.key, build, held=rank > WOULD_STOP_PER_TICK)
 
     def stop_target(self, unit: Unit) -> tuple[P | None, str]:
         """One process whose own growth over the qualifying window explains at least half the unit's, or a reason

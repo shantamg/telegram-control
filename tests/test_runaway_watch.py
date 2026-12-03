@@ -828,17 +828,37 @@ class RateLimitTest(unittest.TestCase):
         self.assertEqual(json.loads(h.lines[-1])["suppressed_events"], {"disk-warn": 1, "notice": 1, "warn": 7})
         self.assertNotIn("suppressed_events", json.loads(h.lines[0]))
 
-    def test_would_stop_and_host_critical_are_never_held_back(self):
-        h = Harness(self, {"max_events_per_hour": 2})
+    def test_would_stop_and_host_critical_have_their_own_cap_and_the_first_of_each_always_passes(self):
+        h = Harness(self, {"max_events_per_hour": 2, "max_urgent_events_per_hour": 3})
         wd = h.wd
         for i in range(2):
             self.assertTrue(wd.report(T0 + i, "warn", f"u{i}", lambda: {}))
         self.assertFalse(wd.report(T0 + 2, "warn", "u2", lambda: {}))
-        self.assertTrue(wd.report(T0 + 3, "host-critical", "host", lambda: {}))
-        for i in range(5):
-            self.assertTrue(wd.report(T0 + 4, "would-stop", f"u{i}", lambda: {}))
-        self.assertEqual(json.loads(h.lines[2])["suppressed_events"], {"warn": 1})
-        self.assertFalse(wd.report(T0 + 5, "warn", "u3", lambda: {}))  # they do not use up the cap either way
+        self.assertEqual([wd.report(T0 + 3 + i, "would-stop", f"u{i}", lambda: {}) for i in range(5)],
+                         [True, True, True, False, False])  # they do not use up the ordinary cap, nor it theirs
+        self.assertTrue(wd.report(T0 + 10, "host-critical", "host", lambda: {}))  # the hour's first, over the cap
+        self.assertFalse(wd.report(T0 + 11, "host-critical", "host-2", lambda: {}))
+        self.assertTrue(wd.report(T0 + 3602, "warn", "u9", lambda: {}))
+        self.assertEqual([(r["event"], r.get("suppressed_events")) for r in map(json.loads, h.lines[2:])],
+                         [("would-stop", {"warn": 1}), ("would-stop", None), ("would-stop", None),
+                          ("host-critical", {"would-stop": 2}), ("warn", {"host-critical": 1})])
+
+    def test_at_most_five_would_stops_per_tick_and_the_rest_are_counted(self):
+        h = Harness(self)
+        growers = [leaky(h, 3000 + i, f"t{i}", 6.0 + i / 10, 1.0, T0, cmd=("blender", "-b", f"s{i}.blend"))
+                   for i in range(7)]
+
+        def before(t):
+            for grow in growers:
+                grow(t)
+            h.host.memory(0.03 * h.host.total)
+        h.run(T0, T0 + 1900, before=before)
+        stops = h.events("would-stop")
+        first = [e for e in stops if e["t"] == stops[0]["t"]]
+        self.assertEqual([(e["rank"], e["of"], e["pid"]) for e in first], [(i + 1, 7, 3006 - i) for i in range(5)])
+        later = [e for e in h.events() if e["t"] > stops[0]["t"]]
+        self.assertEqual(later[0]["event"], "host-critical")
+        self.assertEqual(later[0]["suppressed_events"], {"would-stop": 2})
 
     def test_one_events_failure_does_not_stop_the_others(self):
         h, before = runaway(self)
