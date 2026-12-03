@@ -272,6 +272,84 @@ class CommandSummaryTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class PathTest(unittest.TestCase):
+    """A path is logged as its last component: the unit's cwd, a gate scope, a job's log, open directories."""
+
+    def test_paths_are_logged_by_their_last_component(self):
+        h, before = runaway(self)
+        (h.host.proc / "2001/cwd").unlink()
+        os.symlink("/home/ubuntu/clients/acme-merger/render", h.host.proc / "2001/cwd")
+        h.host.disk_file(2001, 8, "big.bin")
+        os.symlink("/dev/shm/chrome-blob (deleted)", h.host.proc / "2001/fd/7")
+
+        def writing(t):
+            before(t)
+            h.host.set(2001, wbytes=int((t - T0) * 40 * 2 ** 20))
+            h.host.disk_free = 2 * GB
+        h.run(T0, T0 + 3600, before=writing)
+        events = {e["event"]: e for e in h.events()}
+        notice = events["notice"]
+        self.assertEqual((notice["unit"], notice["cwd"], notice["log"]), ("run-r2001.scope", "render", "render.log"))
+        disk = events["disk-critical"]
+        self.assertEqual(disk["writers"][0]["unit"], "run-r2001.scope")
+        self.assertEqual(sorted(disk["open_directories"]), ["out (1)", "shm (deleted files) (1)"])
+        for path in ("/home/ubuntu", "acme-merger", "gate.slice", "user.slice", str(h.gate_state), str(h.host.disk / "out")):
+            self.assertNotIn(path, h.output())
+
+
+class CostTest(unittest.TestCase):
+    """Every string an agent controls, at 4 KB in a pathological shape, costs about 8 times what it costs at 512
+    bytes: linear. A pattern that backtracks quadratically costs 64 times as much and fails."""
+
+    SHAPES = {"tokentoken.": "tokentoken.", "--a": "--a", "a.": "a.", "a-": "a-", "a/": "a/", "mixed": MIXED}
+
+    def calls(self, text):
+        h = self.h
+        root = rw.P(pid=4242, ppid=1, comm="node", uid=UID, cmdline=("node", text))
+        cgroup = f"{GATE}/{text}.scope"
+        unit = rw.Unit("scope:" + cgroup, "scope", cgroup, 10)
+        unit.root, unit.members = root, [root.pid]
+
+        def fields():
+            h.wd.fs.cwd = lambda pid: "/" + text
+            return h.wd.unit_fields(unit, T0)
+
+        def directories():
+            h.wd.fs.fd_targets = lambda pid: ["/" + text + "/f", "/" + text + "/g (deleted)"]
+            return h.wd.directories(unit)
+        pieces = [text[i:i + 4] for i in range(0, len(text), 4)]
+        return {"argument": root.command,
+                "bash -c": rw.P(comm="bash", cmdline=("bash", "-c", text)).command,
+                "many arguments": rw.P(comm="node", cmdline=("node", *pieces)).command,
+                "unit fields": fields, "open directories": directories}
+
+    def test_a_4_kb_pathological_input_costs_linear_time(self):
+        self.h = Harness(self)
+        self.h.wd.light_tick(T0)
+
+        def fastest(call, tries, bound=0.0):
+            best = math.inf
+            for _ in range(tries):
+                start = time.perf_counter()
+                call()
+                best = min(best, time.perf_counter() - start)
+                if best < bound:
+                    break
+            return best
+
+        worst = 0.0
+        for name, piece in self.SHAPES.items():
+            small = self.calls(piece * (500 // len(piece)))
+            big = self.calls(piece * (4000 // len(piece)))
+            for form in big:
+                with self.subTest(shape=name, form=form):
+                    bound = 16 * fastest(small[form], 5) + 0.002
+                    cost = fastest(big[form], 3, bound)
+                    worst = max(worst, cost)
+                    self.assertLess(cost, bound)
+        print(f"\nslowest 4 KB input: {worst * 1000:.2f} ms")
+
+
 class EnvironTest(unittest.TestCase):
     def test_only_the_terminal_id_is_kept(self):
         h = Harness(self)
@@ -530,7 +608,7 @@ class WouldStopTest(unittest.TestCase):
         self.assertEqual((stop["rank"], stop["of"]), (1, 1))
         self.assertEqual(stop["owner"], "t1")
         self.assertEqual(stop["lease"]["name"], "render")
-        self.assertEqual(stop["log"], str(jobs / "render.log"))  # the path, never the contents
+        self.assertEqual(stop["log"], "render.log")  # the name, never the contents
         self.assertNotIn("frame", h.output())
         self.assertNotIn(FAKE_COOKIE, h.output())
 
@@ -617,7 +695,7 @@ class WouldStopTest(unittest.TestCase):
             used = 20 * GB + h.host.state[2001]["rss"] + ramp * GB
             h.host.memory(h.host.total - used)
         h.run(T0 - 3 * 3600, T0 + 3600 + 1200, before=before)
-        self.assertNotIn(unit_key("run-r1111"), {e.get("unit") for e in h.events() if e["event"] in ("warn", "would-stop")})
+        self.assertNotIn("run-r1111.scope", {e.get("unit") for e in h.events() if e["event"] in ("warn", "would-stop")})
         stops = h.events("would-stop")
         self.assertTrue(stops)
         self.assertEqual({e["target"]["pid"] for e in stops}, {2001})
@@ -643,19 +721,20 @@ class WouldStopTest(unittest.TestCase):
         # grace 300 s + a covered 5-min fast window (less 1.5 full ticks of slack) = 9.5 min
         self.assertEqual(first, 570)
 
-    def test_the_log_path_is_given_only_when_redaction_left_the_job_name_alone(self):
-        for job, hinted in (("render", True), (FAKE_HEX[:32], False)):
-            with self.subTest(hinted=hinted):
+    def test_a_lease_field_not_shaped_like_a_gate_name_is_never_logged(self):
+        for job, pool, logged in (("render", "job", True), ("x y/../" + PW, "job", False),
+                                  ("render", "job " + PW, False)):
+            with self.subTest(job=job, pool=pool):
                 h = Harness(self)
                 h.agent(1000, "t1")
                 h.host.add(1005, 1000, "bash", ["/bin/bash"])
                 h.host.add(2000, 1005, "python3", ["python3", "/x/resource-gate.py", "run", "--pool", "job"])
-                h.lease("job-1", 2000, "t1", pool="job", job=job)
+                h.lease("job-1", 2000, "t1", pool=pool, job=job)
                 update = leaky(h, 2001, "t1", 1.4, 3.5, T0, cgroup=scope("run-r2001"))
                 h.run(T0, T0 + 2 * 3600, before=update)
                 notice = h.events("notice")[0]
-                self.assertEqual("log" in notice, hinted)
-                self.assertNotIn(FAKE_HEX[:32], h.output())
+                self.assertEqual("log" in notice, logged)
+                self.assertNotIn(PW, h.output())
 
 
 def disk_writer(test, cfg=None):
@@ -688,8 +767,7 @@ class DiskTest(unittest.TestCase):
         self.assertEqual([w["pid"] for w in event["writers"]], [1006, 1007])
         self.assertAlmostEqual(event["writers"][0]["mb_s"], 50, delta=1)
         self.assertIn("evidence, not proof", event["writers_note"])
-        self.assertIn("/dev/shm/ (deleted files) (1)", event["open_directories"])
-        self.assertIn(str(h.host.disk / "out") + "/ (1)", event["open_directories"])
+        self.assertEqual(sorted(event["open_directories"]), ["out (1)", "shm (deleted files) (1)"])
         self.assertEqual(event["writers"][0]["owner"], "t1")
 
     def test_one_disk_event_per_level_per_episode_listing_writers_from_every_unit(self):
@@ -785,7 +863,7 @@ class RateLimitTest(unittest.TestCase):
         h.run(T0, T0 + 3600, step=5, before=both)
         kinds = {e["event"] for e in h.events()}
         self.assertTrue({"warn", "would-stop", "host-critical", "disk-critical", "tick-failed"} <= kinds, kinds)
-        self.assertEqual({e["unit"] for e in h.events() if e["event"] in ("warn", "would-stop")}, {unit_key("run-r2001")})
+        self.assertEqual({e["unit"] for e in h.events() if e["event"] in ("warn", "would-stop")}, {"run-r2001.scope"})
         failures = h.events("tick-failed")
         self.assertTrue(all(b["t"] - a["t"] >= 1800 for a, b in zip(failures, failures[1:])))  # once per error type
         self.assertEqual(failures[0]["error"], "KeyError")
@@ -849,16 +927,19 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["event"], "warn")
 
     def test_the_worst_case_line_is_under_16_kb(self):
-        """Every string an agent controls at its longest, in characters that JSON escapes to six bytes each."""
-        wide = " ".join(["\u00fc" * 250] * 20)
-        cmd = ["blender"] + [wide] * 40
+        """Every string an agent controls at its longest: the longest command summary, and cwd and directory names
+        in characters that JSON escapes to six bytes each."""
+        wide = "\u00fc" * 250
+        cmd = ["pnpm", "run-script", "s" * 64] + ["--" + "o" * 31] * 9 + [wide] * 40
         h, before = runaway(self, cmd=tuple(cmd))
-        for i in range(12):  # a full unit table of long commands
-            h.host.add(5000 + i, 500, "node", ["node"] + [wide] * 40, rss=(0.5 + i / 10) * GB,
+        for i in range(12):  # a full unit table of the longest commands
+            h.host.add(5000 + i, 500, "node", ["node", "x" * 64] + ["--" + "o" * 31] * 9, rss=(0.5 + i / 10) * GB,
                        env={"HC_TERMINAL_ID": "t5"})
         for pid in (2001, 5000):
+            (h.host.proc / str(pid) / "cwd").unlink()
+            os.symlink("/" + wide, h.host.proc / str(pid) / "cwd")
             for fd in range(10, 16):
-                os.symlink("/" + "/".join(["\u00e9" * 60] * 6) + f"/{fd}", h.host.proc / str(pid) / "fd" / str(fd))
+                os.symlink("/" + "/".join(["\u00e9" * 60 + str(fd)] * 6) + "/f", h.host.proc / str(pid) / "fd" / str(fd))
             h.host.set(pid, wbytes=0)
 
         def worst(t):
@@ -872,6 +953,7 @@ class OutputTest(unittest.TestCase):
         longest = max(len(line.encode()) for line in h.lines)
         print(f"\nlongest line {longest} bytes over {len(h.lines)} lines")
         self.assertLess(longest, 16 * 1024)
+        self.assertNotIn('"clipped"', h.output())
 
     def test_any_record_is_cut_to_the_line_limit(self):
         huge = {"t": T0, "event": "warn", "host": "h", "unit": "\u00fc" * 5000,
@@ -1278,7 +1360,7 @@ class OutageReplayTest(unittest.TestCase):
 
         h.run(midnight + self.START, midnight + self.END, step=5, before=before)
 
-        unit = unit_key("run-r2001")
+        unit = "run-r2001.scope"
         times = {}
         for kind in ("notice", "warn", "would-stop"):
             hits = h.events(kind, unit)
@@ -1306,7 +1388,7 @@ class OutageReplayTest(unittest.TestCase):
         notice = h.events("notice", unit)[0]
         self.assertEqual(notice["owner"], "t1")
         self.assertIn("leak_fit", notice)
-        self.assertTrue(notice["log"].endswith("jobs/render.log"))
+        self.assertEqual(notice["log"], "render.log")
         self.assertNotIn("Fra:1203", h.output())
         self.assertLessEqual(len(h.lines), 30)  # seven hours, a few dozen lines at most
 

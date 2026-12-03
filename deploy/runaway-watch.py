@@ -8,8 +8,9 @@ runaway-watch once [--config PATH]      one scan: print the host and the largest
 runaway-watch check-config [PATH]       validate a config file and print the settings that would apply
 
 Thresholds, stages and the reasoning behind them are in docs/runaway-watch.md. Inputs are /proc,
-/sys/fs/cgroup, the gate's lease files (read only) and this program's own config. Text read from agents or
-leases is logged redacted, never acted on.
+/sys/fs/cgroup, the gate's lease files (read only) and this program's own config. Nothing read from agents or
+leases is acted on, and none of it is logged as is: a command as a summary without argument values, a path as
+its last component, a lease's names only when they are shaped like the gate's.
 """
 from __future__ import annotations
 
@@ -37,7 +38,6 @@ XDG_STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")
 DEFAULT_CONFIG = Path("/etc/runaway-watch/config.json")
 TERMINAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,63}")
 JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}")
-GATE_SCOPE = re.compile(r"/gate(?:-background)?\.slice/[^/]+\.(?:scope|service)$")
 SHELLS = {"bash", "sh", "zsh", "dash", "fish"}
 NOTICE, WARN, STOP = 1, 2, 3
 INF = float("inf")
@@ -45,8 +45,6 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 CONFIG_MAX_BYTES = 64 * 1024
 LEASE_MAX_BYTES = 16 * 1024
 CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
-TEXT_MAX_CHARS = 4096    # any other text is cut to this before redaction
-TABLE_COMMAND_CHARS = 300  # an open-directory name
 LINE_MAX_BYTES = 15 * 1024  # one log line, well under journald's LineMax (48K)
 # Never held back by max_events_per_hour: the events an operator most needs.
 UNCAPPED = {"would-stop", "host-critical"}
@@ -200,91 +198,6 @@ def epoch(value) -> float | None:
 
 # ---------------------------------------------------------------- privacy
 
-SENSITIVE = r"[A-Za-z0-9_.-]*(?:token|secret|key|password|passwd|auth|credential|cookie|session)[A-Za-z0-9_.-]*"
-VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"',;&|]+)"
-UPTO = r"[^\n;&|]*?"  # the rest of one shell command
-REDACTIONS = [
-    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]*:[^/\s@]+@"), r"\1[REDACTED]@"),
-    (re.compile(rf"(?i)(\"{SENSITIVE}\"\s*:\s*)\"[^\"]*\""), r'\1"[REDACTED]"'),
-    (re.compile(rf"(?i)(--?{SENSITIVE})(=|\s+){VALUE}"), r"\1\2[REDACTED]"),
-    (re.compile(rf"(?i)((?<![\w-]){SENSITIVE})(\s*[=:]\s*){VALUE}"), r"\1\2[REDACTED]"),
-    # Secrets passed to well-known tools inside a shell string (bash -c '...').
-    (re.compile(rf"(\bcurl\b{UPTO}\s(?:-[uU]\s*|--(?:proxy-)?user(?:\s+|=))){VALUE}"), r"\1[REDACTED]"),
-    (re.compile(rf"(\bsshpass\b{UPTO}\s-p\s*){VALUE}"), r"\1[REDACTED]"),
-    (re.compile(rf"(\bdocker\s+login\b{UPTO}\s(?:-p|--password)(?:\s+|=)){VALUE}"), r"\1[REDACTED]"),
-    (re.compile(rf"(\bredis-cli\b{UPTO}\s(?:-a|--pass)(?:\s+|=)){VALUE}"), r"\1[REDACTED]"),
-    (re.compile(rf"(\btwine\b{UPTO}\s(?:-p\s*|--password(?:\s+|=))){VALUE}"), r"\1[REDACTED]"),
-    (re.compile(rf"(\blftp\b{UPTO}\s-u\s+)[^\s,]*,{VALUE}"), r"\1[REDACTED]"),  # lftp -u user,PW
-    (re.compile(rf"(\bsmbclient\b{UPTO}\s(?:-U\s*|--user(?:\s+|=)))[^\s%]*%{VALUE}"), r"\1[REDACTED]"),  # -U user%PW
-    # htpasswd -b (batch) takes the password as its last argument.
-    (re.compile(rf"(\bhtpasswd\b{UPTO}\s-[A-Za-z]*b[A-Za-z]*\s[^\n;&|]*\s){VALUE}(?=\s*(?:$|[\n;&|]))"), r"\1[REDACTED]"),
-    (re.compile(rf"((?<![\w-])--?(?:[\w.]+[-_])?pass)(?![\w-])(=|\s+){VALUE}"), r"\1\2[REDACTED]"),  # --pass, --db-pass
-    (re.compile(rf"(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b{UPTO}\s-p)(?=[^\s]){VALUE}"), r"\1[REDACTED]"),
-    (re.compile(rf"\b(echo|printf)\b[^|\n;&]*(\|\s*sudo\b{UPTO}\s(?:-S|--stdin)\b)"), r"\1 [REDACTED] \2"),
-    (re.compile(rf"\bpass:{VALUE}"), "pass:[REDACTED]"),  # openssl -pass/-passin/-passout pass:SECRET
-    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
-    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
-    (re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?"), "[REDACTED]"),  # JWT
-]
-LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # candidates; _long_secret decides
-HEX = re.compile(r"[0-9a-fA-F]{32,}")
-
-
-def _random_looking(text: str) -> bool:
-    """Hex, or base64 (digits optional) of 32+ characters; with - or _ in it, it must also mix in digits."""
-    core = text.strip("=")
-    if len(core) < 32:
-        return False
-    if HEX.fullmatch(core):
-        return True
-    upper, lower = any(c.isupper() for c in core), any(c.islower() for c in core)
-    if "-" in core or "_" in core:
-        return upper and lower and any(c.isdigit() for c in core)
-    return upper and lower
-
-
-def _base64_with_separators(run: str) -> bool:
-    """32+ characters of base64 with '/' or '+' in it and no digits (a path starts with / or ~, or is one case)."""
-    core = run.strip("=")
-    return (len(run) >= 32 and ("+" in core or "/" in core) and not any(c.isdigit() for c in core)
-            and any(c.isupper() for c in core) and any(c.islower() for c in core)
-            and ("+" in core or not run.startswith(("/", "~"))))
-
-
-def _long_secret(match: re.Match) -> str:
-    run = match.group(0)
-    if _base64_with_separators(run):
-        return "[REDACTED]"
-    if "/" not in run:
-        return "[REDACTED]" if _random_looking(run) else run
-    parts = run.split("/")
-    if not run.startswith(("/", ".", "~")) and all(_random_looking(p) or len(p) < 32 and any(c.isdigit() for c in p)
-                                                    and any(c.isupper() for c in p) for p in parts if p):
-        return "[REDACTED]"
-    return "/".join("[REDACTED]" if len(p) >= 32 and _random_looking(p) else p for p in parts)
-
-
-def clip(text: str, limit: int) -> str:
-    """At most `limit` characters. A cut goes back to the last space, so it never leaves the head of a token
-    that the patterns would no longer recognise."""
-    if len(text) <= limit:
-        return text
-    head = text[:limit]
-    return head[:max(head.rfind(" "), head.rfind("\t")) + 1] + "[...]"
-
-
-def redact(text: str) -> str:
-    """Hide anything that looks like a credential. The input is clipped to TEXT_MAX_CHARS first, so the cost is
-    bounded whatever the input."""
-    text = clip(text, TEXT_MAX_CHARS)
-    for pattern, replacement in REDACTIONS:
-        text = pattern.sub(replacement, text)
-    return LONG_RUN.sub(_long_secret, text)
-
-
 NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}")  # a program, script, module or subcommand that may be logged
 LONG_OPTION = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_.-]{0,30}")
 SUMMARY_OPTIONS = 8
@@ -321,6 +234,18 @@ def name_of(path: str) -> str | None:
     """The last component of a path, if it is a plain name of at most 64 characters."""
     base = path.rpartition("/")[2]
     return base if NAME.fullmatch(base) else None
+
+
+def last_part(path: str) -> str:
+    """The last component of a path, at most 64 characters; "/" for the root."""
+    return path.rstrip("/").rpartition("/")[2][:64] or "/"
+
+
+def gate_scope(cgroup: str) -> bool:
+    """A *.scope or *.service directly under gate.slice or gate-background.slice."""
+    parent, _, leaf = cgroup.rpartition("/")
+    stem, _, kind = leaf.rpartition(".")
+    return parent.endswith(("/gate.slice", "/gate-background.slice")) and bool(stem) and kind in ("scope", "service")
 
 
 def first_command(code: str) -> str | None:
@@ -631,6 +556,11 @@ class Unit:
         self.proj = INF
 
 
+def unit_name(unit: Unit) -> str:
+    """What a unit is logged as: a gate scope's systemd name (run-r<hex>.scope), or tree:<pid>:<start>."""
+    return unit.cgroup.rpartition("/")[2] if unit.kind == "scope" else unit.key
+
+
 # ---------------------------------------------------------------- the observer
 
 class Observer:
@@ -669,7 +599,7 @@ class Observer:
         """Log one event: the same event for the same scope (a unit, the host or the disk) at most once every
         event_repeat_min, and at most max_events_per_hour events in all, except would-stop and host-critical,
         which are never held back. `build` makes the fields only when the event is actually logged, so nothing
-        is read or redacted for an event that is not; if it fails, nothing is recorded as sent."""
+        is read or summarized for an event that is not; if it fails, nothing is recorded as sent."""
         key = (scope, event)
         last = self.sent.get(key)
         if last is not None and now - last < self.cfg["event_repeat_min"] * 60:
@@ -694,7 +624,7 @@ class Observer:
     def failed(self, now: float, exc: BaseException, during: str) -> None:
         """Log an exception as tick-failed, once per error type every event_repeat_min, and carry on. Only its
         type, the event it broke and where in this file it happened are logged, never its message: a message can
-        quote anything the observer read, and redaction only knows secret-shaped text."""
+        quote anything the observer read."""
         error = type(exc).__name__
         self.report(now, "tick-failed", "host:" + error,
                     lambda: {"error": error, "during": during, "where": raised_at(exc)})
@@ -799,13 +729,13 @@ class Observer:
             pid, started = raw.get("pid"), epoch(raw.get("started"))
             if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid < 2 ** 22 or started is None:
                 continue  # a lease without a sane pid and start time is skipped
-            terminal = str(raw.get("terminal") or "")
+            terminal, pool, name = (str(raw.get(key) or "") for key in ("terminal", "pool", "name"))
             slot = raw.get("slot")
             leases[pid] = {
-                "pool": str(raw.get("pool", ""))[:20],
+                "pool": pool if NAME.fullmatch(pool) else None,
                 "slot": slot if isinstance(slot, int) and not isinstance(slot, bool) and 0 <= slot < 1000 else None,
                 "pid": pid, "terminal": terminal if TERMINAL.fullmatch(terminal) else "",
-                "name": str(raw.get("name", ""))[:60], "started": started,
+                "name": name if JOB_NAME.fullmatch(name) else None, "started": started,
             }
         return leases
 
@@ -833,7 +763,7 @@ class Observer:
         """Owner of a process: 1 gate scope -> lease, 2 its own HC_TERMINAL_ID, 3 nearest agent ancestor's, 4 unowned.
         No command text is built here: labels are made only when an event is logged."""
         p = self.procs[pid]
-        lease = self.lease_for(pid, leases) if GATE_SCOPE.search(p.cgroup or "") else None
+        lease = self.lease_for(pid, leases) if gate_scope(p.cgroup or "") else None
         if lease and lease["terminal"]:
             return {"terminal": lease["terminal"], "via": "gate lease", "lease": lease}
         extra = {"lease": lease} if lease else {}
@@ -842,7 +772,7 @@ class Observer:
         cur, steps = self.procs.get(p.ppid), 0
         while cur and cur.pid > 1 and steps < 64:
             if self.is_agent(cur):
-                return {"terminal": cur.terminal, "via": f"agent ancestor {redact(cur.comm)} pid {cur.pid}", **extra}
+                return {"terminal": cur.terminal, "via": f"agent ancestor {name_of(cur.comm) or '?'} pid {cur.pid}", **extra}
             cur, steps = self.procs.get(cur.ppid), steps + 1
         return {"terminal": "", "via": f"unowned (uid {p.uid})", **extra}
 
@@ -852,7 +782,7 @@ class Observer:
         for p in self.procs.values():
             if p.pid <= 2 or p.pid == self.pid or (not p.cmdline and not p.rss):
                 continue
-            if GATE_SCOPE.search(p.cgroup or ""):
+            if gate_scope(p.cgroup or ""):
                 key, kind = "scope:" + p.cgroup, "scope"
             else:
                 root = self.tree_root(p)
@@ -1048,8 +978,8 @@ class Observer:
     def unit_fields(self, unit: Unit, now: float, proj: float | None = None) -> dict:
         root, owner = unit.root, unit.owner
         fields = {
-            "unit": redact(unit.key), "unit_kind": unit.kind, "pid": root.pid, "command": root.command(),
-            "cwd": redact(self.fs.cwd(root.pid)), "owner": owner.get("terminal") or None, "owner_via": owner["via"],
+            "unit": unit_name(unit), "unit_kind": unit.kind, "pid": root.pid, "command": root.command(),
+            "cwd": last_part(self.fs.cwd(root.pid)), "owner": owner.get("terminal") or None, "owner_via": owner["via"],
             "size_bytes": unit.size, "peak_bytes": unit.peak, "pct_ram": rounded(100 * unit.size / self.host.total, 1),
             "size_basis": ("cgroup memory.current minus page cache, plus shmem and swap" if unit.kind == "scope" else
                            "summed RSS + swap of its processes; pages shared between them are counted more than once"),
@@ -1064,11 +994,11 @@ class Observer:
                                   "window_min": self.cfg["leak_window_min"]}
         lease = owner.get("lease")
         if lease:
-            fields["lease"] = {"pool": redact(lease["pool"]), "slot": lease["slot"], "name": redact(lease["name"]),
+            fields["lease"] = {"pool": lease["pool"], "slot": lease["slot"], "name": lease["name"],
                                "age_min": rounded((now - lease["started"]) / 60, 1)}
             name = lease["name"]
-            if lease["pool"] == "job" and JOB_NAME.fullmatch(name) and redact(name) == name:
-                fields["log"] = str(self.gate_state / "jobs" / f"{name}.log")
+            if lease["pool"] == "job" and name:
+                fields["log"] = f"{name}.log"
                 fields["journal"] = f"journalctl --user -u gate-job-{name}"
         return fields
 
@@ -1115,7 +1045,7 @@ class Observer:
             return {"level": level, "disk_path": c["disk_path"], "disk_free_bytes": host.disk_free,
                     "fill_gb_h": rounded(loss * 3600 / GB), "projected_full_min": rounded(proj, 1),
                     "writers": [{"pid": p.pid, "command": p.command(), "mb_s": rounded(rate / MB, 1),
-                                 "unit": redact(unit.key), "owner": unit.owner.get("terminal") or None,
+                                 "unit": unit_name(unit), "owner": unit.owner.get("terminal") or None,
                                  "owner_via": unit.owner["via"]} for unit, p, rate in writers],
                     "writers_note": "evidence, not proof: write_bytes counts writes to every filesystem",
                     "open_directories": self.directories(writers[0][0]) if writers else []}
@@ -1133,8 +1063,8 @@ class Observer:
                 deleted = target.endswith(" (deleted)")
                 target = target[:-10] if deleted else target
                 if target.startswith("/") and (not target.startswith(("/dev/", "/proc/", "/sys/")) or target.startswith("/dev/shm/")):
-                    counts[os.path.dirname(target) + ("/ (deleted files)" if deleted else "/")] += 1
-        return [f"{clip(redact(d), TABLE_COMMAND_CHARS)} ({n})" for d, n in counts.most_common(5)]
+                    counts[last_part(os.path.dirname(target)) + (" (deleted files)" if deleted else "")] += 1
+        return [f"{d} ({n})" for d, n in counts.most_common(5)]
 
 
 # ---------------------------------------------------------------- service plumbing
@@ -1168,9 +1098,9 @@ def raised_at(exc: BaseException) -> str | None:
 
 
 def shrink(value, chars: int):
-    """Every string in a record clipped to `chars` (after redaction, so clipping hides more, never less)."""
+    """Every string in a record cut to `chars`."""
     if isinstance(value, str):
-        return clip(value, chars)
+        return value if len(value) <= chars else value[:chars] + "[...]"
     if isinstance(value, list):
         return [shrink(item, chars) for item in value[:20]]
     if isinstance(value, dict):
