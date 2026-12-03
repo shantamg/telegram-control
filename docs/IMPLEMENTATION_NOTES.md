@@ -2853,14 +2853,42 @@ Every systemd-run the gate starts now passes a fixed description: `gate run
 <terminal> <name>` for a run's scope (and its probe), `gate job <terminal>
 <name>` for a `gate job` service; the terminal is left out when
 `HC_TERMINAL_ID` is unset. systemd keeps its generated unit name. Not checked
-on a Linux host yet: whether any other journal line carries the argv. Known
-from systemd's behavior, not observed here: journal entries for a `gate job`
-unit's output carry the trusted field `_CMDLINE` of the process that opened
-the stream, which is the inner `resource-gate.py run ... -- <command>`, so
-the command still reaches the user's journal file (`journalctl --user -o
-verbose`; readable by the same root, adm and systemd-journal readers) though
-not syslog, whose lines carry only the message. A `gate run` scope inherits
-the caller's terminal and writes nothing to the journal.
+on a Linux host yet: whether any other journal line carries the argv. A
+`gate run` scope inherits the caller's terminal and writes nothing to the
+journal.
+
+A `gate job` unit used to start `resource-gate.py run ... -- <command>`.
+Known from systemd's behavior, not observed here: systemd stores that argv
+as the unit's `ExecStart` (shown by `systemctl --user status` and `show`),
+and journal entries for the unit's output carry the trusted field
+`_CMDLINE` of the process that opened the stream, that same inner run, so
+the command reached the user's journal file (`journalctl --user -o
+verbose`; readable by root, adm and systemd-journal readers). `gate job`
+now writes the command as a JSON list to a new 0600 file,
+`~/.local/state/resource-gate/jobs/<name>.<random>.cmd` (`mkstemp` in the
+0700 `jobs/`), and the unit runs `resource-gate.py run --wait --pool job
+--name <name> [--mem N] --command-file <path>`. The inner run reads the
+file and deletes it when the run ends, whatever its outcome (also when it
+is refused, times out waiting, or the file is unreadable). A waiter that
+re-executes after a gate update keeps the file, because `exec` skips the
+cleanup and the new process reads the same path from `sys.argv`. When the
+gate is off, the inner run starts the command as a child instead of
+`exec`ing it, so the process journald attributes the output to never
+becomes the command; a plain `gate run` still `exec`s. If `systemd-run`
+(or, on macOS, starting the background process) fails, the file is
+deleted before the error propagates.
+
+What changes for operators: `systemctl --user status gate-job-<name>`
+shows `--command-file <path>` where the command was, though its process
+tree (read live from `/proc`, as `ps` does) still lists the running
+command. `gate status` shows the job's summary, and while the job runs the
+owner can read the full command with `cat` on its `.cmd` file. A unit is
+transient with no `Restart=`, so systemd never restarts a job on its own;
+`systemctl --user restart gate-job-<name>` while it runs now fails, since
+the stopped inner run deletes the file, with "no command in <path>; start
+the job again with gate job". A `.cmd` file stays behind only if the inner
+run dies without unwinding (SIGKILL, the host losing power); it is
+readable only by the owner and safe to delete.
 
 `memory.jsonl` is opened with mode 0600, and a file wider than that (one an
 older gate created) is narrowed with `fchmod` on the next write; a failed

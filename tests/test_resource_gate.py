@@ -471,6 +471,29 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
         self.assertIn("updated while waiting", err)
 
+    def test_a_job_waiter_keeps_its_command_file_across_a_gate_update(self):
+        home = Path(self.directory.name) / "home"
+        installed = home / ".local/share/herdr-tools/resource-gate.py"
+        installed.parent.mkdir(parents=True)
+        installed.write_text(GATE.read_text())
+        env = {**self.env, "HOME": str(home)}
+        holder = subprocess.Popen([sys.executable, str(installed), "run", "--pool", "job", "--name", "holder", "--",
+                                   "sleep", "8"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.await_status("holder")
+        path = Path(self.env["XDG_STATE_HOME"]) / "resource-gate/jobs/render.x.cmd"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(["echo", "ran"]))
+        waiter = subprocess.Popen([sys.executable, str(installed), "run", "--wait", "--pool", "job", "--name", "render",
+                                   "--command-file", str(path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        time.sleep(2)
+        installed.write_text(GATE.read_text() + "\n# updated\n")
+        out, err = waiter.communicate(timeout=60)
+        holder.wait()
+        self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
+        self.assertIn("updated while waiting", err)
+        self.assertFalse(path.exists())
+
     def test_crashed_holder_lease_is_reclaimed(self):
         holder = self.hold_slot()
         holder.kill()
@@ -645,7 +668,7 @@ class MemoryTest(unittest.TestCase):
         (self.root / "config/config.json").write_text(json.dumps(
             config or {key: value for key, value in RELAXED.items() if key != "mem"}))
         args = argparse.Namespace(**{"command": ["--", *command], "pool": None, "name": None, "wait": False,
-                                     "max_wait": None, "mem": None, **options})
+                                     "max_wait": None, "mem": None, "command_file": None, **options})
         saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
             with mock.patch.object(gate, "held_by_ancestor", return_value=False):
@@ -956,7 +979,7 @@ class MemoryTest(unittest.TestCase):
             gate.job(argparse.Namespace(name="render", command=["--", "blender", "-b"], mem=10 * GiB))
         inner = calls[0][calls[0].index("--") + 1:]
         self.assertEqual(inner[inner.index("--mem"):inner.index("--mem") + 2], ["--mem", str(10 * GiB)])
-        self.assertEqual(inner[-3:], ["--", "blender", "-b"])
+        self.assertEqual(inner[-2], "--command-file")
 
     # ------------------------------------------------------------ review fixes
 
@@ -1000,6 +1023,52 @@ class MemoryTest(unittest.TestCase):
         one_slot = {**{key: value for key, value in RELAXED.items() if key != "mem"}, "heavy_slots": 1}
         with mock.patch.object(gate.shutil, "which", return_value=None):
             self.assertEqual([self.run_gate(["true"], config=one_slot) for _ in range(2)], [0, 0])
+
+    def test_a_jobs_command_is_not_in_its_units_argv(self):
+        calls = self.fake_systemd()
+        with mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", PW],
+                                                         mem=None)), 0)
+        [service] = calls
+        self.assertEqual([arg for arg in service if PW in arg], [])
+        path = Path(service[service.index("--command-file") + 1])
+        self.assertEqual((path.parent, stat.S_IMODE(path.stat().st_mode)), (self.state / "jobs", 0o600))
+        self.assertEqual(json.loads(path.read_text()), ["blender", "--key", PW])
+
+    def test_a_job_that_systemd_refuses_leaves_no_command_file(self):
+        def refuse(args, **_kwargs):
+            raise subprocess.CalledProcessError(1, args)
+
+        with mock.patch.object(gate.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(gate.subprocess, "run", refuse), \
+                mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+            gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", PW], mem=None))
+        self.assertEqual(list((self.state / "jobs").glob("*")), [])
+
+    def command_file(self, command):
+        path = self.state / "jobs" / "render.x.cmd"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(command))
+        return path
+
+    def test_a_job_runs_the_command_from_its_file_and_removes_it(self):
+        path = self.command_file(["sh", "-c", "exit 4", PW])
+        with mock.patch.object(gate.shutil, "which", return_value=None):
+            self.assertEqual(self.run_gate([], command_file=str(path), pool="job", name="render"), 4)
+        self.assertFalse(path.exists())
+        path.write_text("not json")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            self.run_gate([], command_file=str(path), pool="job")
+        self.assertIn("start the job again with gate job", str(stopped.exception.code))
+        self.assertFalse(path.exists())
+
+    def test_a_job_run_with_the_gate_off_keeps_its_command_out_of_its_own_argv(self):
+        gate.OFF.write_text("testing\n")
+        path = self.command_file(["sh", "-c", "exit 6"])
+        with mock.patch.object(gate.os, "execvp", side_effect=AssertionError("exec")):
+            self.assertEqual(self.run_gate([], command_file=str(path), pool="job"), 6)
+        self.assertFalse(path.exists())
 
     def test_every_linux_fallback_without_the_limit_warns(self):
         sidecar = self.state / "scopes/1.json"
@@ -1226,7 +1295,7 @@ class MemoryTest(unittest.TestCase):
         log = self.root / "systemd-run.log"
         (self.root / "config/config.json").write_text(json.dumps({**RELAXED, "mem_enforce": True}))
         args = argparse.Namespace(command=["--", "sh", "-c", "exit 4"], pool="job", name="render",
-                                  wait=False, max_wait=None, mem=None)
+                                  wait=False, max_wait=None, mem=None, command_file=None)
         saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log)}
         try:

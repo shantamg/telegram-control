@@ -953,13 +953,44 @@ def command_argv(command: list[str]) -> list[str]:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.command_file:
+        path = Path(args.command_file)
+        try:
+            return gated_run(args, job_command(path), private=True)
+        finally:
+            path.unlink(missing_ok=True)  # an exec (waiter re-exec after an update) skips this and keeps it
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("gate run: give a command")
+    return gated_run(args, command, private=False)
+
+
+def job_command(path: Path) -> list[str]:
+    """The command `gate job` wrote for its inner run (see job)."""
+    try:
+        command = json.loads(path.read_text())
+    except (OSError, ValueError):
+        command = None
+    if not (isinstance(command, list) and command and all(isinstance(arg, str) for arg in command)):
+        sys.exit(f"gate run: no command in {path}; start the job again with gate job")
+    return command
+
+
+def run_directly(argv: list[str], private: bool) -> int:
+    """Run argv without the gate. A job's command stays a child instead of replacing this process, whose argv
+    journald records with the unit's output."""
+    if not private:
+        os.execvp(argv[0], argv)
+    child = subprocess.Popen(argv)
+    forward_signals(child)
+    return shell_code(child.wait())
+
+
+def gated_run(args: argparse.Namespace, command: list[str], private: bool) -> int:
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
     if OFF.exists() or held_by_ancestor():
-        os.execvp(argv[0], argv)
+        return run_directly(argv, private)
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
@@ -984,7 +1015,7 @@ def run(args: argparse.Namespace) -> int:
         if fd is None:
             return REFUSED
         if fd == TURNED_OFF:
-            os.execvp(argv[0], argv)
+            return run_directly(argv, private)
     marker.unlink(missing_ok=True)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
     sidecar = STATE / "scopes" / f"{record['pid']}.json"
@@ -1373,8 +1404,22 @@ def job(args: argparse.Namespace) -> int:
         print(impossible, file=sys.stderr)
         return REFUSED
     mem = ["--mem", str(args.mem)] if args.mem else []
+    # The command goes to the inner run in a private file, not in its argv, which systemd stores as the unit's
+    # ExecStart and journald attaches (_CMDLINE) to every line the job prints. The inner run deletes it when done.
+    private_dir(STATE / "jobs")
+    fd, command_file = tempfile.mkstemp(prefix=f"{args.name}.", suffix=".cmd", dir=STATE / "jobs")
+    with os.fdopen(fd, "w") as stream:
+        json.dump(command, stream)
     inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, *mem,
-             "--", *command]
+             "--command-file", command_file]
+    try:
+        return start_job(args, cfg, inner)
+    except BaseException:
+        Path(command_file).unlink(missing_ok=True)
+        raise
+
+
+def start_job(args: argparse.Namespace, cfg: dict, inner: list[str]) -> int:
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
         who = os.environ.get("HC_TERMINAL_ID", "")
@@ -1576,6 +1621,7 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--mem", type=mem_request, help="memory to reserve before starting; also a hard limit when mem_enforce is on")
+    p.add_argument("--command-file", help=argparse.SUPPRESS)  # internal: how gate job passes its command
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("job")
