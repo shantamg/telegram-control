@@ -20,9 +20,10 @@ is kept on a separate branch for later and is not part of this program.
 ## What it reads
 
 Its only inputs are `/proc`, `/sys/fs/cgroup`, the gate's lease files
-(`~/.local/state/resource-gate/*.json`, read only) and its own config. Text
-from agents and leases is logged redacted and never acted on. Log files are
-named in events, never read.
+(`~/.local/state/resource-gate/*.json`, read only) and its own config.
+Nothing it reads from agents or leases is acted on, and none of it is logged
+as is (see "Event fields and privacy"). Log files are named in events, never
+read. Only the first 4 KB of a process's command line is read.
 
 | Every 5 s (light tick) | Every 30 s (full tick) |
 | --- | --- |
@@ -91,7 +92,7 @@ holds.
 | --- | --- |
 | `notice` | a unit with a steady leak, or growing with projected exhaustion < 2 h |
 | `warn` | a growing unit, and projected exhaustion < 30 min or the host at warn or critical |
-| `would-stop` | a runaway while the host is critical. Every such unit gets one, ranked by evidence: steady leak, then sustained, then fast growth, then slope (`rank` of `of`) |
+| `would-stop` | a runaway while the host is critical, ranked by evidence: steady leak, then sustained, then fast growth, then slope (`rank` of `of`). The five highest-ranked get one each per tick; the rest are counted in `suppressed_events` |
 | `host-warn`, `host-critical` | the host level, its reasons and the ten largest units |
 | `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB). One event per level per low-disk episode for the whole host, listing the top writers from every unit |
 | `scan-skipped` | memory PSI `full avg10` >= 20%: the full scan is skipped and the cached unit table used for up to 5 min |
@@ -121,61 +122,78 @@ says so.
 
 - The same event for the same unit (or the host) at most once every
   `event_repeat_min` (30 min). Disk levels are once per episode, as above.
-- At most `max_events_per_hour` (60) events in any hour, across the host,
-  except `would-stop` and `host-critical`, which are never held back (and do
-  not count toward the cap). Events over the cap are dropped. The next event
-  that is logged carries `suppressed_events`: for each event kind, the
-  number of distinct events held back.
-- An event's fields (command lines, cwd, open files) are read and redacted
-  only when the event is actually logged. If building them fails, nothing
-  is recorded as sent, so the event is tried again.
+- At most `max_events_per_hour` (60) events in any hour, across the host.
+  `would-stop` and `host-critical` do not count toward that cap; they have
+  their own, `max_urgent_events_per_hour` (10). The first `would-stop` and
+  the first `host-critical` in any hour are logged even when that cap is
+  full, so a real emergency is never silent.
+- At most five `would-stop` events per tick, for the five highest-ranked
+  runaways.
+- Events over a cap are dropped. The next event that is logged carries
+  `suppressed_events`: for each event kind, the number of distinct events
+  held back.
+- An event's fields (command summaries, cwd, open files) are read only when
+  the event is actually logged. If building them fails, nothing is recorded
+  as sent, so the event is tried again.
 - Every line is at most 15 KB, well under journald's 48 KB `LineMax`, so a
-  record is never split. The unit table in a host event clips each command
-  to 300 characters, and so are open-directory names. A record that would
-  still be longer has its strings clipped (and says `"clipped": true`).
+  record is never split. A record that would be longer has its strings
+  clipped (and says `"clipped": true`). With every agent-controlled string
+  at its longest, the longest line the tests produce is 4954 bytes (a
+  `host-critical` with ten table rows).
 - The program keeps no history of what it logged beyond the dedup times;
   the event list exists only when tests ask for one.
 
-The outage replay below produces 14 lines in seven hours.
+**Worst case per day.** At most 60 ordinary and 11 urgent lines an hour
+(10, plus the hour's first `host-critical` once `would-stop` has filled the
+cap), so 1704 lines a day. At the 15 KB line limit that is 26.2 MB a day;
+at the longest line the tests can produce (4954 bytes) it is 8.4 MB. A
+crash loop adds one `started` line (about 150 bytes) per restart, every 5 s
+at most: 2.6 MB a day. The outage replay below produces 14 lines in seven
+hours.
 
 ## Event fields and privacy
+
+The journal and syslog keep these lines for weeks and root and the `adm`
+group can read them, so the observer logs nothing an agent could have put a
+secret in. It does not try to recognise secrets; it leaves out values.
 
 Unit events carry `unit`, `unit_kind`, `pid` and `command` of the unit's
 root, `cwd`, `owner` and `owner_via`, `size_bytes`, `peak_bytes`, `pct_ram`,
 `size_basis`, `growth`, `slope_gb_h`, `window_min`, `r2`,
 `projected_exhaustion_min`, and the host's memory and PSI. A gate-scope unit
-adds `lease` (pool, slot, job name, age) and, for a `gate job`, the path of
-its log and its `journalctl` command.
+adds `lease` (pool, slot, job name, age) and, for a `gate job`, the name of
+its log file and its `journalctl` command.
 
-- Every command line is clipped before it is redacted: each argument to 256
-  characters and the whole to 4 KB, cutting back to the last space so a cut
-  never leaves the head of a token. Any other text is clipped to 4 KB. So
-  redaction costs under a millisecond whatever an agent puts in its argv
-  (the earlier version took 114 s on a 100 KB argument).
-- Redaction works one argument at a time before joining, so a value with
-  spaces in it is hidden whole. It hides:
-  - `name=value`, `name: value` and `--flag value` where the name contains
-    token, secret, key, password, passwd, auth, credential, cookie or
-    session;
-  - secrets given to well-known tools, as separate arguments or inside a
-    `bash -c` string: `curl -u user:pw` (and `--user`, `-U`,
-    `--proxy-user`), `sshpass -p`, `docker login -p`/`--password`,
-    `redis-cli -a`, `openssl … pass:…` and `-k`, `mysql -pPW`,
-    `echo PW | sudo -S` (or `printf … | sudo --stdin`), `htpasswd -b`,
-    `twine -p`/`--password`, `lftp -u user,pw`, `smbclient -U user%pw`, and
-    flags named `--pass` or ending in `-pass`/`_pass` (`--db-pass`, not
-    `--bypass` or `--passthrough`). For `lftp -u user,pw` and
-    `smbclient -U user%pw` given as separate arguments, the user is kept
-    (and itself redacted). For curl the whole `-u` value is hidden, because
-    its user half is often the token (`-u TOKEN:x-oauth-basic`, `-u KEY:`);
-  - Bearer and Basic credentials, and `user:pass@` (or `:pass@`) in URLs;
-  - `AKIA…`, `sk-…`, `ghp_…`/`github_pat_…` and `xox…` tokens, and JWTs;
-  - hex strings of 32 or more characters, mixed-case base64 strings of 32 or
-    more characters, and digit-less mixed-case runs of 32 or more with `/`
-    or `+` in them (a run that starts with `/` or `~` and has no `+` is kept
-    as a path).
-- A gate job's log path is given only when its job name passes redaction
-  unchanged.
+- **Commands** (a unit's `command`, `units[].command` in host events,
+  `target.command` in `would-stop`, `writers[].command` in disk events) are
+  summaries: the program's name; for an interpreter or runner (`python*`,
+  `node`, `bun`, `deno`, `ruby`, `perl`, `bash`/`sh`/`zsh`/`dash`, `npx`,
+  `npm`/`pnpm`/`yarn`, `uv`, `poetry`, `pipx`) the name of its script,
+  `-m` module or subcommand (`npm run dev`, `uv run pytest`) and, for
+  `bash -c`, the first command in the string; the names of up to eight
+  options without values (`--foo=bar` is `--foo`, `-pSECRET` is `-p`); and
+  a count of every other argument: `node jest --runInBand (+3 args)`. A
+  name is logged only if it is at most 64 characters of letters, digits,
+  `_`, `.`, `+` and `-`, and only its last path component. After an option
+  that may take a value (any option not known to be a flag), nothing more
+  is named, so an option's value is never taken for the script. The one
+  value that can appear is one that starts with `--` and is itself shaped
+  like an option name (up to 33 characters of letters, digits, `.`, `_` and
+  `-`), which it then shows as.
+- **Paths** are their last component, at most 64 characters: `cwd` is
+  `render` for `/home/ubuntu/work/render`; `unit` is the gate scope's
+  systemd name (`run-r2001.scope`) or `tree:<pid>:<start>`;
+  `open_directories` are the directory names with counts (`out (3)`,
+  `shm (deleted files) (1)`); `log` is the job's log file name
+  (`render.log`, in `~/.local/state/resource-gate/jobs/`).
+- **Lease fields**: `pool` only if it is a plain name, and the job `name`
+  (with `log` and `journal`) only if it is shaped like a gate job name
+  (`[A-Za-z0-9][A-Za-z0-9_.-]{0,40}`, the gate's own rule); otherwise null.
+- `owner` is `HC_TERMINAL_ID`, kept only if it is shaped like a terminal id.
+- Each field costs time linear in its input. The tests time every
+  agent-controlled field at 4 KB and at 500 bytes in six pathological
+  shapes; on the owner's Mac the slowest 4 KB input costs 0.15 ms. (The
+  redaction patterns this replaced took 430 ms on a 4 KB `--a--a…` path.)
 - Lines are written with `json.dumps(ensure_ascii=True)`, so control
   characters arrive escaped and every event is exactly one line.
 
@@ -299,13 +317,17 @@ goes through the real stdout logger. It covers:
   explain the growth, the startup grace (first fast-path target 570 s after
   a unit appears) and a startup ramp never outranking a leak;
 - disk events with the writers in order;
-- the per-unit and per-hour caps, `would-stop` and `host-critical` never
-  capped, suppressed counts by kind, disk episodes, a failed build recording
-  nothing, and fields built only for logged events;
+- the per-unit and per-hour caps, the separate urgent cap and its
+  first-of-each-kind exception, five `would-stop` events per tick, suppressed
+  counts by kind, disk episodes, a failed build recording nothing, and
+  fields built only for logged events;
 - the worst-case line (every agent-controlled string at its longest, in
   characters JSON escapes to six bytes) under 16 KB;
-- redaction, including the tools above, and a 128 KB argument (several
-  pathological shapes) costing no more than a 16 KB one on the same machine;
+- command summaries: expected summaries for common commands, no argument
+  value from 18 placements of 7 secret shapes (positional, after an unknown
+  option, attached, in a `bash -c` string, in a URL), only 4 KB of the
+  command line read; paths logged by their last component; and each
+  agent-controlled field costing linear time at 4 KB;
 - config validation and the unit file's settings;
 - an allow-list over the module's syntax tree, and a test that appending
   each of 25 hostile constructs to a copy of the source makes it fail:
