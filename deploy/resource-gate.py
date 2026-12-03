@@ -26,7 +26,6 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from urllib.parse import urlsplit
 
 HOME = Path.home()
 STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resource-gate"
@@ -627,8 +626,6 @@ def run(args: argparse.Namespace) -> int:
     record = lease_record(pool, name, text)
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
-    if not since:
-        warn_if_vite_dev(text)
     try:
         if since and json.loads(marker.read_text())["started"] == float(since):
             record["started"] = float(since)
@@ -643,6 +640,7 @@ def run(args: argparse.Namespace) -> int:
         if fd is None:
             return REFUSED
     marker.unlink(missing_ok=True)
+    warn_if_vite_dev(text)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
     child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -661,11 +659,20 @@ def run(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- Playwright against a Vite dev server
 
 PLAYWRIGHT_CONFIGS = [f"playwright.config.{ext}" for ext in ("ts", "js", "mjs", "cjs", "mts")]
-VITE_NOT_DEV = {"build", "preview", "optimize"}
+# The word after each command that makes it Vite's dev server; "" means none or an option.
+VITE_DEV = {"vite": {"", "dev", "serve"}, "astro": {"dev"}, "nuxt": {"dev"}, "nuxi": {"dev"}, "remix": {"vite:dev"},
+            "react-router": {"dev"}, "svelte-kit": {"dev"}}
+WRAPPERS = {"sh": "shell", "bash": "shell", "zsh": "shell", "concurrently": "commands",
+            "npm-run-all": "scripts", "run-p": "scripts", "run-s": "scripts"}
+ENV_WRAPPERS = {"cross-env": set(), "dotenv": {"-e", "-v"}}
+PM_DIR_OPTIONS = {"-C", "--dir", "--prefix", "--cwd"}
+PM_VALUE_OPTIONS = {*PM_DIR_OPTIONS, "--filter", "-F", "--workspace"}
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 BASE_URL_NAMES = ("PLAYWRIGHT_BASE_URL", "BASE_URL")
-CONFIG_COMMENT = re.compile(r"^\s*(//.*|/\*.*?\*/)", re.M | re.S)
-WEBSERVER_COMMAND = re.compile(r"\bcommand\s*:\s*(['\"`])(.*?)\1")
+READ_LIMIT = 64 * 1024
+JS_STRING = r"""'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`"""
+JS_COMMENT = re.compile(rf"({JS_STRING})|//[^\n]*|/\*.*?(?:\*/|\Z)", re.S)
+WEBSERVER_COMMAND = re.compile(rf"\bcommand\s*:((?:{JS_STRING}|[^,\n'\"`])*)")
 CONFIG_BASE_URL = re.compile(r"\bbaseURL\s*:[^\n]*?(['\"`])(https?://[^'\"`\s]+)\1")
 VITE_WARNING = (
     "gate: warning: this Playwright run looks aimed at a Vite dev server ({reason}). On a shared host each "
@@ -679,30 +686,84 @@ def is_playwright(argv: list[str]) -> bool:
 
 
 def vite_dev(argv: list[str]) -> bool:
-    at = next((i for i, a in enumerate(argv[:3]) if re.fullmatch(r"vite(\.[cm]?js)?", os.path.basename(a))), None)
-    return at is not None and not VITE_NOT_DEV & set(argv[at + 1:])
+    head, *rest = argv or [""]
+    if os.path.basename(head) == "node":
+        head, *rest = skip_flags(rest) or [""]
+    verb = rest[0] if rest and not rest[0].startswith("-") else ""
+    return verb in VITE_DEV.get(re.sub(r"\.[cm]?js$", "", os.path.basename(head)), ())
 
 
-def script_name(argv: list[str]) -> str | None:
-    positional = [a for a in argv[1:] if not a.startswith("-")]
-    if argv[0] not in PACKAGE_MANAGERS or not positional:
+def beneath(here: Path, path: str) -> Path:
+    return Path(os.path.normpath(here / os.path.expanduser(path)))
+
+
+def command_of(argv: list[str]) -> list[str]:
+    argv = strip_prefixes(argv)
+    while argv and argv[0] in ENV_WRAPPERS:
+        rest = argv[1:]
+        argv = strip_prefixes(rest[rest.index("--") + 1:] if "--" in rest else skip_flags(rest, ENV_WRAPPERS[argv[0]]))
+    return argv
+
+
+def find(argvs: list[list[str]], here: Path, wanted: Callable[[list[str]], bool],
+         seen: set[tuple[Path, str]]) -> tuple[list[str], Path] | None:
+    """The first command in `argvs`, or run on their behalf, that satisfies `wanted`, with the directory it runs in."""
+    for argv in argvs:
+        if argv[:1] == ["cd"]:
+            here = beneath(here, argv[1]) if argv[1:] else here
+            continue
+        argv = command_of(argv)
+        if not argv:
+            continue
+        if wanted(argv):
+            return argv, here
+        for inner, where in runs_within(argv, here, seen):
+            found = find(inner, where, wanted, seen)
+            if found:
+                return found
+    return None
+
+
+def runs_within(argv: list[str], here: Path, seen: set[tuple[Path, str]]) -> list[tuple[list[list[str]], Path]]:
+    """The commands `argv` runs: a wrapper's command arguments or a package script, each with where it runs."""
+    kind = WRAPPERS.get(argv[0])
+    if kind == "shell":
+        at = next((i for i, a in enumerate(argv) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), len(argv))
+        return [(segments(script), here) for script in argv[at + 1:at + 2]]
+    args = [a for a in argv[1:] if not a.startswith("-")]
+    if kind == "commands":
+        return [(segments(command), here) for command in args]
+    if kind == "scripts":
+        return [found for name in args if (found := script_runs(here, name, seen))]
+    if argv[0] not in PACKAGE_MANAGERS:
+        return []
+    args = argv[1:]
+    while args and args[0].startswith("-") and args[0] != "--":
+        option, equals, value = args[0].partition("=")
+        if option in PM_VALUE_OPTIONS and not equals:
+            value, args = (args[1:2] or [""])[0], args[1:]
+        if option in PM_DIR_OPTIONS and value:
+            here = beneath(here, value)
+        args = args[1:]
+    if args[:1] in (["exec"], ["dlx"], ["x"]):
+        return [([skip_flags(args[1:])], here)]
+    if args[:1] in (["run"], ["run-script"]):
+        args = skip_flags(args[1:])
+    if not args:
+        return []
+    # yarn, pnpm and bun run a binary when the name is not a script.
+    return [script_runs(here, "test" if args[0] == "t" else args[0], seen) or ([args], here)]
+
+
+def script_runs(here: Path, name: str, seen: set[tuple[Path, str]]) -> tuple[list[list[str]], Path] | None:
+    """What package script `name` runs and its package directory; no commands once expanded, None if no such script."""
+    home, scripts = package_scripts(here)
+    if name not in scripts:
         return None
-    if positional[0] in ("run", "run-script"):
-        return positional[1] if positional[1:] else None
-    return "test" if positional[0] == "t" else positional[0]
-
-
-def runs(argvs: list[list[str]], scripts: dict[str, str], wanted: Callable[[list[str]], bool], depth: int = 4) -> bool:
-    """Whether any command, a quoted command inside it, or a package script it runs satisfies `wanted`."""
-    if depth == 0:
-        return False
-    for argv in filter(None, map(strip_prefixes, argvs)):
-        name = script_name(argv)
-        nested = [part for arg in argv[1:] if " " in arg for part in segments(arg)]
-        nested += segments(scripts[name]) if name in scripts else []
-        if wanted(argv) or runs(nested, scripts, wanted, depth - 1):
-            return True
-    return False
+    if (home, name) in seen:
+        return [], home
+    seen.add((home, name))
+    return segments(scripts[name]), home
 
 
 def nearest(start: Path, names: list[str]) -> Path | None:
@@ -713,22 +774,37 @@ def nearest(start: Path, names: list[str]) -> Path | None:
     return None
 
 
-def read_text(path: Path | None) -> str:
+def read_text(path: Path | None, limit: int = READ_LIMIT) -> str:
+    if not path:
+        return ""
     try:
-        return path.read_text() if path else ""
+        with open(path) as file:
+            return file.read(limit)
     except (OSError, ValueError):
         return ""
 
 
-def package_scripts(directory: Path) -> dict[str, str]:
+def package_scripts(directory: Path) -> tuple[Path, dict[str, str]]:
+    path = nearest(directory, ["package.json"])
     try:
-        scripts = json.loads(read_text(nearest(directory, ["package.json"])) or "{}").get("scripts")
+        scripts = json.loads(read_text(path) or "{}").get("scripts")
     except (ValueError, AttributeError):
-        return {}
-    return {k: v for k, v in scripts.items() if isinstance(v, str)} if isinstance(scripts, dict) else {}
+        scripts = None
+    scripts = {k: v for k, v in scripts.items() if isinstance(v, str)} if isinstance(scripts, dict) else {}
+    return (path.parent if path else directory), scripts
+
+
+def config_option(argv: list[str]) -> str | None:
+    for at, arg in enumerate(argv):
+        if arg in ("-c", "--config") and argv[at + 1:]:
+            return argv[at + 1]
+        if arg.startswith("--config="):
+            return arg.partition("=")[2]
+    return None
 
 
 def local_port(url: str) -> int | None:
+    from urllib.parse import urlsplit  # here, not at the top: the hook loads this file on every shell call
     try:
         parts = urlsplit(url.strip())
         port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
@@ -737,53 +813,50 @@ def local_port(url: str) -> int | None:
     return port if parts.hostname in LOCAL_HOSTS else None
 
 
-def vite_dev_target(text: str, cwd: Path, env: Mapping[str, str], listeners: Callable[[], dict[int, str]]) -> str | None:
+def vite_dev_target(text: str, cwd: Path, env: Mapping[str, str],
+                    listeners: Callable[[set[int]], dict[int, str]]) -> str | None:
     """Why the Playwright run in `text` looks aimed at a Vite dev server, or None."""
-    here, commands = cwd, segments(text)
-    for argv in commands:
-        if argv[0] == "cd" and argv[1:]:
-            here = Path(os.path.normpath(here / os.path.expanduser(argv[1])))
-        elif runs([argv], package_scripts(here), is_playwright):
-            break
-    else:
+    commands = segments(text)
+    found = find(commands, cwd, is_playwright, set())
+    if not found:
         return None
-    config = nearest(here, PLAYWRIGHT_CONFIGS)
-    source = CONFIG_COMMENT.sub("", read_text(config))
-    scripts = package_scripts(config.parent) if config else {}
+    argv, here = found
+    option = config_option(argv)
+    config = beneath(here, option) if option else nearest(here, PLAYWRIGHT_CONFIGS)
+    source = JS_COMMENT.sub(lambda match: match.group(1) or " ", read_text(config))
     for match in WEBSERVER_COMMAND.finditer(source):
-        if runs(segments(match.group(2)), scripts, vite_dev):
-            return f"{config.name} webServer runs `{match.group(2)}`, a Vite dev server"
+        for quoted in re.findall(JS_STRING, match.group(1)):
+            if find(segments(quoted[1:-1]), config.parent, vite_dev, set()):
+                return f"{config.name} webServer runs `{quoted[1:-1]}`, a Vite dev server"
     inline = tuple(f"{name}=" for name in BASE_URL_NAMES)
     urls = [arg.split("=", 1)[1] for argv in commands for arg in argv if arg.startswith(inline)]
     urls += [env[name] for name in BASE_URL_NAMES if env.get(name)]
     urls += [match.group(2) for match in CONFIG_BASE_URL.finditer(source)]
     ports = {port: url for url in urls if (port := local_port(url))}
-    served = listeners() if ports else {}
+    served = listeners(set(ports)) if ports else {}
     for port, url in ports.items():
-        if port in served and vite_dev(words(served[port])):
+        if vite_dev(words(served.get(port, ""))):
             return f"base URL {url} is served by `{served[port][:100]}`"
     return None
 
 
-def local_listeners() -> dict[int, str]:
-    """Listening TCP ports of this user's processes, with each owner's command line (Linux only)."""
-    if not LINUX:
-        return {}
-    ports = {}
-    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
-        for line in read_text(Path(table)).splitlines()[1:]:
+def local_listeners(wanted: set[int], proc: Path = Path("/proc")) -> dict[int, str]:
+    """The command lines of this user's processes listening on the `wanted` TCP ports. Reads Linux's /proc."""
+    sockets = {}
+    for table in ("net/tcp", "net/tcp6"):
+        for line in read_text(proc / table, -1).splitlines()[1:]:
             fields = line.split()
-            if len(fields) > 9 and fields[3] == "0A":
-                ports[f"socket:[{fields[9]}]"] = int(fields[1].rsplit(":", 1)[1], 16)
+            if len(fields) > 9 and fields[3] == "0A" and (port := int(fields[1].rsplit(":", 1)[1], 16)) in wanted:
+                sockets[f"socket:[{fields[9]}]"] = port
     found = {}
-    for proc in Path("/proc").iterdir() if ports else ():
-        if not proc.name.isdigit():
+    for pid in proc.iterdir() if sockets else ():
+        if not pid.name.isdigit():
             continue
         try:
-            links = {fd_target(fd) for fd in (proc / "fd").iterdir()} & ports.keys()
+            links = {fd_target(fd) for fd in (pid / "fd").iterdir()} & sockets.keys()
             if links:
-                command = shlex.join((proc / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1])
-                found.update({ports[link]: command for link in links})
+                command = shlex.join((pid / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1])
+                found.update({sockets[link]: command for link in links})
         except OSError:
             continue
     return found
