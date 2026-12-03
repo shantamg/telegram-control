@@ -15,7 +15,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -27,6 +29,29 @@ SPEC.loader.exec_module(gate)
 RELAXED = {"cpu_pressure_pct": 101, "load_per_cpu": 10_000, "min_mem_available_pct": 0, "max_disk_used_pct": 101,
            "mem": {"admit_gb": {"heavy": 0, "job": 0}}}
 OVERLOADED = {**RELAXED, "cpu_pressure_pct": -1, "load_per_cpu": -1}
+FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+@contextlib.contextmanager
+def signals_kept():
+    """gate.run and gate.inscope change this process's handlers or signal mask; put both back. They must not
+    leave a forwarding thread behind, or a later test forks with it alive."""
+    handlers = {signum: signal.getsignal(signum) for signum in FORWARDED}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    threads = threading.active_count()
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+    assert threading.active_count() == threads, "a forwarding thread outlived its command"
+
+
+def emulated_sigtimedwait(sigset, _timeout):
+    """signal.sigtimedwait for macOS, which lacks it: waits for one signal from sigset, with no timeout and no
+    sender. The child's SIGCHLD ends the last wait, which needs SIGCHLD caught: macOS drops it otherwise."""
+    return types.SimpleNamespace(si_signo=signal.sigwait(sigset), si_pid=0, si_uid=0, si_code=0)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -572,7 +597,10 @@ class GateProcessTest(unittest.TestCase):
         running.kill()
         running.wait()
         self.age(path)
-        self.assertNotIn("render", self.gate("status").stdout)
+        # Where gate.slice is installed the killed run's sleep outlives it in a real scope and status lists it
+        # as left running, so check the leases rather than the whole status text.
+        leases = json.loads(self.gate("status", "--json").stdout)["leases"]
+        self.assertNotIn("render", [lease["name"] for lease in leases])
         self.assertFalse(path.exists())
 
     def test_with_the_gate_off_a_killed_job_runs_file_is_swept_and_a_live_ones_never(self):
@@ -622,7 +650,9 @@ class GateProcessTest(unittest.TestCase):
         holder = self.hold_slot()
         holder.kill()
         holder.wait()
-        self.assertNotIn("holder", self.gate("status").stdout)
+        # Where the host's gate.slice is installed the holder ran in a real scope, whose sleep outlives the
+        # killed gate and is listed under "Still running", so only the lease is checked here.
+        self.assertEqual(json.loads(self.gate("status", "--json").stdout)["leases"], [])
         self.assertEqual(self.gate("run", "--", "true").returncode, 0)
 
     def test_overloaded_host_refuses_heavy_and_spawn_but_admits_after_recovery(self):
@@ -812,6 +842,13 @@ exec "$@"
 """
 
 
+class DeadStream(io.StringIO):
+    """stderr whose reader is gone: every write fails, as on a closed pipe or a hung-up terminal."""
+
+    def write(self, _text):
+        raise OSError(5, "Input/output error")
+
+
 class MemoryTest(unittest.TestCase):
     """Memory admission, limits and peaks against fake /proc and cgroup files; no real cgroup or systemd is touched."""
 
@@ -871,12 +908,8 @@ class MemoryTest(unittest.TestCase):
         return calls
 
     def in_wrapper(self, sidecar, *command):
-        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-        try:
+        with signals_kept():
             return gate.inscope(argparse.Namespace(sidecar=str(sidecar), command=["--", *command]))
-        finally:
-            for signum, handler in saved.items():
-                signal.signal(signum, handler)
 
     def run_gate(self, command, config=None, **options):
         """gate.run in this process, with the relaxed limits (but the default memory reserve) unless given."""
@@ -884,13 +917,8 @@ class MemoryTest(unittest.TestCase):
             config or {key: value for key, value in RELAXED.items() if key != "mem"}))
         args = argparse.Namespace(**{"command": ["--", *command], "pool": None, "name": None, "wait": False,
                                      "max_wait": None, "mem": None, "command_file": None, **options})
-        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-        try:
-            with mock.patch.object(gate, "held_by_ancestor", return_value=False):
-                return gate.run(args)
-        finally:
-            for signum, handler in saved.items():
-                signal.signal(signum, handler)
+        with signals_kept(), mock.patch.object(gate, "held_by_ancestor", return_value=False):
+            return gate.run(args)
 
     def log_entries(self):
         return [json.loads(line) for line in (self.state / "memory.jsonl").read_text().splitlines()]
@@ -1109,6 +1137,13 @@ class MemoryTest(unittest.TestCase):
         sidecar = self.state / "scopes/1.json"
         self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "kill -TERM $$"), 128 + 15)
         self.assertIsNone(json.loads(sidecar.read_text())["peak_bytes"])
+
+    def test_wrapper_without_a_memory_cgroup_still_marks_itself_finished(self):
+        sidecar = self.state / "scopes/1.json"
+        with mock.patch.object(gate, "own_cgroup", return_value=None):
+            self.assertEqual(self.in_wrapper(sidecar, "true"), 0)
+        self.assertEqual(json.loads(sidecar.read_text()), {"cgroup": None, "peak_bytes": None, "oom_kill": None})
+
     def test_finished_run_logs_its_peak(self):
         sidecar = self.sidecar(peak_bytes=2 * GiB, oom_kill=0)
         record = gate.lease_record("heavy", "app", "npm test")
@@ -1145,10 +1180,509 @@ class MemoryTest(unittest.TestCase):
                 self.assertNotIn("gate run --wait 'npm test'", err.getvalue())
         self.assertIn("--wait added (keep any --mem)", gate.QUEUE_AGAIN)
         self.assertFalse(hasattr(gate, "gate_command"))
-    def test_run_without_a_scope_logs_nothing(self):
+    def test_a_lost_wrapper_still_leaves_one_record(self):
+        sender = {"signal": "SIGTERM", "pid": 1, "uid": 0, "si_code": 0, "comm": "bash"}
+        cases = (("missing", None, "never_started"), ("unreadable", "{not json", "never_started"),
+                 ("not an object", "[1]", "never_started"),
+                 ("nested past the parser's depth", "[" * 100000 + "]" * 100000, "never_started"),
+                 ("started, never finished", json.dumps({"cgroup": str(self.scope), "signal_from": [sender]}),
+                  "killed"))
+        for name, text, lost in cases:
+            with self.subTest(sidecar=name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.state / "scopes/9.json"
+                if text is not None:
+                    sidecar.parent.mkdir(parents=True, exist_ok=True)
+                    sidecar.write_text(text)
+                record = gate.lease_record("heavy", "app", "npm test")
+                self.assertEqual(gate.finish_run(record, sidecar, 137, time.time(), None), 137)
+                [entry] = self.log_entries()
+                self.assertEqual((entry["peak_bytes"], entry["oom_kill"], entry["wrapper_lost"], entry["exit"]),
+                                 (None, None, lost, 137))
+                self.assertEqual(entry.get("signal_from"), [{"layer": "wrapper", **sender}] if lost == "killed" else None)
+                self.assertFalse(sidecar.exists())
+
+    def test_finished_wrapper_without_a_peak_is_logged_and_not_lost(self):
+        sidecar = self.sidecar(peak_bytes=None, oom_kill=1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137,
+                                   time.time(), 8 * GiB)
+        self.assertEqual((code, err.getvalue().strip()), (137, "gate: a process in npm test was killed for memory (limit 8G)."))
+        [entry] = self.log_entries()
+        self.assertEqual((entry["peak_bytes"], entry["oom_kill"]), (None, 1))
+        self.assertNotIn("wrapper_lost", entry)
+
+    def test_record_names_who_signalled_the_run_and_a_gone_caller(self):
         record = gate.lease_record("heavy", "app", "npm test")
-        self.assertEqual(gate.finish_run(record, self.state / "scopes/9.json", 0, time.time(), None), 0)
+        from_gate = {"signal": "SIGINT", "pid": 0, "uid": 0, "si_code": 128, "comm": None}
+        from_wrapper = {"signal": "SIGTERM", "pid": 4242, "uid": 1000, "si_code": 0, "comm": "python3"}
+        forwarded = {"signal": "SIGINT", "pid": record["pid"], "uid": 1000, "si_code": 0, "comm": "python3"}
+        sidecar = self.sidecar(peak_bytes=GiB, oom_kill=0, signal_from=[forwarded, from_wrapper])
+        self.assertEqual(gate.finish_run(record, sidecar, 130, time.time(), None, [from_gate], True), 130)
+        [entry] = self.log_entries()
+        self.assertEqual((entry["signal_from"], entry["caller_gone"], entry["peak_bytes"]),
+                         ([{"layer": "gate", **from_gate}, {"layer": "wrapper", **from_wrapper}], True, GiB))
+        self.assertNotIn("wrapper_lost", entry)
+
+    def test_a_record_keeps_only_listed_words_from_a_scope_file_and_the_gates_senders(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        wrapper = [{"comm": "acme-q3-rotate", "note": "client acme"},
+                   {"layer": "acme", "signal": "SIGACME", "pid": "acme", "uid": [1], "si_code": 0.5, "comm": ["x"]},
+                   {"signal": "SIGTERM", "pid": 5, "uid": 0, "si_code": 0, "comm": "bash",
+                    "forward_error": "PermissionError: acme denied", "sender_error": {"type": "AcmeError", "errno": "x"}}]
+        from_gate = [{"signal": "SIGINT", "pid": 6, "comm": "acme-tool", "secret": "client acme",
+                      "sender_error": {"type": "OSError", "errno": 5, "message": "acme"}}, "acme"]
+        left = {"count": 3, "pids": [70001, "acme", 2.5], "commands": ["npm test", "acme-deploy --token x", 7],
+                "owner": "client acme"}
+        sidecar = self.sidecar(peak_bytes=GiB, oom_kill="acme", scope_left_running=left, signal_from=wrapper)
+        self.scope_procs()
+        self.assertEqual(gate.finish_run(record, sidecar, 143, time.time(), None, from_gate), 143)
+        text = (self.state / "memory.jsonl").read_text()
+        for word in ("acme", "client", "note", "secret", "owner", "token", "message", "deploy", "rotate"):
+            self.assertNotIn(word, text.lower())
+        [entry] = self.log_entries()
+        self.assertEqual(entry["oom_kill"], None)
+        self.assertEqual(entry["scope_left_running"], {"count": 3, "pids": [70001], "commands": ["npm test", "other", "other"]})
+        self.assertEqual(entry["signal_from"], [
+            {"layer": "gate", "signal": "SIGINT", "pid": 6, "comm": "other",
+             "sender_error": {"type": "OSError", "errno": 5}},
+            {"layer": "wrapper", "signal": "?", "comm": "other"},
+            {"layer": "wrapper", "signal": "?", "pid": None, "uid": None, "si_code": None, "comm": "other"},
+            {"layer": "wrapper", "signal": "SIGTERM", "pid": 5, "uid": 0, "si_code": 0, "comm": "bash",
+             "sender_error": {"type": "other", "errno": None}, "forward_error": None}])
+
+    def test_a_scope_file_with_wrong_shaped_fields_still_logs_the_run(self):
+        good = {"signal": "SIGTERM", "pid": 1, "uid": 0, "si_code": 0, "comm": "bash"}
+        cases = (("signal_from holds a number", {"signal_from": [1, good]}, GiB, [good]),
+                 ("signal_from is a number", {"signal_from": 5}, GiB, []),
+                 ("signal_from is a string", {"signal_from": "ab"}, GiB, []),
+                 ("peak is a string", {"peak_bytes": "8G"}, None, []),
+                 ("peak is a list", {"peak_bytes": [1]}, None, []))
+        for name, fields, peak, senders in cases:
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.sidecar(**{"peak_bytes": GiB, "oom_kill": 1, **fields})
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137,
+                                           time.time(), None)
+                self.assertEqual(code, 137)
+                [entry] = self.log_entries()
+                self.assertEqual((entry["peak_bytes"], entry.get("signal_from", [])),
+                                 (peak, [{"layer": "wrapper", **sent} for sent in senders]))
+                self.assertIn("killed for memory", err.getvalue())
+
+    def test_a_memory_kill_message_to_a_dead_stderr_keeps_the_record_and_exit_code(self):
+        sidecar = self.sidecar(peak_bytes=GiB, oom_kill=1)
+        with contextlib.redirect_stderr(DeadStream()):
+            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137,
+                                   time.time(), None)
+        self.assertEqual(code, 137)
+        self.assertEqual(len(self.log_entries()), 1)
+
+    # ------------------------------------------------------------ processes left running in a scope
+
+    def scope_procs(self, *pids, cmdlines=None):
+        """Fake cgroup.procs for the scope and /proc/<pid>/cmdline files; the gate reads /proc under self.root/proc."""
+        (self.scope / "cgroup.procs").write_text("".join(f"{pid}\n" for pid in pids))
+        for pid, argv in (cmdlines or {}).items():
+            (self.root / "proc" / str(pid)).mkdir(parents=True, exist_ok=True)
+            (self.root / "proc" / str(pid) / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in argv))
+        patch = mock.patch.object(gate, "PROC", self.root / "proc")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def finish(self, record, sidecar, code=143, started=None):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(gate.finish_run(record, sidecar, code,
+                                             started or time.time(), None), code)
+        return err.getvalue().strip()
+
+    def status_text(self, as_json=False):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gate.status(argparse.Namespace(json=as_json)), 0)
+        return json.loads(out.getvalue()) if as_json else out.getvalue()
+
+    def test_wrapper_names_the_processes_its_command_left_running_in_the_scope(self):
+        self.scope_procs(70001, os.getpid(), 70002, 70003,
+                         cmdlines={70001: ["node", "capture.mjs", "--token=abc123"], 70002: ["sh", "-c", "x" * 300]})
+        sidecar = self.state / "scopes/1.json"
+        self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "exit 143"), 143)
+        left = json.loads(sidecar.read_text())["scope_left_running"]
+        self.assertEqual((left["count"], left["pids"]), (3, [70001, 70002, 70003]))
+        self.assertEqual(left["commands"][:2], ["node (+2 args)", "sh (+2 args)"])
+        self.assertEqual(len(left["commands"]), 2)
+        self.scope_procs(*range(80000, 80020))
+        self.in_wrapper(sidecar, "true")
+        left = json.loads(sidecar.read_text())["scope_left_running"]
+        self.assertEqual((left["count"], left["pids"], left["commands"]), (20, list(range(80000, 80005)), []))
+
+    def test_left_running_commands_are_summaries(self):
+        cases = ((["deploy", "--token", "abc123", "--verbose"], "other (+3 args)"),
+                 (["mysql", "--password", "hunter2", "db"], "other (+3 args)"),
+                 (["tool", "--api-key=k1", "--client-secret", "s1", "--auth-file", "/a"],
+                  "other (+5 args)"),
+                 (["sh", "-c", "GITHUB_TOKEN=t1 node x.js --session-cookie c1"], "sh (+2 args)"),
+                 (["curl", "-H", "Authorization: Bearer eyJ1", "https://bob:pw1@example.com/x"], "curl (+3 args)"),
+                 (["node", "--no-auth", "--port", "80", "-p", "8080"], "node (+5 args)"))
+        for argv, shown in cases:
+            with self.subTest(argv[0]):
+                self.scope_procs(70001, cmdlines={70001: argv})
+                sidecar = self.state / "scopes/1.json"
+                self.in_wrapper(sidecar, "true")
+                self.assertEqual(json.loads(sidecar.read_text())["scope_left_running"]["commands"], [shown])
+
+    def test_wrapper_omits_left_running_when_nothing_is_left_or_procs_cannot_be_read(self):
+        for name, procs in (("only the wrapper", f"{os.getpid()}\n"), ("empty", ""), ("garbled", "12\nabc\n")):
+            with self.subTest(name):
+                (self.scope / "cgroup.procs").write_text(procs)
+                sidecar = self.state / "scopes/1.json"
+                self.assertEqual(self.in_wrapper(sidecar, "true"), 0)
+                self.assertEqual(json.loads(sidecar.read_text()),
+                                 {"cgroup": str(self.scope), "peak_bytes": 2 * GiB, "oom_kill": 0})
+
+    def test_a_run_that_left_processes_running_says_so_records_them_and_keeps_its_exit_code(self):
+        left = {"count": 2, "pids": [70001, 70002], "commands": ["node (+1 arg)"]}
+        record = gate.lease_record("heavy", "audit", "node capture.mjs")
+        line = self.finish(record, self.sidecar(peak_bytes=GiB, oom_kill=0, scope_left_running=left))
+        self.assertEqual(line, "gate: 2 process(es) from this run were still running in its scope at the moment the "
+                               "command exited (some may have been exiting): 70001, 70002; they are not stopped.")
+        [entry] = self.log_entries()
+        self.assertEqual((entry["scope_left_running"], entry["exit"]), (left, 143))
+        [note] = (self.state / "leftovers").iterdir()
+        self.assertEqual(json.loads(note.read_text())["cgroup"], str(self.scope))
+        many = {"count": 9, "pids": [1, 2, 3, 4, 5], "commands": []}
+        line = self.finish(record, self.sidecar(peak_bytes=GiB, oom_kill=0, scope_left_running=many))
+        self.assertIn("exiting): 1, 2, 3, 4, 5 and 4 more; they are not stopped.", line)
+        with contextlib.redirect_stderr(DeadStream()):
+            code = gate.finish_run(record, self.sidecar(peak_bytes=GiB, scope_left_running=left),
+                                   143, time.time(), None)
+        self.assertEqual((code, len(self.log_entries())), (143, 3))
+
+    def test_a_wrong_shaped_left_running_field_is_dropped(self):
+        record = gate.lease_record("heavy", "audit", "node capture.mjs")
+        for name, value in (("string", "2"), ("count is a string", {"count": "2", "pids": []}),
+                            ("count is zero", {"count": 0, "pids": []}), ("pids not a list", {"count": 2, "pids": 7})):
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                line = self.finish(record, self.sidecar(peak_bytes=GiB, oom_kill=0, scope_left_running=value))
+                [entry] = self.log_entries()
+                self.assertEqual((line, entry["exit"]), ("", 143))
+                self.assertNotIn("scope_left_running", entry)
+                self.assertFalse((self.state / "leftovers").exists())
+
+    def test_status_shows_a_scope_still_running_after_its_run_ended_until_it_empties(self):
+        self.scope_procs(70001, 70002)
+        record = {**gate.lease_record("heavy", "v14-audit", "node (+1 arg)"), "terminal": "t5r"}
+        left = {"count": 2, "pids": [70001, 70002], "commands": []}
+        self.finish(record, self.sidecar(peak_bytes=GiB, oom_kill=0, scope_left_running=left), started=time.time() - 90)
+        text = self.status_text()
+        self.assertIn("Heavy slots 0/", text)
+        self.assertRegex(text, r"\n  t5r +v14-audit +\d+s +2 processes  node \(\+1 arg\)\n")
+        self.assertIn("not counted against slots", text)
+        [shown] = self.status_text(as_json=True)["leftovers"]
+        self.assertEqual((shown["terminal"], shown["processes"], shown["cgroup"]), ("t5r", 2, str(self.scope)))
+        self.scope_procs()
+        self.assertNotIn("v14-audit", self.status_text())
+        self.assertFalse(any((self.state / "leftovers").iterdir()))
+
+    def test_leftover_notes_of_gone_scopes_are_removed_by_concurrent_status_calls(self):
+        gone = self.scope.with_name("run-gone.scope")
+        for index in range(5):
+            gate.write_json(self.state / "leftovers" / f"run-{index}.scope.json",
+                            {"cgroup": str(gone), "terminal": "t1", "name": "app", "command": "npm test",
+                             "ended": time.time()})
+        (self.state / "leftovers/bad.json").write_text("{not json")
+        barrier = threading.Barrier(8)
+        failures = []
+
+        def call():
+            barrier.wait()
+            try:
+                gate.leftover_scopes()
+            except Exception as exc:
+                failures.append(exc)
+
+        callers = [threading.Thread(target=call) for _ in range(8)]
+        for caller in callers:
+            caller.start()
+        for caller in callers:
+            caller.join()
+        self.assertEqual((failures, list((self.state / "leftovers").iterdir())), ([], []))
+
+    def test_a_dead_gates_scope_that_still_runs_is_shown_after_its_lease_is_reclaimed(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.scope_procs(70001, 70002)
+        lease = {**gate.lease_record("heavy", "app", "npm test", slot=1), "pid": dead.pid, "terminal": "t5r"}
+        gate.write_json(self.state / "heavy-1.json", lease)
+        self.sidecar(pid=dead.pid)
+        text = self.status_text()
+        self.assertIn("Heavy slots 0/", text)
+        self.assertRegex(text, r"\n  t5r +app +\d+s +2 processes  npm test\n")
+
+    def test_processes_outside_a_gate_scope_are_never_reported(self):
+        """A wrapper run outside a gate scope (under a stand-in systemd-run) sits in its caller's cgroup, whose
+        processes are not the run's: no field, no stderr line, no note, nothing in gate status."""
+        record = {**gate.lease_record("heavy", "app", "npm test"), "terminal": "t5r"}
+        left = {"count": 2, "pids": [70001, 70002], "commands": []}
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        base = "user.slice/user-1000.slice"
+        for relative in (f"{base}/session-5.scope", f"{base}/user@1000.service/app.slice/run-r1.scope",
+                         f"{base}/user@1000.service/gate.slice"):
+            with self.subTest(relative):
+                other = self.root / "cgroup" / relative
+                other.mkdir(parents=True, exist_ok=True)
+                (other / "memory.current").write_text(f"{GiB}\n")
+                (other / "cgroup.procs").write_text("70001\n70002\n")
+                (self.root / "self-cgroup").write_text(f"0::/{relative}\n")
+                sidecar = self.state / "scopes/1.json"
+                self.assertEqual(self.in_wrapper(sidecar, "true"), 0)
+                self.assertNotIn("scope_left_running", json.loads(sidecar.read_text()))
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                gate.write_json(sidecar, {"cgroup": str(other), "peak_bytes": GiB, "scope_left_running": left})
+                self.assertEqual(self.finish(record, sidecar), "")
+                [entry] = self.log_entries()
+                self.assertNotIn("scope_left_running", entry)
+                gate.write_json(self.state / "heavy-1.json", {**record, "slot": 1, "pid": dead.pid})
+                gate.write_json(self.state / "scopes" / f"{dead.pid}.json", {"cgroup": str(other)})
+                gate.write_json(self.state / "leftovers/hand-written.json",
+                                {"cgroup": str(other), "terminal": "t5r", "command": "npm test", "ended": time.time()})
+                self.assertNotIn("t5r", self.status_text())
+                self.assertEqual(list((self.state / "leftovers").iterdir()), [])
+
+    def test_a_huge_command_line_left_running_is_named_quickly(self):
+        self.scope_procs(70001, cmdlines={70001: ["node", "a." * 1_000_000, "--token", "abc"]})
+        for _ in range(3):
+            began = time.perf_counter()
+            left = gate.left_running(self.scope)
+            took = time.perf_counter() - began
+            if took < 0.2:
+                break
+        self.assertLess(took, 0.2)
+        self.assertEqual(left["commands"], ["node (+1 arg)"])
+
+    def test_leftover_notes_hold_only_a_summary(self):
+        self.scope_procs(70001)
+        record = {**gate.lease_record("heavy", "app", gate.command_summary(["deploy --token " + PW])), "terminal": "t5r"}
+        left = {"count": 1, "pids": [70001], "commands": []}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            gate.finish_run(record, self.sidecar(peak_bytes=GiB, oom_kill=1, scope_left_running=left), 137, time.time(),
+                            None)
+        [note] = (self.state / "leftovers").iterdir()
+        written_by_an_older_gate = {key: value for key, value in json.loads(note.read_text()).items() if key != "summary"}
+        gate.write_json(self.state / "leftovers/old.json", {**written_by_an_older_gate, "command": "x --token " + PW})
+        shown = [err.getvalue(), (self.state / "memory.jsonl").read_text(), note.read_text(), self.status_text(),
+                 json.dumps(self.status_text(as_json=True))]
+        self.assertIn("other (+2 args)", err.getvalue())
+        self.assertIn("other (+2 args)", shown[3])
+        self.assertEqual([text for text in shown if PW in text], [])
+
+    def test_a_wrapper_killed_on_its_own_still_reports_what_its_scope_left_running(self):
+        self.scope_procs(70001, 70002, cmdlines={70001: ["node", "capture.mjs"]})
+        record = gate.lease_record("heavy", "audit", "node capture.mjs")
+        line = self.finish(record, self.sidecar(), code=137)
+        self.assertEqual(line, "gate: 2 process(es) from this run were still running in its scope at the moment its "
+                               "wrapper was killed (some may have been exiting): 70001, 70002; they are not stopped.")
+        [entry] = self.log_entries()
+        self.assertEqual((entry["wrapper_lost"], entry["exit"], entry["scope_left_running"]),
+                         ("killed", 137, {"count": 2, "pids": [70001, 70002], "commands": ["node (+1 arg)"]}))
+        [note] = (self.state / "leftovers").iterdir()
+        self.assertEqual(json.loads(note.read_text())["cgroup"], str(self.scope))
+        self.scope_procs()
+        (self.state / "memory.jsonl").unlink()
+        self.assertEqual(self.finish(record, self.sidecar(), code=137), "")
+        self.assertNotIn("scope_left_running", self.log_entries()[0])
+
+    def test_an_odd_scope_file_never_changes_the_exit_code_or_stops_a_reclaim(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        senders = [{"pid": record["pid"], "signal": ["SIGTERM"]}, {"pid": record["pid"], "signal": {"a": 1}}, "x", 3]
+        shapes = [{"cgroup": str(self.scope), "peak_bytes": GiB, "signal_from": senders},
+                  {"cgroup": 5, "peak_bytes": GiB, "scope_left_running": {"count": 1, "pids": [1]}},
+                  {"cgroup": None, "peak_bytes": "1G", "oom_kill": "x", "signal_from": {"SIGTERM": 1}}]
+        for number, fields in enumerate(shapes):
+            with self.subTest(fields=fields):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.state / "scopes/1.json"
+                gate.write_json(sidecar, fields)
+                self.finish(record, sidecar, code=143)
+                self.assertEqual(self.log_entries()[0]["exit"], 143)
+                dead = subprocess.Popen(["true"])
+                dead.wait()
+                gate.write_json(self.state / f"heavy-{number + 1}.json", {**record, "pid": dead.pid, "slot": number + 1})
+                gate.write_json(self.state / "scopes" / f"{dead.pid}.json", fields)
+                self.assertEqual(gate.leases(), [])
+                self.assertEqual(self.log_entries()[-1]["gate_lost"], True)
+        with mock.patch.object(gate, "run_record", side_effect=RuntimeError("boom")):
+            self.finish(record, self.sidecar(peak_bytes=GiB), code=7)
+
+    def test_a_signal_sender_is_named_only_by_a_listed_program(self):
+        """A process sets its own comm, so only a name in PROGRAMS is kept."""
+        for pid, comm, shown in ((707, "python3", "python3"), (708, "x " + PW, "other"),
+                                 (709, "k" * 14 + "\ufffd", "other"), (710, "rotate-acme.sh", "other"),
+                                 (711, "acme-q3-rotate", "other"), (712, "kill", "other")):
+            self.fake_proc(pid, [], comm)
+            info = types.SimpleNamespace(si_signo=signal.SIGTERM, si_pid=pid, si_uid=0, si_code=0)
+            with self.subTest(comm=comm), mock.patch.object(gate, "PROC", self.root / "proc"):
+                self.assertEqual(gate.sender(info)["comm"], shown)
+
+    def test_a_terminal_id_not_shaped_like_one_never_reaches_a_record_or_a_leftover_note(self):
+        lease = {**gate.lease_record("heavy", "app", "npm test"), "terminal": "t5r ACME secret"}
+        self.assertEqual(gate.run_record(lease, {})["terminal"], "?")
+        gate.note_leftover(lease, str(self.scope))
+        [path] = (self.state / "leftovers").glob("*.json")
+        note = json.loads(path.read_text())
+        self.assertEqual(note["terminal"], "?")
+        gate.write_json(path, {**note, "terminal": "t5r ACME secret"})  # as an earlier build wrote it
+        self.scope_procs(70001, 70002)
+        [shown] = gate.leftover_scopes()
+        self.assertEqual(shown["terminal"], "?")
+        [line] = gate.leftover_lines([shown])
+        self.assertEqual(line.split()[0], "?")
+        self.assertNotIn("ACME", line)
+
+    def test_a_failing_leftover_check_never_changes_the_exit_code(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        odd = str(self.scope.with_name("run-\0x.scope"))
+        left = {"count": 1, "pids": [70001], "commands": []}
+        for name, fields in (("finished", {"peak_bytes": GiB, "oom_kill": 0, "scope_left_running": left}),
+                             ("wrapper killed", {})):
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.state / "scopes/1.json"
+                gate.write_json(sidecar, {"cgroup": odd, **fields})
+                self.finish(record, sidecar, code=143)
+                self.assertEqual(self.log_entries()[0]["exit"], 143)
+        sidecar = self.state / "scopes/1.json"
+        with mock.patch.object(gate, "left_running", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "exit 3"), 3)
+        self.assertEqual(json.loads(sidecar.read_text())["peak_bytes"], 2 * GiB)
+        (self.scope / "memory.events").write_text("oom_kill many\n")
+        self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "exit 4"), 4)
+        self.assertIsNone(json.loads(sidecar.read_text())["oom_kill"])
+
+    def test_status_shows_a_note_without_a_usable_end_time(self):
+        self.scope_procs(70001)
+        for index, ended in enumerate((None, "soon", [1], "missing")):
+            note = {"cgroup": str(self.scope), "terminal": f"t{index}", "name": "app", "command": "npm test",
+                    **({} if ended == "missing" else {"ended": ended})}
+            gate.write_json(self.state / "leftovers" / f"run-{index}.scope.json", note)
+        text = self.status_text()
+        for index in range(4):
+            self.assertRegex(text, rf"\n  t{index} +app +\? +1 process  npm test\n")
+
+    def test_a_note_is_kept_while_its_scope_cannot_be_read(self):
+        note = self.state / "leftovers/run-x.scope.json"
+        gate.write_json(note, {"cgroup": str(self.scope), "terminal": "t5r", "name": "app", "command": "npm test",
+                               "ended": time.time()})
+        (self.scope / "cgroup.procs").mkdir()
+        self.assertRegex(self.status_text(), r"\n  t5r +app +\d+s +\? processes  npm test\n")
+        self.assertTrue(note.exists())
+        (self.scope / "cgroup.procs").rmdir()
+        self.scope_procs()
+        self.assertNotIn("t5r", self.status_text())
+        self.assertFalse(note.exists())
+
+    def test_processes_in_cgroups_below_the_scope_are_counted(self):
+        self.scope_procs(70001, cmdlines={70003: ["sleep", "5"]})
+        for relative, pid in (("sub", 70002), ("sub/deeper", 70003), ("other", 70004)):
+            (self.scope / relative).mkdir(parents=True)
+            (self.scope / relative / "cgroup.procs").write_text(f"{pid}\n")
+        sidecar = self.state / "scopes/1.json"
+        self.in_wrapper(sidecar, "true")
+        left = json.loads(sidecar.read_text())["scope_left_running"]
+        self.assertEqual((left["count"], sorted(left["pids"]), left["commands"]),
+                         (4, [70001, 70002, 70003, 70004], ["sleep (+1 arg)"]))
+        record = {**gate.lease_record("heavy", "app", "npm test"), "terminal": "t5r"}
+        self.finish(record, sidecar)
+        self.assertRegex(self.status_text(), r"\n  t5r +app +\d+s +4 processes  npm test\n")
+
+    def test_the_wrapper_finds_its_scope_without_a_memory_controller(self):
+        for name in ("memory.current", "memory.peak", "memory.events"):
+            (self.scope / name).unlink()
+        self.scope_procs(70001)
+        sidecar = self.state / "scopes/1.json"
+        self.assertEqual(self.in_wrapper(sidecar, "true"), 0)
+        self.assertEqual(json.loads(sidecar.read_text()),
+                         {"cgroup": str(self.scope), "peak_bytes": None, "oom_kill": None,
+                          "scope_left_running": {"count": 1, "pids": [70001], "commands": []}})
+
+    def test_the_gates_forwarded_copy_is_dropped_only_when_the_gate_named_that_signal(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        copy = {"signal": "SIGTERM", "pid": record["pid"], "uid": 1000, "si_code": 0, "comm": "python3"}
+        named = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "sh"}
+        other = {**named, "signal": "SIGINT"}
+        cases = (("gate named nothing (handler fallback)", [], [copy], [{"layer": "wrapper", **copy}]),
+                 ("gate named another signal", [other], [copy],
+                  [{"layer": "gate", **other}, {"layer": "wrapper", **copy}]),
+                 ("gate named it", [named], [copy], [{"layer": "gate", **named}]),
+                 ("gate named one of two", [named], [copy, copy],
+                  [{"layer": "gate", **named}, {"layer": "wrapper", **copy}]))
+        for name, from_gate, from_wrapper, expected in cases:
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.sidecar(peak_bytes=GiB, oom_kill=0, signal_from=from_wrapper)
+                self.assertEqual(gate.finish_run(record, sidecar, 143, time.time(), None, from_gate), 143)
+                [entry] = self.log_entries()
+                self.assertEqual(entry["signal_from"], expected)
+
+    def test_a_killed_gates_scope_file_is_logged_once_when_its_lease_is_reclaimed(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        sent = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "sh"}
+        lease = {**gate.lease_record("heavy", "app", "npm test", slot=1), "pid": dead.pid}
+        cases = (("wrapper finished", {"peak_bytes": 3 * GiB, "oom_kill": 1, "signal_from": [sent]}, 3 * GiB, 1),
+                 ("wrapper started", {"signal_from": [sent]}, None, None))
+        for name, numbers, peak, oom_kill in cases:
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                gate.write_json(self.state / "heavy-1.json", lease)
+                gate.write_json(self.state / f"wait-{dead.pid}.json", {**lease, "pool": "wait:heavy"})
+                self.sidecar(pid=dead.pid, **numbers)
+                barrier = threading.Barrier(8)
+                reclaimers = [threading.Thread(target=lambda: (barrier.wait(), gate.leases())) for _ in range(8)]
+                for reclaimer in reclaimers:
+                    reclaimer.start()
+                for reclaimer in reclaimers:
+                    reclaimer.join()
+                self.assertEqual(gate.leases(), [])
+                [entry] = self.log_entries()
+                self.assertEqual((entry["exit"], entry["gate_lost"], entry["summary"], entry["pool"],
+                                  entry["peak_bytes"], entry["oom_kill"], entry["signal_from"]),
+                                 (None, True, "npm test", "heavy", peak, oom_kill, [{"layer": "wrapper", **sent}]))
+                self.assertNotIn("wrapper_lost", entry)
+                self.assertEqual(list((self.state / "scopes").iterdir()), [])
+        (self.state / "memory.jsonl").unlink()
+        gate.write_json(self.state / "heavy-1.json", lease)
+        self.assertEqual(gate.leases(), [])
         self.assertFalse((self.state / "memory.jsonl").exists())
+
+    def test_a_caller_that_died_while_the_run_was_queued_is_recorded(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (bindir / "systemd-run").write_text(FAKE_SYSTEMD_RUN)
+        (bindir / "systemd-run").chmod(0o755)
+        env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(self.root / "systemd-run.log")}
+        marker = self.state / f"wait-{os.getpid()}.json"
+        config = {**{key: value for key, value in RELAXED.items() if key != "mem"}, "heavy_slots": 3}
+        cases = (("caller gone before the update", {"caller": os.getppid() + 1}, True),
+                 ("caller still there", {"caller": os.getppid()}, None),
+                 ("queued by a gate without callers", {}, None))
+        for name, queued, gone in cases:
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                started = time.time() - 30
+                gate.write_json(marker, {**gate.lease_record("heavy", "app", "true"), "started": started, **queued})
+                with mock.patch.dict(os.environ, {**env, "GATE_WAIT_SINCE": repr(started)}), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(self.run_gate(["true"], config), 0)
+                [entry] = self.log_entries()
+                self.assertEqual(entry.get("caller_gone"), gone)
 
     def test_peak_log_is_trimmed(self):
         with mock.patch.object(gate, "MEM_LOG_MAX", 2000):
@@ -1164,6 +1698,8 @@ class MemoryTest(unittest.TestCase):
             gate.log_peak({"cwd": "/w/app", "summary": "npm test", "pool": "heavy", "peak_bytes": peak * GiB})
         for peak in (1, 3):
             gate.log_peak({"cwd": "/w/app", "summary": "npx (+1 arg)", "pool": "heavy", "peak_bytes": peak * GiB})
+        gate.log_peak({"cwd": "/w/app", "summary": "npx (+1 arg)", "pool": "heavy", "peak_bytes": None,
+                       "oom_kill": None, "wrapper_lost": True})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(gate.mem_report(argparse.Namespace(top=20)), 0)
@@ -1453,19 +1989,17 @@ class MemoryTest(unittest.TestCase):
         self.assertFalse((self.state / "memory.jsonl").exists())
         self.assertFalse((self.state / f"scopes/{os.getpid()}.json").exists())
 
-    def test_wrapper_leaves_no_signal_blocked(self):
+    def test_wrapper_starts_the_command_with_the_signal_mask_it_found(self):
         self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", "sh", "-c", "kill -HUP $$"), 128 + 1)
-        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
-        self.assertFalse(blocked & {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
-
-    def test_wrapper_restores_the_signal_mask_it_found(self):
+        probe = ("import signal, sys; blocked = signal.pthread_sigmask(signal.SIG_BLOCK, []); "
+                 "sys.exit(5 if signal.SIGTERM in blocked and not blocked & {signal.SIGINT, signal.SIGHUP, "
+                 "signal.SIGCHLD} else 6)")
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
         self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, previous)
-        probe = "import signal, sys; sys.exit(5 if signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []) else 6)"
         self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", sys.executable, "-c", probe), 5)
-        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
-        self.assertIn(signal.SIGTERM, blocked)
-        self.assertFalse(blocked & {signal.SIGINT, signal.SIGHUP})
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        probe = probe.replace("signal.SIGTERM in blocked and ", "")
+        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", sys.executable, "-c", probe), 5)
 
     def test_wrapper_forwards_signals_to_the_command(self):
         sidecar = self.state / "scopes/1.json"
@@ -1479,8 +2013,10 @@ class MemoryTest(unittest.TestCase):
 
     def test_wrapper_exit_codes_for_commands_that_cannot_start(self):
         (self.root / "not-executable").write_text("echo hi\n")
-        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", str(self.root / "not-executable")), 126)
-        self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", str(self.root / "missing")), 127)
+        sidecar = self.state / "scopes/1.json"
+        self.assertEqual(self.in_wrapper(sidecar, str(self.root / "not-executable")), 126)
+        self.assertEqual(self.in_wrapper(sidecar, str(self.root / "missing")), 127)
+        self.assertIn("peak_bytes", json.loads(sidecar.read_text()))
 
     def test_install_file_replaces_atomically(self):
         target = self.root / "bin/gate.py"
@@ -1552,17 +2088,12 @@ class MemoryTest(unittest.TestCase):
         (self.root / "config/config.json").write_text(json.dumps({**RELAXED, "mem_enforce": True}))
         args = argparse.Namespace(command=["--", "sh", "-c", "exit 4"], pool="job", name="render",
                                   wait=False, max_wait=None, mem=None, command_file=None)
-        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log)}
-        try:
-            err = io.StringIO()
-            with mock.patch.dict(os.environ, env), mock.patch.object(gate, "held_by_ancestor", return_value=False), \
-                    contextlib.redirect_stderr(err):
-                self.assertEqual(gate.run(args), 4)
-            self.assertIn("gate: memory limit 8G applied.", err.getvalue())
-        finally:
-            for signum, handler in saved.items():
-                signal.signal(signum, handler)
+        err = io.StringIO()
+        with signals_kept(), mock.patch.dict(os.environ, env), \
+                mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stderr(err):
+            self.assertEqual(gate.run(args), 4)
+        self.assertIn("gate: memory limit 8G applied.", err.getvalue())
         called = log.read_text().splitlines()
         self.assertIn(f"MemoryMax={8 * GiB}", called)
         self.assertIn("--slice=gate-background.slice", called)
@@ -1786,6 +2317,314 @@ class MemoryTest(unittest.TestCase):
         gate.write_json(self.state / "scopes" / "1.json", {})
         self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (self.state, self.state / "scopes")],
                          [0o700, 0o700])
+
+
+SIGNALS_PARENT = """import os, signal, sys, time
+signal.signal(signal.SIGHUP, lambda *_: sys.exit(7))
+os.kill(os.getppid(), signal.SIGHUP)
+time.sleep(20)
+sys.exit(8)
+"""
+
+
+class ForwardTest(unittest.TestCase):
+    """Signal forwarding in this process. sigtimedwait is emulated where the platform lacks it, so the Linux
+    path (signals blocked, a thread takes each one) runs on macOS too, minus the sender's pid."""
+
+    def forwarded(self, argv, wait=emulated_sigtimedwait, **options):
+        received = []
+        previous = signal.signal(signal.SIGCHLD, lambda *_: None)
+        try:
+            with signals_kept():
+                code = gate.run_forwarded(argv, received, wait=wait, **options)
+        finally:
+            signal.signal(signal.SIGCHLD, previous)
+        return code, received
+
+    def test_the_thread_forwards_a_signal_and_names_it(self):
+        code, received = self.forwarded([sys.executable, "-c", SIGNALS_PARENT])
+        self.assertEqual(code, 7)
+        self.assertEqual(received, [{"signal": "SIGHUP", "pid": 0, "uid": 0, "si_code": 0, "comm": None}])
+
+    def test_forwarding_falls_back_to_handlers_when_the_thread_cannot_run(self):
+        def broken_wait(_sigset, _timeout):
+            raise OSError("sigtimedwait failed")
+
+        cases = (("thread cannot start", mock.patch.object(gate.threading.Thread, "start",
+                                                           side_effect=RuntimeError("can't start new thread"))),
+                 ("thread dies", contextlib.nullcontext()))
+        for name, patch in cases:
+            with self.subTest(name), patch, contextlib.redirect_stderr(io.StringIO()) as err:
+                wait = broken_wait if name == "thread dies" else emulated_sigtimedwait
+                self.assertEqual(self.forwarded([sys.executable, "-c", SIGNALS_PARENT], wait)[0], 7)
+                self.assertIn("can't start new thread" if name == "thread cannot start" else "sigtimedwait failed",
+                              err.getvalue())
+
+    def test_a_failed_send_is_reported_and_later_signals_still_go_through(self):
+        def siginfo(signum):
+            return types.SimpleNamespace(si_signo=signum, si_pid=0, si_uid=0, si_code=0)
+
+        waits = [siginfo(signal.SIGTERM), None, siginfo(signal.SIGCHLD), siginfo(signal.SIGINT)]
+        sent, saves, received = [], [], []
+
+        class Child:
+            pid = 4242
+
+            def poll(self):
+                return None if waits else 0
+
+            def send_signal(self, signum):
+                sent.append(signum)
+                if len(sent) == 1:
+                    raise PermissionError(1, "Operation not permitted")
+
+        def save():
+            saves.append(1)
+            if len(saves) == 1:
+                raise OSError("disk full")
+
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            gate.forward_with_senders(Child(), received, save, lambda _sigset, _timeout: waits.pop(0))
+        self.assertEqual(sent, [signal.SIGTERM, signal.SIGINT])
+        self.assertEqual([(entry["signal"], entry.get("forward_error")) for entry in received],
+                         [("SIGTERM", {"type": "PermissionError", "errno": 1}), ("SIGINT", None)])
+        self.assertEqual(len(saves), 2)
+        self.assertEqual(err.getvalue().strip(), "gate: could not pass SIGTERM on to pid 4242: PermissionError (errno 1)")
+
+    def test_a_dead_stderr_does_not_stop_the_fallback_when_the_thread_cannot_start(self):
+        with mock.patch.object(gate.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
+                contextlib.redirect_stderr(DeadStream()):
+            self.assertEqual(self.forwarded([sys.executable, "-c", "import sys; sys.exit(7)"])[0], 7)
+
+    def test_a_sender_that_cannot_be_named_is_still_forwarded_and_noted(self):
+        waits = [types.SimpleNamespace(si_signo=signal.SIGTERM)]
+        sent, received = [], []
+
+        class Child:
+            pid = 4242
+
+            def poll(self):
+                return None if waits else 0
+
+            def send_signal(self, signum):
+                sent.append(signum)
+
+        gate.forward_with_senders(Child(), received, lambda: None, lambda _sigset, _timeout: waits.pop(0))
+        self.assertEqual(sent, [signal.SIGTERM])
+        [entry] = received
+        self.assertEqual(entry["signal"], "SIGTERM")
+        self.assertEqual(entry["sender_error"], {"type": "AttributeError", "errno": None})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs sigtimedwait")
+    def test_the_command_ending_wakes_the_thread_at_once(self):
+        previous = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGCHLD, previous)
+        with signals_kept():
+            began = time.monotonic()
+            code = gate.run_forwarded(["true"], [])
+            elapsed = time.monotonic() - began
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 0.15, "the thread waited out its 0.2 s poll instead of waking on SIGCHLD")
+
+    def test_a_sigint_before_exec_ends_the_command_as_a_sigint(self):
+        for name, wait in (("handlers", None), ("thread", emulated_sigtimedwait)):
+            with self.subTest(name):
+                code, _received = self.forwarded([sys.executable, "-c", "pass"], wait,
+                                                 setup=lambda: os.kill(os.getpid(), signal.SIGINT))
+                self.assertEqual(code, -signal.SIGINT)
+                self.assertEqual(gate.shell_code(code), 130)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc and sigtimedwait")
+    def test_a_sender_whose_name_is_cut_mid_character_is_still_recorded(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        script = Path(directory.name) / ("k" * 14 + "\u00e9")  # comm keeps 15 bytes: the 14 k's and half of the é
+        script.write_text("#!/bin/sh\ntrap 'exit 3' TERM\nkill -TERM $PPID\n"
+                          "i=0; while [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; exit 9\n")
+        script.chmod(0o755)
+        code, received = self.forwarded([str(script)], signal.sigtimedwait)
+        self.assertEqual(code, 3)
+        [entry] = received
+        self.assertEqual((entry["signal"], entry["uid"], entry["si_code"], entry["comm"]),
+                         ("SIGTERM", os.getuid(), 0, "other"))  # not in PROGRAMS, so not shown
+
+
+CHILD = """import os, signal, sys, time
+out, want = sys.argv[1], int(sys.argv[2])
+got = []
+def note(signum, _frame):
+    got.append(signal.Signals(signum).name)
+    with open(out, "a") as stream:
+        stream.write(got[-1] + "\\n")
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, note)
+with open(out + ".pid", "w") as stream:
+    stream.write(str(os.getpid()))
+with open(out, "a") as stream:
+    stream.write("ready\\n")
+if want == 0:
+    time.sleep(2)
+    with open(out, "a") as stream:
+        stream.write("done\\n")
+    sys.exit(0)
+while len(got) < want:
+    time.sleep(0.05)
+sys.exit(40 + want)
+"""
+ON_LINUX = sys.platform.startswith("linux")
+LINUX_ONLY = unittest.skipUnless(ON_LINUX, "needs Linux: the scope wrapper and sender logging run only there")
+
+
+class SignalTest(unittest.TestCase):
+    """The real `gate run` CLI with a command that records the signals it gets. "Wrapped" runs go through a stub
+    systemd-run (Linux only) so the inscope wrapper sits between the gate and the command, as on the bots."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "home").mkdir()
+        self.env = {**os.environ, "HOME": str(self.root / "home"), "XDG_STATE_HOME": str(self.root / "state"),
+                    "XDG_CONFIG_HOME": str(self.root / "config"), "HC_TERMINAL_ID": "t4q"}
+        self.env.pop("GATE_LEASE", None)
+        (self.root / "config/resource-gate").mkdir(parents=True)
+        (self.root / "config/resource-gate/config.json").write_text(json.dumps({**RELAXED, "heavy_slots": 1}))
+        self.child = self.root / "child.py"
+        self.child.write_text(CHILD)
+        self.out = self.root / "got"
+        self.addCleanup(self.kill_command)
+
+    def wrap(self):
+        slices = self.root / "home/.config/systemd/user"
+        slices.mkdir(parents=True)
+        (slices / "gate.slice").write_text("")
+        (self.root / "bin").mkdir()
+        (self.root / "bin/systemd-run").write_text(FAKE_SYSTEMD_RUN)
+        (self.root / "bin/systemd-run").chmod(0o755)
+        self.env.update(PATH=f"{self.root / 'bin'}:{os.environ['PATH']}", SYSTEMD_RUN_LOG=str(self.root / "systemd-run.log"))
+
+    def modes(self):
+        yield "plain"
+        if ON_LINUX:
+            self.wrap()
+            yield "wrapped"
+
+    def gate_run(self, want, caller=()):
+        self.out.unlink(missing_ok=True)
+        argv = [*caller, sys.executable, str(GATE), "run", "--", sys.executable, str(self.child), str(self.out), str(want)]
+        process = subprocess.Popen(argv, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        self.wait_for(lambda: self.got()[:1] == ["ready"], "the command never started")
+        return process
+
+    def got(self):
+        return self.out.read_text().splitlines() if self.out.exists() else []
+
+    def records(self):
+        path = self.root / "state/resource-gate/memory.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def wait_for(self, done, message, seconds=20):
+        deadline = time.time() + seconds
+        while not done():
+            self.assertLess(time.time(), deadline, message)
+            time.sleep(0.05)
+
+    def kill_command(self):
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int(Path(f"{self.out}.pid").read_text()), signal.SIGKILL)
+
+    def test_each_signal_reaches_the_command_and_its_exit_code_is_kept(self):
+        for mode in self.modes():
+            for signum in FORWARDED:
+                with self.subTest(mode=mode, signal=signum.name):
+                    run = self.gate_run(want=1)
+                    os.kill(run.pid, signum)
+                    self.assertEqual(run.wait(timeout=20), 41)
+                    self.assertEqual(self.got(), ["ready", signum.name])
+
+    def test_double_ctrl_c_reaches_the_command_twice(self):
+        for mode in self.modes():
+            with self.subTest(mode=mode):
+                run = self.gate_run(want=2)
+                os.kill(run.pid, signal.SIGINT)
+                time.sleep(0.5)
+                os.kill(run.pid, signal.SIGINT)
+                self.assertEqual(run.wait(timeout=20), 42)
+                self.assertEqual(self.got(), ["ready", "SIGINT", "SIGINT"])
+
+    @LINUX_ONLY
+    def test_record_names_the_sender_of_a_term(self):
+        self.wrap()
+        run = self.gate_run(want=1)
+        os.kill(run.pid, signal.SIGTERM)
+        self.assertEqual(run.wait(timeout=20), 41)
+        [entry] = self.records()
+        comm = Path("/proc/self/comm").read_text().strip()
+        me = {"layer": "gate", "signal": "SIGTERM", "pid": os.getpid(), "uid": os.getuid(), "si_code": 0,
+              "comm": comm if comm in gate.PROGRAMS else "other"}
+        self.assertEqual(entry["signal_from"], [me])
+        self.assertEqual(entry["exit"], 41)
+        self.assertNotIn("wrapper_lost", entry)
+        self.assertNotIn("caller_gone", entry)
+
+    @LINUX_ONLY
+    def test_a_killed_wrapper_still_leaves_a_record(self):
+        self.wrap()
+        run = self.gate_run(want=1)
+        [wrapper] = Path(f"/proc/{run.pid}/task/{run.pid}/children").read_text().split()
+        os.kill(int(wrapper), signal.SIGKILL)
+        self.assertEqual(run.wait(timeout=20), 128 + 9)
+        [entry] = self.records()
+        self.assertEqual((entry["wrapper_lost"], entry["peak_bytes"], entry["oom_kill"], entry["exit"]),
+                         ("killed", None, None, 137))
+
+    @LINUX_ONLY
+    def test_a_killed_caller_is_recorded_and_the_job_still_finishes(self):
+        self.wrap()
+        shell = self.gate_run(want=0, caller=("sh", "-c", '"$@"; exit 0', "sh"))
+        os.kill(shell.pid, signal.SIGKILL)
+        shell.wait(timeout=20)
+        self.wait_for(self.records, "the run left no record")
+        [entry] = self.records()
+        self.assertEqual((entry["caller_gone"], entry["exit"]), (True, 0))
+        self.assertNotIn("wrapper_lost", entry)
+        self.assertEqual(self.got(), ["ready", "done"])
+
+
+def kill_if_running(pid):
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+
+
+class RealScopeTest(unittest.TestCase):
+    """A real systemd user scope (Linux with a user manager only): the wrapper names a background process its
+    command left behind."""
+
+    @LINUX_ONLY
+    def test_a_background_process_left_in_a_real_scope_is_named(self):
+        scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=gate.slice"]
+        try:
+            usable = subprocess.run([*scope, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            usable = False
+        if not usable:
+            self.skipTest("no systemd user manager that starts scopes here")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        sidecar = Path(directory.name) / "scope.json"
+        subprocess.run([*scope, "--", sys.executable, str(GATE), "inscope", str(sidecar), "--",
+                        "sh", "-c", "sleep 5 & exit 0"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20)
+        found = json.loads(sidecar.read_text())
+        if found["cgroup"] is None:
+            self.skipTest("the wrapper found no cgroup v2 directory for its scope here")
+        left = found["scope_left_running"]
+        for pid in left["pids"]:
+            self.addCleanup(kill_if_running, pid)
+        self.assertEqual((left["count"], left["commands"]), (1, ["sleep (+1 arg)"]))
 
 
 if __name__ == "__main__":
