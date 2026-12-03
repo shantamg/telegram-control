@@ -92,7 +92,7 @@ holds.
 | --- | --- |
 | `notice` | a unit with a steady leak, or growing with projected exhaustion < 2 h |
 | `warn` | a growing unit, and projected exhaustion < 30 min or the host at warn or critical |
-| `would-stop` | a runaway while the host is critical, ranked by evidence: steady leak, then sustained, then fast growth, then slope (`rank` of `of`). The five highest-ranked get one each per tick; the rest are counted in `suppressed_events` |
+| `would-stop` | a runaway while the host is critical, ranked by evidence: steady leak, then sustained, then fast growth, then slope (`rank` of `of`). The five highest-ranked get one each per tick; the rest are counted in `suppressed_events` and named in `suppressed_would_stops` |
 | `host-warn`, `host-critical` | the host level, its reasons and the ten largest units |
 | `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB). One event per level per low-disk episode for the whole host, listing the top writers from every unit |
 | `scan-skipped` | memory PSI `full avg10` >= 20%: the full scan is skipped and the cached unit table used for up to 5 min |
@@ -131,55 +131,97 @@ says so.
   runaways.
 - Events over a cap are dropped. The next event that is logged carries
   `suppressed_events`: for each event kind, the number of distinct events
-  held back.
+  held back. A held `would-stop` is also named there, in
+  `suppressed_would_stops`, by `unit` and `pid` only (up to 20). The
+  would-stops beyond the fifth in a tick are held before the first five
+  are logged, so they are named in the same tick. One held by the urgent
+  cap is named in whatever event is logged next, which can be up to an
+  hour later if nothing else is logged before the cap frees.
 - An event's fields (command summaries, cwd, open files) are read only when
   the event is actually logged. If building them fails, nothing is recorded
   as sent, so the event is tried again.
 - Every line is at most 15 KB, well under journald's 48 KB `LineMax`, so a
   record is never split. A record that would be longer has its strings
-  clipped (and says `"clipped": true`). With every agent-controlled string
-  at its longest, the longest line the tests produce is 4954 bytes (a
-  `host-critical` with ten table rows).
+  clipped (and says `"clipped": true`). That clip is the bound. For scale,
+  with every agent-controlled string at its longest, the longest line the
+  tests have produced is 4954 bytes (a `host-critical` with ten table
+  rows); that is an observation, not a limit.
 - The program keeps no history of what it logged beyond the dedup times;
   the event list exists only when tests ask for one.
 
 **Worst case per day.** At most 60 ordinary and 11 urgent lines an hour
 (10, plus the hour's first `host-critical` once `would-stop` has filled the
-cap), so 1704 lines a day. At the 15 KB line limit that is 26.2 MB a day;
-at the longest line the tests can produce (4954 bytes) it is 8.4 MB. A
-crash loop adds one `started` line (about 150 bytes) per restart, every 5 s
-at most: 2.6 MB a day. The outage replay below produces 14 lines in seven
-hours.
+cap), so 1704 lines a day. At the 15 KB clip that is 26.2 MB a day, the
+bound. At 4954 bytes a line (the longest the tests have produced) it would
+be 8.4 MB. The outage replay below produces 14 lines in seven hours.
+
+**Crash loop.** The caps live in memory, so every start resets them and
+the first tick after a restart can log `host-critical` again. Until a
+restarted observer has about four minutes of samples no unit can show
+growth, so it can log only `started`, the host levels, `scan-skipped`,
+`tick-failed` and the disk levels. The unit bounds the loop two ways. `RestartSec=30` allows at most 2880 starts a day.
+`LogRateLimitIntervalSec=1h` with `LogRateLimitBurst=100` makes journald
+drop this unit's lines past 100 an hour (it logs how many it dropped); a
+normal hour logs at most 72. journald multiplies the burst by a factor that
+grows with the log2 of its free space, at most 4 with its default size
+limits (stated from systemd's source, not yet checked on a bot). So the
+hard bound is 9600 lines a day, 147 MB at the 15 KB clip. The likely shape,
+a crash on every first tick during an emergency, is a `started` line and a
+`host-critical` of about 5 KB every 30 s: about 14.7 MB a day. With the
+earlier `RestartSec=5` and no journald limit that shape was 88 MB a day.
 
 ## Event fields and privacy
 
 The journal and syslog keep these lines for weeks and root and the `adm`
-group can read them, so the observer logs nothing an agent could have put a
-secret in. It does not try to recognise secrets; it leaves out values.
+group can read them, so the observer logs no argument values (one narrow
+exception is listed below), environment values or full paths. It does not try to recognise secrets; it leaves out
+values. Names do appear: a program's, a script's or module's last path
+component, a subcommand, an option's name, a directory's last component,
+each only if it is a plain name.
 
 Unit events carry `unit`, `unit_kind`, `pid` and `command` of the unit's
 root, `cwd`, `owner` and `owner_via`, `size_bytes`, `peak_bytes`, `pct_ram`,
 `size_basis`, `growth`, `slope_gb_h`, `window_min`, `r2`,
-`projected_exhaustion_min`, and the host's memory and PSI. A gate-scope unit
+`projected_exhaustion_min`, and the host's memory and PSI. `top_process` is
+the unit's largest process (by RSS + swap) as `pid` and `command`, so a unit
+whose root is an agent's tool shell (`zsh -c source (+1 arg)`) still names
+the worker that grows. A gate-scope unit
 adds `lease` (pool, slot, job name, age) and, for a `gate job`, the name of
 its log file and its `journalctl` command.
 
 - **Commands** (a unit's `command`, `units[].command` in host events,
   `target.command` in `would-stop`, `writers[].command` in disk events) are
   summaries: the program's name; for an interpreter or runner (`python*`,
-  `node`, `bun`, `deno`, `ruby`, `perl`, `bash`/`sh`/`zsh`/`dash`, `npx`,
-  `npm`/`pnpm`/`yarn`, `uv`, `poetry`, `pipx`) the name of its script,
-  `-m` module or subcommand (`npm run dev`, `uv run pytest`) and, for
-  `bash -c`, the first command in the string; the names of up to eight
-  options without values (`--foo=bar` is `--foo`, `-pSECRET` is `-p`); and
-  a count of every other argument: `node jest --runInBand (+3 args)`. A
-  name is logged only if it is at most 64 characters of letters, digits,
-  `_`, `.`, `+` and `-`, and only its last path component. After an option
-  that may take a value (any option not known to be a flag), nothing more
-  is named, so an option's value is never taken for the script. The one
-  value that can appear is one that starts with `--` and is itself shaped
-  like an option name (up to 33 characters of letters, digits, `.`, `_` and
-  `-`), which it then shows as.
+  `node`, `bun`, `deno`, `ruby`, `perl`, `bash`/`sh`/`zsh`/`dash`/`ksh`,
+  `npx`/`bunx`/`pnpx`/`uvx`, `npm`/`pnpm`/`yarn`, `uv`, `poetry`, `pipx`)
+  the name of its script, `-m` module or subcommand (`npm run dev`,
+  `uv run pytest`) and, for `bash -c`, the first command in the string; the
+  names of up to eight options without values (`--foo=bar` is `--foo`,
+  `-pSECRET` is `-p`); and a count of every other argument:
+  `node jest --runInBand (+3 args)`. A name is logged only if it is at most
+  64 characters of letters, digits, `_`, `.`, `+` and `-`, and only its
+  last path component. A process with no command line (a kernel thread) is
+  `[comm]` under the same rule, else `[?]`.
+  - After an option that may take a value (any option not known to be a
+    flag), nothing more is named, so an option's value is never taken for
+    the script.
+  - A `bash -c` string names its first word only after plain assignments
+    (`NAME=` followed by letters, digits and `_.,:/@%+-`). At the first word
+    with a quote, `$`, a backtick or a backslash nothing is named, because a
+    quoted value can hold spaces: `PASSPHRASE='a b c' gpg` is
+    `bash -c (+1 arg)`.
+  - An option cluster that contains a code letter anywhere (`c` for shells,
+    `e`/`E` for perl and ruby, `c`/`m` for python) is that option:
+    `perl -pe CODE` is `perl -p (+1 arg)`. A cluster of known flags between
+    `-c` and the code (`bash -c -l CODE`) leaves the code expected, so the
+    code is never named as a script.
+  - The interpreter's flag letters count only until its first non-option
+    argument. After that a short option shows only `-` and its first
+    letter: `bash deploy.sh -pSECRET` is `bash deploy.sh -p`. Before it a
+    cluster shows at most four letters (`bash -euxo`).
+  - The one value that can appear is one that starts with `--` and is
+    itself shaped like an option name (up to 33 characters of letters,
+    digits, `.`, `_` and `-`), which it then shows as.
 - **Paths** are their last component, at most 64 characters: `cwd` is
   `render` for `/home/ubuntu/work/render`; `unit` is the gate scope's
   systemd name (`run-r2001.scope`) or `tree:<pid>:<start>`;
@@ -216,6 +258,12 @@ entries; other users' processes are visible but never named as targets.
 - `Type=notify` with `WatchdogSec=60`: it reports ready and pings the
   watchdog over the notify socket (stdlib `socket`), so a hung tick restarts
   it.
+- `Restart=always` with `RestartSec=30`, and `LogRateLimitIntervalSec=1h`
+  with `LogRateLimitBurst=100`: a crash loop restarts at most every 30 s
+  and journald keeps at most 100 of its lines an hour (times journald's
+  free-space factor); see **Crash loop** above. The two `LogRateLimit`
+  settings need systemd 240 or later (Ubuntu 20.04 ships 245); an older
+  systemd ignores them with a warning.
 - No listener, `NoNewPrivileges`, `ProtectSystem=full` and related
   hardening. It needs no `XDG_RUNTIME_DIR` and no user session.
 
@@ -319,16 +367,22 @@ goes through the real stdout logger. It covers:
 - disk events with the writers in order;
 - the per-unit and per-hour caps, the separate urgent cap and its
   first-of-each-kind exception, five `would-stop` events per tick, suppressed
-  counts by kind, disk episodes, a failed build recording nothing, and
-  fields built only for logged events;
+  counts by kind, held would-stops named by unit and pid (in the same tick
+  past the fifth, in the next logged event under the cap), disk episodes, a
+  failed build recording nothing, and fields built only for logged events;
 - the worst-case line (every agent-controlled string at its longest, in
   characters JSON escapes to six bytes) under 16 KB;
 - command summaries: expected summaries for common commands, no argument
   value from 18 placements of 7 secret shapes (positional, after an unknown
-  option, attached, in a `bash -c` string, in a URL), only 4 KB of the
-  command line read; paths logged by their last component; and each
+  option, attached, in a `bash -c` string, in a URL), none from quoted
+  shell assignments, a flag between `-c`/`-e` and the code, an option
+  cluster after the script or a `[comm]` that is not a plain name, a unit's
+  largest process named in `top_process`, only 4 KB of the command line
+  read; paths logged by their last component; and each
   agent-controlled field costing linear time at 4 KB;
-- config validation and the unit file's settings;
+- config validation (including JSON nested past the parser's depth on
+  Python 3.9) and the unit file's settings, including the crash-loop
+  bound;
 - an allow-list over the module's syntax tree, and a test that appending
   each of 25 hostile constructs to a copy of the source makes it fail:
   - imports: exactly `import` of `argparse`, `collections`, `fnmatch`,

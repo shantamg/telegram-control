@@ -2760,8 +2760,8 @@ per tick, by rank. Low disk is one host episode, logged once per level with
 the writers from every unit inside. Every line is bounded to 15 KB, well
 under journald's 48 KB `LineMax`.
 
-The journal keeps these lines for weeks, so nothing an agent could have put
-a secret in is logged as is. Pattern redaction was tried first and dropped:
+The journal keeps these lines for weeks, so no argument value, environment
+value or full path is logged. Pattern redaction was tried first and dropped:
 it missed values it had no pattern for (a positional argument, an unknown
 option's value) and some of its patterns were quadratic on dense 4 KB input.
 A command is now a summary (program, an interpreter's script or a runner's
