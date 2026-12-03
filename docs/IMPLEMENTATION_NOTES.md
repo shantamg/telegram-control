@@ -2912,15 +2912,18 @@ The two copies must stay identical, and a change goes into both: each
 program installs as one file, so neither imports the other.
 `tests/test_resource_gate.py` loads `deploy/runaway-watch.py` when the
 checkout has it and compares both on the shared case table, the leak shapes
-and 2000 seeded random argvs; it skips when the file is absent. The gate's
-copy also has the fixes from the review of the watcher's copy: a shell
-string names its program only after plain `NAME=value` assignments and
-nothing once a word holds a quote, `$`, backtick or backslash; a flag
-cluster between `-c` (or perl/ruby `-e`) and the code keeps the code
-pending; a cluster with a code letter anywhere (`perl -pe`) takes code; an
-interpreter's flag letters count only until its script or code is
-consumed, after which a short option shows only its first letter; and a
-shown cluster is at most four letters.
+and 2000 seeded random argvs; it skips when the file is absent. The copy
+is taken from the watcher at 08edff6, which closed the leaks a review
+found: a shell string names its program only after plain
+`NAME=[A-Za-z0-9_.,:/@%+-]*` assignments and nothing at a word with a
+quote, `$`, backtick or backslash; a cluster of flags alone between `-c`
+(or perl/ruby `-e`) and the code keeps the code pending; a cluster with a
+code or module letter anywhere is that option, and the next argument is
+code only when that letter is last (`bash -ce CODE` is `bash -c (+1
+arg)`, `perl -pe CODE` is `perl -p (+1 arg)`); a launcher's flag letters
+count only until its first non-option argument (an option's value
+included), after which a short option shows only its first letter; and a
+shown cluster is at most four letters (`CLUSTER_LETTERS`).
 
 The gate's own command is summarized from its words: a one-string shell
 command (the common case, `gate run 'npm test'`) is split with `shlex` from
@@ -2942,7 +2945,8 @@ test files, two `--grep` patterns) share one row; that is accepted.
 argv from the first 4 KB of `/proc/<pid>/cmdline` and its `comm`, else (macOS,
 or `/proc` unreadable) the first 4 KB of `ps` `args` split at spaces. A
 process with an empty command line shows as `[comm]` when `comm` is a plain
-name, else `?`. The wrapper's "cannot start" message names the summary and
+name, else `[?]` (`comm` is settable by the process itself, so
+`kworker/0:1` is `[?]`). The wrapper's "cannot start" message names the summary and
 the error, not the path.
 
 The raw command stays in memory where it is needed: `gate run` executes its

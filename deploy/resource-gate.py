@@ -317,8 +317,9 @@ LAUNCHERS = {
 FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "pnpx": "npx", "uvx": "npx",
           "pnpm": "npm", "yarn": "npm", "poetry": "uv", "pipx": "uv"}
 LONG_CODE = {"--eval", "--print", "--call", "--command"}
-SHORT_SHOWN = 4  # letters of a short-option cluster that may be shown
-PLAIN_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")
+CLUSTER_LETTERS = 4  # of a short-option cluster that may be shown
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")  # a plain, unquoted shell assignment
+SHELL_QUOTING = re.compile(r"['\"$`\\]")
 
 
 def family(program: str) -> str:
@@ -334,12 +335,12 @@ def name_of(path: str) -> str | None:
 
 
 def first_command(code: str) -> str | None:
-    """The program a shell string runs: its first word after plain VAR=value assignments. Nothing once a word holds
-    a quote, $, backtick or backslash, since the words may then not end where the shell's do."""
+    """The program a shell string runs: its first word after plain VAR=value assignments. None at the first word
+    that quotes, expands or escapes anything: a quoted value can hold spaces, so the next word is still the value."""
     for word in code.split(None, 8)[:8]:
-        if any(char in word for char in "'\"$`\\"):
+        if SHELL_QUOTING.search(word):
             return None
-        if not PLAIN_ASSIGNMENT.fullmatch(word):
+        if not ASSIGNMENT.fullmatch(word):
             return name_of(word)
     return None
 
@@ -347,7 +348,10 @@ def first_command(code: str) -> str | None:
 def summarize(argv, comm: str) -> str:
     """`program [script, module or subcommand] [option names] (+N args)`, never an argument's value: `--foo=bar`
     is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv.
-    The launcher's flag, code and module letters apply only until its script or code is consumed."""
+
+    A launcher's flag, code and module letters apply only until its first non-option argument; after that a short
+    option shows only its first letter. A cluster that contains a code or module letter anywhere is that option,
+    and a cluster of flags alone leaves a pending code or module argument pending."""
     program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
     kin = family(program)
     spec = LAUNCHERS.get(kin)
@@ -355,7 +359,7 @@ def summarize(argv, comm: str) -> str:
     words, hidden, options = [program], 0, 0
     slots = 1 if spec else 0  # arguments that may still be named
     expect = None  # what the next non-option argument is: "code", "module" or an option's "value"
-    dashdash = False
+    dashdash = started = False
     for arg in argv[1:]:
         if arg.startswith("-") and len(arg) > 1 and not dashdash:
             if arg == "--":
@@ -366,24 +370,26 @@ def summarize(argv, comm: str) -> str:
                 shown = name if LONG_OPTION.fullmatch(name) else None
                 expect = None if eq else "code" if name in LONG_CODE else "value"
                 if eq and name in LONG_CODE:
-                    slots = 0
-                    flags = code = module = ""
+                    slots, started = 0, True
             else:
                 letters = arg[1:]
-                i = 0
-                while i < len(letters) and letters[i] in flags:
-                    i += 1
-                last = letters[i:i + 1]
-                shown = "-" + letters[:i + 1][:SHORT_SHOWN] if not last or (last.isascii() and last.isalnum()) else None
-                kind = ("code" if last in code else "module" if last in module else "value") if last else None
-                if kind == "value" and any(letter in code + module for letter in letters[i:]):
-                    kind = "code"  # perl -pe CODE: a code letter after a value letter still takes code
-                attached = i + 1 < len(letters)
-                if kind or expect not in ("code", "module"):  # bash -c -l CODE: a flag cluster keeps the wait
-                    expect = None if attached else kind
-                if attached and kind in ("code", "module"):
-                    slots = 0
-                    flags = code = module = ""
+                i, at = 0, None
+                if not started:
+                    while i < len(letters) and letters[i] in flags:
+                        i += 1
+                    at = next((k for k, ch in enumerate(letters) if ch in code or ch in module), None)
+                head = letters[:min(i + 1, CLUSTER_LETTERS)]
+                shown = "-" + head if head[-1].isascii() and head[-1].isalnum() else None
+                if at is not None:
+                    kind = "code" if letters[at] in code else "module"
+                    if at + 1 < len(letters):
+                        expect, slots, started = None, 0, True
+                    else:
+                        expect = kind
+                elif i < len(letters):
+                    expect = None if i + 1 < len(letters) else "value"
+                elif expect not in ("code", "module"):
+                    expect = None
             if shown and options < SUMMARY_OPTIONS:
                 words.append(shown)
                 options += 1
@@ -406,21 +412,20 @@ def summarize(argv, comm: str) -> str:
         else:
             hidden += 1
             slots = 0
-        expect = None
-        flags = code = module = ""
+        expect, started = None, True
     return " ".join(words) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
 
 
 CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
 PROC = Path("/proc")
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
 def command_summary(command: list[str]) -> str:
     """A gated run's command as stored and shown: the summary of its words (a one-string shell command is split
     into words first, from its first 4 KB), leading VAR=value assignments left out."""
     argv = words(command[0][:CMDLINE_MAX_BYTES]) if len(command) == 1 else list(command)
-    while argv and ASSIGNMENT.fullmatch(argv[0]):
+    while argv and VARIABLE.fullmatch(argv[0]):
         argv = argv[1:]
     return summarize(argv, "") if argv else "?"
 
@@ -446,7 +451,7 @@ def process_summary(pid: int, args: str = "") -> str:
             pass
     if argv:
         return summarize(argv, comm)
-    return f"[{comm}]" if NAME.fullmatch(comm) else "?"
+    return f"[{comm if NAME.fullmatch(comm) else '?'}]"
 
 
 # ---------------------------------------------------------------- leases

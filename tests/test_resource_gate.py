@@ -181,32 +181,58 @@ class CommandSummaryTest(unittest.TestCase):
                 self.assertEqual(gate.summarize(argv, argv[0][:15]), expected)
         self.assertEqual(gate.summarize(["postgres: app app 127.0.0.1(5555) idle"], "postgres"), "postgres")
 
-    def test_review_shapes_log_no_value(self):
-        """Shapes an independent review of the runaway-watch summarize found logging values."""
+    def test_a_shell_string_names_its_command_only_after_plain_assignments(self):
+        phrase = "correct horse battery staple"
         hidden = [
-            (["bash", "-c", "PASSPHRASE='correct horse battery staple' gpg -d f"], "horse"),
-            (["bash", "-c", 'MSG="deploy token abc123 expires" ./run'], "token"),
-            (["bash", "-c", "A='a b c' cmd"], "b"),
-            (["bash", "-c", "-l", "curl https://user:pass@host/api/TOKEN123"], "TOKEN123"),
-            (["perl", "-pe", "SECRETCODE", "file"], "SECRET"),
-            (["perl", "-ne", "print if m/x/SECRET"], "SECRET"),
-            (["ruby", "-ne", "SECRET"], "SECRET"),
-            (["python3", "-c", "-u", "print(1)/SECRET"], "SECRET"),
+            f"PASSPHRASE='{phrase}' gpg -d f",
+            'MSG="deploy token abc123 expires" ./run',
+            "A='a b c' cmd",
+            "KEY=$SECRET_FROM_ENV tool",
+            "KEY=`cat key` tool",
+            "KEY=a\\ b tool",
+            "'gpg' -d f",
+            'KEY="" tool',
         ]
-        for argv, secret in hidden:
+        for code in hidden:
+            with self.subTest(code=code):
+                self.assertEqual(gate.summarize(["bash", "-c", code], "bash"), "bash -c (+1 arg)")
+        named = {"PORT=1 HOST=db.local:5432 URL=https://a/b@c,%+- npm test": "npm", "EMPTY= make": "make",
+                 "cd /srv/app && make": "cd"}
+        for code, command in named.items():
+            with self.subTest(code=code):
+                self.assertEqual(gate.summarize(["bash", "-c", code], "bash"), f"bash -c {command} (+1 arg)")
+
+    def test_a_flag_between_the_code_option_and_the_code_does_not_unhide_it(self):
+        cases = [
+            (["bash", "-c", "-l", "curl https://user:pass@host/api/TOKEN123"], "bash -c -l curl (+1 arg)"),
+            (["bash", "-c", "-e", "-x", "curl -u admin:SECRET https://x"], "bash -c -e -x curl (+1 arg)"),
+            (["bash", "-ce", "curl -u admin:SECRET https://x"], "bash -c (+1 arg)"),
+            (["perl", "-pe", "SECRETCODE", "file"], "perl -p (+2 args)"),
+            (["perl", "-ne", "print if m/x/SECRET"], "perl -n (+1 arg)"),
+            (["ruby", "-ne", "SECRET"], "ruby -n (+1 arg)"),
+            (["python3", "-c", "-u", "x/SECRET"], "python3 -c -u (+1 arg)"),
+            (["python3", "-m", "-u", "pytest"], "python3 -m -u pytest"),
+            (["python3", "-uc", "x/SECRET"], "python3 -uc (+1 arg)"),
+        ]
+        for argv, expected in cases:
             with self.subTest(argv=argv):
                 summary = gate.summarize(argv, argv[0])
-                self.assertNotIn(secret, summary.split() if len(secret) == 1 else summary)
-        shown = [
-            (["bash", "deploy.sh", "-phunter2"], "bash deploy.sh -p"),
+                self.assertEqual(summary, expected)
+                self.assertNotIn("SECRET", summary)
+                self.assertNotIn("TOKEN", summary)
+
+    def test_after_the_script_a_short_option_shows_only_its_first_letter(self):
+        cases = [
+            (["bash", "deploy.sh", "-p" + PW], "bash deploy.sh -p"),
             (["bash", "sign.sh", "-kbeef1234cafe"], "bash sign.sh -k"),
             (["python3", "tool.py", "-sSECRET"], "python3 tool.py -s"),
-            (["bash", "-c", "PORT=8080 HOST=a.b:1 npm test"], "bash -c npm (+1 arg)"),
+            (["python3", "-c", "pass", "-sSECRET"], "python3 -c -s (+1 arg)"),
+            (["bash", "-" + "e" * 3000], "bash -eeee"),
+            (["bash", "-euxo", "pipefail", "x.sh"], "bash -euxo (+2 args)"),
         ]
-        for argv, expected in shown:
-            with self.subTest(argv=argv):
+        for argv, expected in cases:
+            with self.subTest(argv=" ".join(argv)[:40]):
                 self.assertEqual(gate.summarize(argv, argv[0]), expected)
-        self.assertLess(len(gate.summarize(["bash", "-" + "e" * 3000, "x.sh"], "bash")), 24)
 
     def test_a_runs_own_command_is_summarized_by_its_words(self):
         for command, expected in self.RUNS:
@@ -1390,12 +1416,13 @@ class MemoryTest(unittest.TestCase):
     def test_another_process_is_summarized_from_the_first_4_kb_of_its_command_line(self):
         self.fake_proc(703, ["node", "x.js"] + ["a" * 1000] * 100, "node")
         self.fake_proc(704, [], "kswapd0")
-        self.fake_proc(706, [], "kworker/0:1")
-        self.fake_proc(707, [], "pw=" + PW)
+        comms = ("kworker/0:1", "x " + PW, "a=" + PW, "~/.ssh")  # comm is settable by the process itself (prctl)
+        for pid, comm in enumerate(comms, 706):
+            self.fake_proc(pid, [], comm)
         with mock.patch.object(gate, "PROC", self.root / "proc"):
             self.assertEqual(gate.process_summary(703), "node x.js (+5 args)")
             self.assertEqual(gate.process_summary(704, "[kswapd0]"), "[kswapd0]")
-            self.assertEqual([gate.process_summary(pid) for pid in (706, 707)], ["?", "?"])
+            self.assertEqual([gate.process_summary(pid) for pid in range(706, 706 + len(comms))], ["[?]"] * len(comms))
             self.assertEqual(gate.process_summary(705, "redis-cli -a " + PW + " ping"), "redis-cli -a (+2 args)")
         with mock.patch.object(gate, "LINUX", False):
             self.assertEqual(gate.process_summary(703, "zip -P " + PW + " out.zip f"), "zip -P (+3 args)")
