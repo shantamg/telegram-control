@@ -219,6 +219,15 @@ its log file and its `journalctl` command.
     argument. After that a short option shows only `-` and its first
     letter: `bash deploy.sh -pSECRET` is `bash deploy.sh -p`. Before it a
     cluster shows at most four letters (`bash -euxo`).
+  - A code or module argument still expected after `-c`, `-e` or `-m`
+    stays expected past `--`, a long option (`--norc=1`) or an unknown
+    option, and is then hidden whole, so `bash -c -- 'x/SECRET'` is
+    `bash -c (+1 arg)`. For `python*`, `perl`, `ruby` and `node`, the
+    argument after a code option is the code even when it starts with a
+    dash: `python3 -c --x=1 a/SECRET` is `python3 -c (+2 args)`.
+  - The resource gate (`deploy/resource-gate.py`) holds a byte-identical
+    copy of this summarize block, checked by a cross-copy test, so both must
+    change together.
   - The one value that can appear is one that starts with `--` and is
     itself shaped like an option name (up to 33 characters of letters,
     digits, `.`, `_` and `-`), which it then shows as.
@@ -375,7 +384,8 @@ goes through the real stdout logger. It covers:
 - command summaries: expected summaries for common commands, no argument
   value from 18 placements of 7 secret shapes (positional, after an unknown
   option, attached, in a `bash -c` string, in a URL), none from quoted
-  shell assignments, a flag between `-c`/`-e` and the code, an option
+  shell assignments, a flag, `--` or long option between `-c`/`-e` and
+  the code, an option
   cluster after the script or a `[comm]` that is not a plain name, a unit's
   largest process named in `top_process`, only 4 KB of the command line
   read; paths logged by their last component; and each

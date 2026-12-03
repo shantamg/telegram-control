@@ -268,7 +268,7 @@ class CommandSummaryTest(unittest.TestCase):
             (["perl", "-pe", "SECRETCODE", "file"], "perl -p (+2 args)"),
             (["perl", "-ne", "print if m/x/SECRET"], "perl -n (+1 arg)"),
             (["ruby", "-ne", "SECRET"], "ruby -n (+1 arg)"),
-            (["python3", "-c", "-u", "x/SECRET"], "python3 -c -u (+1 arg)"),
+            (["python3", "-c", "-u", "x/SECRET"], "python3 -c (+2 args)"),  # python's code is "-u"
             (["python3", "-m", "-u", "pytest"], "python3 -m -u pytest"),
             (["python3", "-uc", "x/SECRET"], "python3 -uc (+1 arg)"),
         ]
@@ -278,6 +278,25 @@ class CommandSummaryTest(unittest.TestCase):
                 self.assertEqual(summary, expected)
                 self.assertNotIn("SECRET", summary)
                 self.assertNotIn("TOKEN", summary)
+
+    def test_a_long_option_or_double_dash_before_the_code_does_not_unhide_it(self):
+        cases = [
+            (["bash", "-c", "--norc=1", "curl https://h/api/TOKEN123"], "bash -c --norc (+1 arg)"),
+            (["bash", "-c", "--", "x/SECRETZ"], "bash -c (+1 arg)"),
+            (["bash", "-c", "-Z", "v", "curl https://h/api/TOKEN123"], "bash -c -Z (+2 args)"),
+            (["perl", "-e", "--x=y", "SECRETX"], "perl -e (+2 args)"),
+            (["python3", "-c", "--x=1", "a/SECRETY"], "python3 -c (+2 args)"),
+            (["node", "-e", "--", "a/SECRETN"], "node -e (+2 args)"),
+            (["ruby", "-e", "-x", "a/SECRETR"], "ruby -e (+2 args)"),
+            (["node", "--eval", "--x", "a/SECRETE"], "node --eval (+2 args)"),
+            (["python3", "-m", "--", "a/SECRETM"], "python3 -m (+1 arg)"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
+                self.assertNotIn("SECRET", summary)
+                self.assertNotIn("TOKEN", summary)
+                self.assertEqual(summary, expected)
 
     def test_after_the_script_a_short_option_shows_only_its_first_letter(self):
         cases = [
