@@ -1,6 +1,4 @@
-import contextlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +8,6 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 GATE = Path(__file__).resolve().parents[1] / "deploy/resource-gate.py"
 SPEC = importlib.util.spec_from_file_location("resource_gate", GATE)
@@ -274,12 +271,10 @@ class ViteDevTargetTest(unittest.TestCase):
                 self.assertIsNone(gate.vite_dev_target("npm run e2e && npx playwright test", directory, env, no_listeners))
         folder = project(self.root / "folder", {})
         (folder / "playwright.config.ts").mkdir()
-        binary = project(self.root / "binary", {})
-        (binary / "playwright.config.ts").write_bytes(b"\xff\xfe webServer: { command: 'vite' }")
         locked = project(self.root / "locked", {"playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}}})
         (locked / "package.json").chmod(0)
         try:
-            for directory in (folder, binary, locked, self.root / "missing"):
+            for directory in (folder, locked, self.root / "missing"):
                 with self.subTest(directory.name):
                     self.assertIsNone(gate.vite_dev_target("npx playwright test", directory, {}, no_listeners))
         finally:
@@ -381,12 +376,101 @@ class ViteDevTargetTest(unittest.TestCase):
         self.assertIsNone(self.target("npx playwright test", {"playwright.config.ts": "/*a" * 21_000}))
         self.assertLess(time.monotonic() - started, 0.5)
 
+    def test_vite_options_before_the_command_do_not_hide_it(self):
+        for command in ("vite --port 4173 preview", "vite -c x.ts preview", "vite --config v.ts build",
+                        "vite --mode=test preview", "vite --strictPort --host 0.0.0.0 preview", "astro --root site build"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.target("npx playwright test", {"playwright.config.ts": config_with(command)}))
+        for command in ("vite --port 5173", "vite --host 0.0.0.0 --port 5173 dev", "vite --strictPort -c x.ts serve",
+                        "vite --host", "astro --root site dev"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.target("npx playwright test", {"playwright.config.ts": config_with(command)}))
+        served = lambda ports: {5173: "node /srv/app/node_modules/.bin/vite --port 5173 preview"}
+        self.assertIsNone(self.target("npx playwright test", {"playwright.config.ts": "export default {};\n"},
+                                      {"BASE_URL": "http://localhost:5173"}, served))
+
+    def test_directory_options_count_wherever_they_appear(self):
+        files = {"apps/web/playwright.config.ts": DEV_CONFIG,
+                 "apps/web/package.json": {"scripts": {"dev": "vite", "e2e": "playwright test"}}}
+        for command in ("npm run e2e --prefix apps/web", "npm run --prefix apps/web e2e", "pnpm run -C apps/web e2e",
+                        "npm run e2e --prefix=apps/web -- --headed"):
+            with self.subTest(command=command):
+                self.assertIn("playwright.config.ts", self.target(command, files))
+
+    def test_a_double_dash_after_the_wrapped_command_belongs_to_it(self):
+        files = {"playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite", "e2e": "playwright test"}}}
+        for command in ("cross-env CI=1 npm run e2e -- --headed", "dotenv -e .env -- npm run e2e -- --headed",
+                        "cross-env CI=1 playwright test -- --headed"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.target(command, files))
+
+    def test_pathological_configs_are_scanned_quickly(self):
+        size = 64 * 1024
+        for index, unit in enumerate(("a`", "command:`", "'\\\\`", "\\`", "baseURL: ", "command: '", 'baseURL: "', "/*`")):
+            with self.subTest(unit=unit):
+                config = (unit * size)[:size]
+                root = project(self.root / str(index), {"playwright.config.ts": config})
+                started = time.monotonic()
+                gate.vite_dev_target("npx playwright test", root, {}, lambda ports: {})
+                self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_a_config_that_is_not_a_regular_file_is_not_read(self):
+        import contextlib, threading
+        root = project(self.root, {"package.json": {"scripts": {"dev": "vite"}}})
+        fifo = root / "pipe.config.ts"
+        os.mkfifo(fifo)
+        results = []
+        worker = threading.Thread(target=lambda: results.append(gate.vite_dev_target(
+            "npx playwright test --config pipe.config.ts", root, {}, no_listeners)), daemon=True)
+        worker.start()
+        worker.join(5)
+        if worker.is_alive():
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        self.assertEqual(results, [None])
+
+    def test_common_launch_forms_are_followed(self):
+        files = {"playwright.config.ts": DEV_CONFIG, "e2e/playwright.config.ts": DEV_CONFIG,
+                 "package.json": {"scripts": {"dev": "vite", "e2e": "xvfb-run -a playwright test"}}}
+        for command in ("xvfb-run -a npx playwright test", "xvfb-run --auto-servernum npx playwright test",
+                        "xvfb-run -s '-screen 0 1280x720x24' playwright test",
+                        "xvfb-run --server-args='-screen 0 1280x720x24' -a playwright test", "npm run e2e",
+                        "node node_modules/.bin/playwright test", "node node_modules/@playwright/test/cli.js test",
+                        "npx -y playwright@1.49 test", "npx playwright test -c e2e"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.target(command, files))
+        chosen = {"playwright.config.ts": config_with("npm run preview"), "e2e/playwright.config.ts": DEV_CONFIG,
+                  "e2e/package.json": {"scripts": {"dev": "vite"}},
+                  "package.json": {"scripts": {"preview": "vite preview"}}}
+        self.assertIsNotNone(self.target("npx playwright test -c e2e", chosen))
+        self.assertIsNone(self.target("npx playwright test", chosen))
+
+    def test_package_json_up_to_1_mb_is_read(self):
+        package = {"description": "x" * 200_000, "scripts": {"dev": "vite", "e2e": "playwright test"}}
+        self.assertIsNotNone(self.target("npm run e2e", {"playwright.config.ts": DEV_CONFIG, "package.json": package}))
+
+    def test_a_config_in_a_parent_directory_is_not_blamed(self):
+        files = {"playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}},
+                 "packages/api/package.json": {"scripts": {"e2e": "playwright test"}}}
+        self.assertIsNone(self.target("npx playwright test", files, cwd=self.root / "packages/api"))
+        self.assertIsNone(self.target("npm run e2e", files, cwd=self.root / "packages/api"))
+        self.assertIsNone(self.target("cd packages/api && npx playwright test", files))
+        self.assertIsNotNone(self.target("npx playwright test", files))
+
+    def test_an_undecodable_byte_does_not_hide_the_config(self):
+        root = project(self.root, {"package.json": {"scripts": {"dev": "vite"}}})
+        (root / "playwright.config.ts").write_bytes(b"// \xff\xfe\nexport default { webServer: { command: 'npm run dev' } };\n")
+        self.assertIsNotNone(gate.vite_dev_target("npx playwright test", root, {}, no_listeners))
+
     def test_warning_swallows_any_error(self):
+        import contextlib, io
+        from unittest import mock
         with mock.patch.object(gate, "vite_dev_target", side_effect=RuntimeError("boom")), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             gate.warn_if_vite_dev("npx playwright test")
         self.assertEqual(err.getvalue(), "")
 
+    @unittest.skipIf(sys.version_info < (3, 13), "pathlib imports urllib.parse itself before 3.13")
     def test_loading_the_gate_leaves_url_parsing_unloaded(self):
         probe = ("import importlib.util, pathlib, sys\n"
                  "loaded = 'urllib.parse' in sys.modules\n"
@@ -396,6 +480,7 @@ class ViteDevTargetTest(unittest.TestCase):
         self.assertEqual(subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True).stdout.strip(), "True")
 
     def test_local_listeners_reads_a_proc_tree(self):
+        from unittest import mock
         proc = fake_proc(self.root / "proc")
         try:
             self.assertEqual(gate.local_listeners({5173, 4173}, proc),
@@ -414,6 +499,61 @@ class ViteDevTargetTest(unittest.TestCase):
             server.listen()
             port = server.getsockname()[1]
             self.assertIn("python", gate.local_listeners({port}).get(port, ""))
+
+class ViteWarningRunTest(unittest.TestCase):
+    """The real `gate run` from an app whose Playwright config starts a Vite dev server."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "config/resource-gate").mkdir(parents=True)
+        (root / "config/resource-gate/config.json").write_text(json.dumps({**RELAXED, "heavy_slots": 1}))
+        self.app = project(root / "app", {
+            "playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}},
+            "bin/playwright": "#!/bin/sh\necho ran \"$@\"\nexit 3\n"})
+        (self.app / "bin/playwright").chmod(0o755)
+        self.env = {**os.environ, "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
+                    "HC_TERMINAL_ID": "t9z", "PATH": f"{self.app / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+        self.env.pop("GATE_LEASE", None)
+
+    def gate(self, *args):
+        return subprocess.run([sys.executable, str(GATE), *args], cwd=self.app, env=self.env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_playwright_run_against_vite_dev_warns_but_runs_with_its_own_exit_code(self):
+        for command, code, out, warned in ((["playwright", "test"], 3, "ran test", True),
+                                           (["sh", "-c", "echo plain; exit 4"], 4, "plain", False)):
+            ran = self.gate("run", "--", *command)
+            self.assertEqual((ran.returncode, ran.stdout.strip()), (code, out), ran.stderr)
+            self.assertEqual("looks aimed at a Vite dev server (playwright.config.ts webServer runs `npm run dev`"
+                             in ran.stderr, warned, ran.stderr)
+
+    def test_vite_warning_prints_once_after_admission(self):
+        holder = GateProcessTest.hold_slot(self, "3")
+        refused = self.gate("run", "--", "playwright", "test")
+        self.assertEqual(refused.returncode, gate.REFUSED, refused.stderr)
+        self.assertNotIn("Vite dev server", refused.stderr)
+        waited = self.gate("run", "--wait", "--", "playwright", "test")
+        self.assertEqual(waited.returncode, 3, waited.stderr)
+        self.assertEqual(waited.stderr.count("gate: warning:"), 1, waited.stderr)
+        self.assertLess(waited.stderr.index("admitted after"), waited.stderr.index("gate: warning:"), waited.stderr)
+        holder.wait()
+
+    def test_a_failing_vite_check_still_runs_the_command_with_its_exit_code(self):
+        probe = ("import importlib.util, sys\n"
+                 f"spec = importlib.util.spec_from_file_location('resource_gate', {str(GATE)!r})\n"
+                 "gate = importlib.util.module_from_spec(spec)\n"
+                 "spec.loader.exec_module(gate)\n"
+                 "def boom(*args):\n    raise RuntimeError('boom')\n"
+                 "gate.vite_dev_target = boom\n"
+                 "sys.argv = ['gate', 'run', '--', 'playwright', 'test']\n"
+                 "raise SystemExit(gate.main())\n")
+        ran = subprocess.run([sys.executable, "-c", probe], cwd=self.app, env=self.env, capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual((ran.returncode, ran.stdout.strip()), (3, "ran test"), ran.stderr)
+        self.assertNotIn("boom", ran.stderr)
+
 
 
 class GateProcessTest(unittest.TestCase):
@@ -686,51 +826,6 @@ class GateProcessTest(unittest.TestCase):
         self.gate("on")
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
 
-
-    def vite_app(self):
-        app = project(Path(self.directory.name) / "app", {
-            "playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}},
-            "bin/playwright": "#!/bin/sh\necho ran \"$@\"\nexit 3\n"})
-        (app / "bin/playwright").chmod(0o755)
-        return app, {**self.env, "PATH": f"{app / 'bin'}{os.pathsep}{self.env['PATH']}"}
-
-    def test_playwright_run_against_vite_dev_warns_but_runs_with_its_own_exit_code(self):
-        app, env = self.vite_app()
-        for command, code, out, warned in ((["playwright", "test"], 3, "ran test", True),
-                                           (["sh", "-c", "echo plain; exit 4"], 4, "plain", False)):
-            ran = subprocess.run([sys.executable, str(GATE), "run", "--", *command], cwd=app, env=env,
-                                 capture_output=True, text=True, timeout=60)
-            self.assertEqual((ran.returncode, ran.stdout.strip()), (code, out), ran.stderr)
-            self.assertEqual("looks aimed at a Vite dev server (playwright.config.ts webServer runs `npm run dev`"
-                             in ran.stderr, warned, ran.stderr)
-
-    def test_vite_warning_prints_once_after_admission(self):
-        app, env = self.vite_app()
-        holder = self.hold_slot("3")
-        gated = lambda *flags: subprocess.run([sys.executable, str(GATE), "run", *flags, "--", "playwright", "test"],
-                                              cwd=app, env=env, capture_output=True, text=True, timeout=60)
-        refused = gated()
-        self.assertEqual(refused.returncode, gate.REFUSED, refused.stderr)
-        self.assertNotIn("Vite dev server", refused.stderr)
-        waited = gated("--wait")
-        self.assertEqual(waited.returncode, 3, waited.stderr)
-        self.assertEqual(waited.stderr.count("gate: warning:"), 1, waited.stderr)
-        self.assertLess(waited.stderr.index("admitted after"), waited.stderr.index("gate: warning:"), waited.stderr)
-        holder.wait()
-
-    def test_a_failing_vite_check_still_runs_the_command_with_its_exit_code(self):
-        app, env = self.vite_app()
-        probe = ("import importlib.util, sys\n"
-                 f"spec = importlib.util.spec_from_file_location('resource_gate', {str(GATE)!r})\n"
-                 "gate = importlib.util.module_from_spec(spec)\n"
-                 "spec.loader.exec_module(gate)\n"
-                 "def boom(*args):\n    raise RuntimeError('boom')\n"
-                 "gate.vite_dev_target = boom\n"
-                 "sys.argv = ['gate', 'run', '--', 'playwright', 'test']\n"
-                 "raise SystemExit(gate.main())\n")
-        ran = subprocess.run([sys.executable, "-c", probe], cwd=app, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual((ran.returncode, ran.stdout.strip()), (3, "ran test"), ran.stderr)
-        self.assertNotIn("boom", ran.stderr)
 
 if __name__ == "__main__":
     unittest.main()
