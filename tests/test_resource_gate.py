@@ -212,6 +212,7 @@ class CommandSummaryTest(unittest.TestCase):
             for summary in (gate.summarize(argv, argv[0][:15]), gate.command_summary(argv), gate.summarize([], argv[0])):
                 with self.subTest(argv=argv, summary=summary):
                     self.assertTrue(only_listed_words(summary))
+                    self.assertEqual(gate.summary_of({"summary": summary}), summary)
                     self.assertNotIn("SECRET", summary)
                     for secret in FAKE.values():
                         self.assertNotIn(secret[:6], summary)
@@ -737,6 +738,69 @@ class GateProcessTest(unittest.TestCase):
         self.gate("on")
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
 
+    def test_a_stored_summary_is_shown_only_when_made_of_listed_words(self):
+        """Builds a0c270e..e99b73d stored a parser's summary, which could name a script or option."""
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        logged = [({"summary": "node rotate-acme.js --token"}, "other"), ({"summary": "[acme-q3-rotate]"}, "other"),
+                  ({"summary": "npm acme", "command": "python3 -m acme_deploy run"}, "python3 (+3 args)"),
+                  ({"summary": "npm (+1 args)"}, "other"), ({"summary": "npm run (+1 arg)"}, "npm run (+1 arg)"),
+                  ({"summary": "[node]"}, "[node]"), ({"summary": "other test (+2 args)"}, "other test (+2 args)")]
+        with (state / "memory.jsonl").open("w") as stream:
+            for number, (fields, _) in enumerate(logged):
+                stream.write(json.dumps({"cwd": f"/w/d{number}", "peak_bytes": GiB, **fields}) + "\n")
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        held = {"heavy-1.json": ({"pool": "heavy", "slot": 1, "summary": "node deploy-acme.js",
+                                  "command": "node deploy-acme.js"}, "node (+1 arg)"),
+                f"wait-{holder.pid}.json": ({"pool": "wait:heavy", "slot": None, "summary": "acme-q3-rotate"}, "other")}
+        for name, (fields, _) in held.items():
+            (state / name).write_text(json.dumps({"pid": holder.pid, "terminal": "t5r", "name": "old", "cwd": "/w/app",
+                                                  "started": time.time(), **fields}))
+        report, status, as_json = (self.gate(*args).stdout for args in (("mem-report",), ("status",), ("status", "--json")))
+        for number, (_, shown) in enumerate(logged):
+            [line] = [line for line in report.splitlines() if f"/w/d{number}  " in line]
+            self.assertEqual(line.rpartition(f"/w/d{number}  ")[2], shown)
+        self.assertEqual({lease["pool"]: lease["summary"] for lease in json.loads(as_json)["leases"]},
+                         {"heavy": "node (+1 arg)", "wait:heavy": "other"})
+        self.assertIn("node (+1 arg)", status)
+        for text in (report, status, as_json):
+            self.assertNotIn("acme", text.lower())
+
+    def test_a_terminal_id_not_shaped_like_one_is_stored_and_shown_as_a_question_mark(self):
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        for terminal in ("t5r ACME secret", "t5r\udcff\udcfeACME"):
+            with self.subTest(terminal=terminal):
+                self.env["HC_TERMINAL_ID"] = terminal
+                holder = self.hold_slot("5")
+                try:
+                    shown = [self.gate("status").stdout, self.gate("status", "--json").stdout,
+                             (state / "heavy-1.json").read_text()]
+                finally:
+                    holder.kill()
+                    holder.wait()
+                self.assertEqual([lease["terminal"] for lease in json.loads(shown[1])["leases"]], ["?"])
+                self.assertEqual(json.loads(shown[2])["terminal"], "?")
+                self.assertEqual([text for text in shown if "ACME" in text], [])
+
+    def test_a_missing_or_unrunnable_program_exits_like_a_shell_and_names_no_path(self):
+        unrunnable = Path(self.directory.name) / "acme-tool"
+        unrunnable.write_text("#!/bin/sh\n")
+        unrunnable.chmod(0o644)
+        cases = (("/x/acme-missing/tool", 127, "gate: program not found"),
+                 (str(unrunnable), 126, "gate: program cannot be run"))
+        for switch in ("off", "on"):
+            self.gate(switch, "test")
+            for program, code, message in cases:
+                with self.subTest(gate=switch, program=program):
+                    ran = self.gate("run", "--", program, "arg")
+                    self.assertEqual((ran.returncode, ran.stderr.strip()), (code, message))
+        for program, code, message in cases:
+            err = io.StringIO()
+            with self.subTest(job=program), contextlib.redirect_stderr(err):
+                self.assertEqual(gate.run_directly([program], True), code)
+            self.assertEqual(err.getvalue().strip(), message)
+
 
 GiB = 2**30
 FAKE_SYSTEMD_RUN = """#!/bin/sh
@@ -1099,13 +1163,13 @@ class MemoryTest(unittest.TestCase):
         for peak in range(1, 21):
             gate.log_peak({"cwd": "/w/app", "summary": "npm test", "pool": "heavy", "peak_bytes": peak * GiB})
         for peak in (1, 3):
-            gate.log_peak({"cwd": "/w/app", "summary": "npx tsc", "pool": "heavy", "peak_bytes": peak * GiB})
+            gate.log_peak({"cwd": "/w/app", "summary": "npx (+1 arg)", "pool": "heavy", "peak_bytes": peak * GiB})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(gate.mem_report(argparse.Namespace(top=20)), 0)
         lines = out.getvalue().splitlines()
         npm = next(line for line in lines if "npm test" in line)
-        tsc = next(line for line in lines if "npx tsc" in line)
+        tsc = next(line for line in lines if "npx (+1 arg)" in line)
         self.assertEqual(npm.split()[:4], ["20", "10G", "19G", "20G"])
         self.assertEqual(tsc.split()[:4], ["2", "1G", "3G", "3G"])
         self.assertLess(lines.index(npm), lines.index(tsc))
@@ -1568,6 +1632,62 @@ class MemoryTest(unittest.TestCase):
             self.assertEqual(gate.process_summary(705, "node"), "[node]")  # /proc unreadable: ps ucomm
         with mock.patch.object(gate, "LINUX", False):
             self.assertEqual(gate.process_summary(703, "node"), "[node]")
+
+    def test_a_terminal_id_not_shaped_like_one_is_a_question_mark_in_records_and_refusals(self):
+        for terminal, kept in (("t5r", "t5r"), ("", ""), ("t5r ACME secret", "?"), ("t5r\udcffACME", "?")):
+            with self.subTest(terminal=terminal), mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}):
+                self.assertEqual(gate.lease_record("heavy", "app", "npm test")["terminal"], kept)
+        self.fake_proc(711, ["node", "x.js"], "node", b"HC_TERMINAL_ID=t5r ACME secret\0")
+        self.fake_proc(712, ["node", "y.js"], "node", b"HC_TERMINAL_ID=t5r\xff\xfeACME\0")
+        self.fake_proc(713, ["node", "z.js"], "node", b"HC_TERMINAL_ID=t7a\0")
+        ps = "  711 95.0 node\n  712 90.0 node\n  713 80.0 node\n"
+        with mock.patch.object(gate.subprocess, "check_output", return_value=ps), \
+                mock.patch.object(gate, "PROC", self.root / "proc"):
+            lines = gate.busiest()
+        self.assertEqual([line.split()[3:5] for line in lines], [["terminal", "?"], ["terminal", "?"], ["terminal", "t7a"]])
+        self.assertEqual([line for line in lines if "ACME" in line], [])
+
+    def test_a_job_passes_on_only_a_terminal_id_shaped_like_one(self):
+        calls = self.fake_systemd()
+        for terminal, passed in (("t5r", "t5r"), ("", ""), ("t5r ACME secret", "?"), ("t5r\udcffACME", "?")):
+            with self.subTest(terminal=terminal), mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                gate.job(argparse.Namespace(name="render", command=["--", "true"], mem=None))
+                service = calls.pop()
+                self.assertEqual([arg for arg in service[:service.index("--")] if arg.startswith("--setenv")],
+                                 [f"--setenv=HC_TERMINAL_ID={passed}"])
+
+    def test_a_scope_file_of_any_shape_never_stops_status_a_refusal_or_a_run(self):
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        gate.write_json(self.state / "heavy-1.json", {**gate.lease_record("heavy", "app", "npm test", 1), "pid": holder.pid})
+        shapes = ("[]", '"x"', "5", "null", '{"cgroup": 5}', '{"cgroup": true}', '{"cgroup": ["a"]}',
+                  '{"cgroup": {}}', '{"cgroup": "a\\u0000b"}', "[" * 100000, '{"peak_bytes": "x", "oom_kill": 1}',
+                  '{"peak_bytes": [], "oom_kill": 1}')
+        scope = self.state / "scopes" / f"{holder.pid}.json"
+        scope.parent.mkdir()
+        for text in shapes:
+            with self.subTest(text=text[:40]):
+                scope.write_text(text)
+                self.assertIsNone(gate.lease_memory({"pid": holder.pid}))
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        mock.patch.object(gate.subprocess, "check_output", return_value=""):
+                    self.assertEqual(gate.status(argparse.Namespace(json=False)), 0)
+                    self.assertEqual(gate.status(argparse.Namespace(json=True)), 0)
+                    self.assertIn("heavy-1", gate.refusal("heavy", ["x"], "", self.cfg, gate.QUEUE_AGAIN))
+                sidecar = self.state / "scopes/4242.json"
+                sidecar.write_text(text)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 7,
+                                                     time.time(), None), 7)
+
+    def test_a_failing_log_write_of_any_kind_keeps_the_exit_code(self):
+        for error in (OSError, TypeError, ValueError, RuntimeError):
+            with self.subTest(error=error.__name__), mock.patch.object(gate, "log_peak", side_effect=error("x")):
+                sidecar = self.sidecar(peak_bytes=GiB, oom_kill=0)
+                self.assertEqual(gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 7,
+                                                 time.time(), None), 7)
 
     def test_on_a_mac_the_busiest_processes_are_named_by_their_kernel_name_alone(self):
         """macOS ps's comm is the process title, which a process can set to its arguments; ucomm is the kernel's

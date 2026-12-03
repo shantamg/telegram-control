@@ -2965,13 +2965,20 @@ The summary is what lease files, wait markers and `memory.jsonl` store
 same summary, so an older gate that reads `lease["command"]` after a
 rollback does not crash, and never the command itself), what `gate status`
 and `--json` (`leases[].summary`) and refusals' holder lines show, and what
-the "killed for memory" line names. Records an older gate wrote still carry
-`command` (raw, or pattern-redacted by the canary build): leases and markers
-are summarized when read, and `gate mem-report` summarizes each old
-`memory.jsonl` line on read, so nothing shows them as they were; old lines
-stay on disk until trimmed or deleted. `gate mem-report` groups by
-directory and summary, so runs that differ only in arguments share one
-row; that is accepted.
+the "killed for memory" line names. A stored summary is used only if it has
+the shape `summarize` writes and every word in it is listed: `[name]`, or a
+program, an optional verb and `(+N args)` (`(+1 arg)` for one), where a
+name is in `PROGRAMS` or is `other` and the verb is in `VERBS`. Any other
+summary is summarized again from the record's `command` when it has one,
+and is otherwise shown as `other`. That covers records an older gate wrote,
+which carry `command` (raw, or pattern-redacted by the canary build), and
+the parser's summaries that builds a0c270e..e99b73d stored in leases,
+markers and `memory.jsonl`, which could name a script, a module or an
+option. Leases and markers are checked when read and `gate mem-report`
+checks each line, so nothing shows them as they were; old lines stay on
+disk until trimmed or deleted. `gate mem-report` groups by directory and
+summary, so runs that differ only in arguments share one row; that is
+accepted.
 
 `busiest()` in a refusal shows each process as a summary too: on Linux its
 argv from the first 4 KB of `/proc/<pid>/cmdline`. Else (macOS, or `/proc`
@@ -2981,7 +2988,25 @@ not use `comm`: on macOS that is the process title, which a process can
 set to its arguments (`npm run build /Users/x/clients/NAME`). macOS pads
 `ps` columns, so each row is split on whitespace and stripped, and a row
 that does not parse is skipped. The wrapper's "cannot start" message names
-the summary and the error, not the path.
+the summary and the error, not the path. A `gate run` whose program is
+missing prints `gate: program not found` and exits 127, and one whose
+program cannot be executed prints `gate: program cannot be run` and exits
+126, as a shell does; neither names the path, with the gate off or on, and
+for a job's inner run.
+
+`HC_TERMINAL_ID` is stored in leases, wait markers and `memory.jsonl`,
+passed to a job's unit with `--setenv`, and read from other processes'
+environments by `busiest()` only when it is shaped like a terminal id;
+any other value becomes `?`. An environment value that is not valid UTF-8
+is decoded with replacement characters first, so it cannot stop a refusal.
+Lease files are checked again when read, so one an older gate wrote shows
+`?` too. An empty value stays empty, and `gate status` then names the pid.
+
+A scope file of any shape (not an object, a `cgroup` that is not a string,
+JSON nested past the parser's depth, a `peak_bytes` that is not an integer)
+reads as no memory number: `gate status` and refusals leave the column
+blank and a finished run logs nothing. A failure of any kind while logging
+the peak is ignored, so the run's exit code is returned as is.
 
 The raw command stays in memory where it is needed: `gate run` executes its
 own argv, a waiter that re-executes after a gate update reuses `sys.argv`,
@@ -2991,3 +3016,18 @@ run '<cmd>'` and `gate run --wait '<cmd>'` with the command as typed; that
 text goes to the agent that typed it and the gate writes it nowhere. A
 `gate run` refusal and a waiter's timeout suggest the rerun in words and
 never print the command.
+
+### Upgrade and rollback
+
+- Builds c8b1fbd..e99b73d pass a `gate job`'s command in a
+  `jobs/*.cmd` file but do not lock it, and this build sweeps an unlocked
+  file over 60 s old. Upgrade a host that ran one of them only when `gate
+  status` shows no `wait:job` marker, or a queued job loses its command.
+- On a rollback to main, run `rm ~/.local/state/resource-gate/jobs/*.cmd`.
+  main neither reads nor removes these files, so any left behind keep their
+  commands on disk.
+- A host that ran a PR build keeps `memory.jsonl` lines with a raw or
+  pattern-redacted `command`, or a parser summary. This build never shows
+  them, but they stay on disk until trimmed. Such a host should delete or
+  rewrite `memory.jsonl` at install; whether `gate install` does that is an
+  owner decision still pending.

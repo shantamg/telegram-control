@@ -340,11 +340,30 @@ def command_summary(command: list[str]) -> str:
     return summarize([command[0][:CMDLINE_MAX_BYTES]] if len(command) == 1 else command)
 
 
+# What summarize writes: `[name]`, or `program [verb] [(+N args)]` with "1 arg" singular.
+SUMMARY_SHAPE = re.compile(r"\[(?P<comm>[^\]]*)\]"
+                           r"|(?P<program>\S+)(?: (?P<verb>\S+))?(?: \(\+(?:1 arg|(?!1 )[1-9][0-9]* args)\))?")
+
+
+def listed(summary: object) -> bool:
+    """Whether a stored summary is made only of listed words and a count, as summarize writes one."""
+    match = SUMMARY_SHAPE.fullmatch(summary) if isinstance(summary, str) else None
+    if not match:
+        return False
+    names = PROGRAMS | {"other"}
+    if match["comm"] is not None:
+        return match["comm"] in names
+    return match["program"] in names and match["verb"] in (None, *VERBS)
+
+
 def summary_of(record: dict) -> str:
     """A lease's, wait marker's or memory.jsonl line's summary. One written by an older gate holds its command
-    (pattern-redacted at most) instead; that is summarized here and never shown as it was."""
-    summary = record.get("summary")
-    return summary if isinstance(summary, str) else command_summary([str(record.get("command") or "")])
+    (pattern-redacted at most), or a summary from builds a0c270e..e99b73d that could name a script or an option;
+    those are summarized again from the stored command here, or shown as "other", and never shown as they were."""
+    summary, command = record.get("summary"), record.get("command")
+    if listed(summary):
+        return summary
+    return command_summary([str(command)]) if command else "other"
 
 
 def process_summary(pid: int, comm: str = "") -> str:
@@ -386,7 +405,7 @@ def leases() -> list[dict]:
             continue
         if alive(lease["pid"]):
             found.append({**{key: value for key, value in lease.items() if key not in ("command", "command_file")},
-                          "summary": summary_of(lease)})
+                          "terminal": terminal_id(lease.get("terminal")), "summary": summary_of(lease)})
             continue
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
@@ -416,7 +435,7 @@ def lease_record(pool: str, name: str, summary: str, slot: int | None = None) ->
     """A lease or wait marker. `command` repeats the summary for an older gate, which reads lease["command"]
     (a rollback must not crash on these files); it is never the command itself."""
     return {
-        "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
+        "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": terminal_id(os.environ.get("HC_TERMINAL_ID")),
         "name": name, "summary": summary, "command": summary, "cwd": os.getcwd(), "started": time.time(),
     }
 
@@ -558,7 +577,8 @@ def busiest() -> list[str]:
         if LINUX:
             try:
                 env = (PROC / str(pid) / "environ").read_bytes().split(b"\0")
-                terminal = next((item[15:].decode() for item in env if item.startswith(b"HC_TERMINAL_ID=")), "")
+                terminal = terminal_id(next((item[15:].decode("utf-8", "replace") for item in env
+                                             if item.startswith(b"HC_TERMINAL_ID=")), ""))
                 unit = (PROC / str(pid) / "cgroup").read_text().strip().rsplit("/", 1)[-1]
                 owner = f"terminal {terminal}" if terminal else unit
             except OSError:
@@ -973,11 +993,22 @@ def job_command(path: Path) -> list[str]:
 def run_directly(argv: list[str], private: bool) -> int:
     """Run argv without the gate. A job's command stays a child instead of replacing this process, whose argv
     journald records with the unit's output, and so that the job's command file is removed after it."""
-    if not private:
-        os.execvp(argv[0], argv)
-    child = subprocess.Popen(argv)
+    try:
+        if not private:
+            os.execvp(argv[0], argv)
+        child = subprocess.Popen(argv)
+    except OSError as error:
+        return not_started(error)
     forward_signals(child)
     return shell_code(child.wait())
+
+
+def not_started(error: OSError) -> int:
+    """A command whose program could not be started exits as in a shell: 127 when it is missing, else 126. The
+    message names no path."""
+    missing = isinstance(error, (FileNotFoundError, NotADirectoryError))
+    print("gate: program not found" if missing else "gate: program cannot be run", file=sys.stderr)
+    return 127 if missing else 126
 
 
 def gated_run(args: argparse.Namespace, command: list[str], command_file: Path | None) -> int:
@@ -1026,7 +1057,10 @@ def gated_run(args: argparse.Namespace, command: list[str], command_file: Path |
         if limit:
             print(f"gate: memory limit {fmt_size(limit)} applied.", file=sys.stderr)
         started = time.time()
-        child = subprocess.Popen(launch, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
+        try:
+            child = subprocess.Popen(launch, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
+        except OSError as error:
+            return not_started(error)
         forward_signals(child)
         code = shell_code(child.wait())
         return finish_run(record, sidecar, code, started, limit) if launch is not argv else code
@@ -1061,6 +1095,13 @@ def shell_code(code: int) -> int:
 
 
 TERMINAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,63}")  # an HC terminal id
+
+
+def terminal_id(value: object) -> str:
+    """An HC terminal id as stored, shown and passed on: "" for none, "?" for one not shaped like TERMINAL."""
+    if not value:
+        return ""
+    return value if isinstance(value, str) and TERMINAL.fullmatch(value) else "?"
 
 
 def description(kind: str) -> str:
@@ -1243,10 +1284,11 @@ def lease_memory(lease: dict) -> int | None:
     if not LINUX:
         return None
     try:
-        cgroup = json.loads((STATE / "scopes" / f"{lease['pid']}.json").read_text()).get("cgroup")
-    except (OSError, ValueError):
+        found = json.loads((STATE / "scopes" / f"{lease['pid']}.json").read_text())
+    except (OSError, ValueError, RecursionError):  # JSON nested past the parser's depth raises RecursionError
         return None
-    return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
+    cgroup = found.get("cgroup") if isinstance(found, dict) else None
+    return cgroup_value(Path(cgroup), "memory.current") if isinstance(cgroup, str) and cgroup else None
 
 
 def finish_run(record: dict, sidecar: Path, code: int, started: float, limit: int | None) -> int:
@@ -1255,20 +1297,21 @@ def finish_run(record: dict, sidecar: Path, code: int, started: float, limit: in
     try:
         result = json.loads(sidecar.read_text())
         sidecar.unlink()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return code
-    if result.get("peak_bytes") is None:
+    peak = result.get("peak_bytes") if isinstance(result, dict) else None
+    if type(peak) is not int:
         return code
     try:
         log_peak({"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
-                  "cwd": record["cwd"], "summary": record["summary"], "peak_bytes": result["peak_bytes"],
+                  "cwd": record["cwd"], "summary": record["summary"], "peak_bytes": peak,
                   "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
                   "oom_kill": result.get("oom_kill", 0)})
-    except OSError:
+    except Exception:
         pass
     if result.get("oom_kill"):
         cap = f", limit {fmt_size(limit)}" if limit else ""
-        print(f"gate: a process in {record['summary']} was killed for memory (peak {fmt_size(result['peak_bytes'])}{cap}).",
+        print(f"gate: a process in {record['summary']} was killed for memory (peak {fmt_size(peak)}{cap}).",
               file=sys.stderr)
     return code
 
@@ -1438,7 +1481,7 @@ def job(args: argparse.Namespace) -> int:
 def start_job(args: argparse.Namespace, cfg: dict, inner: list[str]) -> int:
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
-        who = os.environ.get("HC_TERMINAL_ID", "")
+        who = terminal_id(os.environ.get("HC_TERMINAL_ID"))
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
                         f"--description={description('job')}",
                         "--slice=gate-background.slice", "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={who}",
@@ -1525,7 +1568,7 @@ Memory (Linux only; macOS ignores all of it), in `~/.config/resource-gate/config
 
 - `"mem_enforce": false` (the default) applies no memory limit anywhere. Set it back to false to stop the `gate job` limit (`mem.job`, default 8G, OOMPolicy=stop, MemorySwapMax `mem.swap_max` 1G) and `--mem` limits; runs already started keep theirs.
 - `"mem": {"admit_gb": {"heavy": 0, "job": 0}}` turns off the free-memory reserve checked before admitting a run (the smaller of 4 / 8 GB and 12.5% / 25% of RAM).
-- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory and a summary of the command: program, script and option names, never their values; read by `gate mem-report`; mode 0600); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
+- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory and a summary of the command: its program and verb only if they are in the gate's fixed word lists, else `other`, and a count of the other arguments, never their values; read by `gate mem-report`; mode 0600); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
 
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
 Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
