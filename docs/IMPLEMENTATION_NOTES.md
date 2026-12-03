@@ -2609,7 +2609,7 @@ above 1.5 per CPU on macOS, available memory under 10%, or disk 90% used.
 
 A slot is an `flock` on `~/.local/state/resource-gate/<pool>-<n>.lock`, so the
 kernel frees it when the holder dies; the matching `.json` records the holder's
-terminal (`HC_TERMINAL_ID`), name, command and start, and `gate status`
+terminal (`HC_TERMINAL_ID`), name, command summary and start, and `gate status`
 deletes any record whose process is gone. There is no daemon and no queue:
 `gate run --wait` polls every five seconds.
 
@@ -2778,14 +2778,13 @@ command, and after it exits writes `memory.peak` (Linux 5.19 and later; older
 kernels record no peak) and the `oom_kill` count from `memory.events`. The
 scope's cgroup is removed as soon as its last process exits, so these numbers
 can only be read from inside it. The gate appends `{ts, host, pool, terminal,
-cwd, command, peak_bytes, duration_s, exit, limit_bytes, oom_kill}` to
+cwd, summary, peak_bytes, duration_s, exit, limit_bytes, oom_kill}` to
 `memory.jsonl` in the state directory (trimmed to its newer half past 4 MB).
 `gate mem-report` prints runs, p50, p95 and max peak per directory and
-command, highest p95 first. `gate status` adds each lease's `memory.current`
+command summary, highest p95 first. `gate status` adds each lease's `memory.current`
 as a column (and `mem_bytes` in `--json`). Heavy runs are only observed. When
 `oom_kill` is above 0 the gate prints one neutral line, `gate: a process in
-<cmd> was killed for memory (peak X, limit L).` (first line of the command
-only), and the run keeps its own exit status. The gate removes any scope file
+<summary> was killed for memory (peak X, limit L).`, and the run keeps its own exit status. The gate removes any scope file
 left under its pid before launching and reads it only when the run used a
 scope.
 
@@ -2838,7 +2837,7 @@ the command after `--`), in `tests/test_resource_gate.py`. Not yet run on a
 Linux host: the real `memory.peak` path, `OOMPolicy` and `MemorySwapMax` on
 the bots' systemd versions, and a real limit kill.
 
-## Gate run privacy: scope descriptions, file modes, redacted commands
+## Gate run privacy: scope descriptions, file modes, command summaries
 
 The mmc-bot canary showed three ways a gated command line left the account.
 systemd-run names a transient unit after its command line when no
@@ -2869,23 +2868,59 @@ and scope sidecars were already 0600 (`mkstemp`). State directories the gate
 creates (the state directory itself, `scopes/`, `jobs/`) are now 0700;
 existing directories keep their mode.
 
-Commands are redacted with `redact` before they are stored: the lease
-record's `command` (so lease files, wait markers and `memory.jsonl`), and the
-first line printed when a process is killed for memory (a `gate job` prints
-it to the journal). `gate status`, its `--json` and refusals redact lease
-commands again when reading, and `gate mem-report` redacts each logged
-command, so files written by the canary build show redacted. Its existing
-lines stay unredacted on disk until `memory.jsonl` is deleted, which is safe.
-`redact` is table-driven and linear (ported unchanged from the run-records
-branch): option, variable and JSON values with secret-looking names, auth and
-cookie headers, Bearer and Basic credentials, `-u user:pass`, URL userinfo,
-signed-URL query parameters, `-p` for mysql, mariadb, sshpass and docker
-login, and well-known key prefixes. Over-hiding is accepted.
+The gate stores and shows a command only as a summary, never with an
+argument's value. Pattern redaction came first and kept missing shapes: an
+`sh -c` string quoted inside another, `-e "DB_PASSWORD=correct horse"`,
+Telegram bot tokens in `api.telegram.org/bot<id>:<token>` URLs, Stripe,
+Google, Hugging Face, npm and PyPI keys, JWTs, `curl -uuser:pw`, `redis-cli
+-a`, `zip -P`, and every refusal printed other processes' raw `ps` arguments.
+`redact` and its pattern table are deleted.
 
-The raw command never goes through `redact` on its way to running: `gate run`
-executes its own argv, a waiter that re-executes after a gate update reuses
-`sys.argv`, nested-run detection reads `GATE_LEASE` and lease pids, and queue
-order compares start times and pids. The hook's refusal still suggests `gate
-run --wait '<cmd>'` with the command as typed; that text goes to the agent
-and is not written anywhere by the gate. `busiest()`, which lists other
-processes' arguments from `ps` in a refusal, is not redacted.
+A summary is `program [script, module or subcommand] [option names] (+N
+args)`, built by `summarize`, a copy of the one in `deploy/runaway-watch.py`
+(the runaway watcher's notes in `docs/runaway-watch.md` describe its rules).
+The two copies must stay identical, and a change goes into both: each
+program installs as one file, so neither imports the other.
+`tests/test_resource_gate.py` loads `deploy/runaway-watch.py` when the
+checkout has it and compares both on the shared case table, the leak shapes
+and 2000 seeded random argvs; it skips when the file is absent. The gate's
+copy also has the fixes from the review of the watcher's copy: a shell
+string names its program only after plain `NAME=value` assignments and
+nothing once a word holds a quote, `$`, backtick or backslash; a flag
+cluster between `-c` (or perl/ruby `-e`) and the code keeps the code
+pending; a cluster with a code letter anywhere (`perl -pe`) takes code; an
+interpreter's flag letters count only until its script or code is
+consumed, after which a short option shows only its first letter; and a
+shown cluster is at most four letters.
+
+The gate's own command is summarized from its words: a one-string shell
+command (the common case, `gate run 'npm test'`) is split with `shlex` from
+its first 4 KB, and leading `VAR=value` assignments are left out, so `gate
+run 'PORT=1 pnpm run build'` is `pnpm run build`. A compound command shows
+only its first program (`cd (+4 args)` for `cd app && npm test`). The
+summary is what lease files, wait markers and `memory.jsonl` store (field
+`summary`; the field `command` is no longer written), what `gate status`
+and `--json` (`leases[].summary`) and refusals' holder lines show, and what
+the "killed for memory" line names. Records an older gate wrote still carry
+`command` (raw, or pattern-redacted by the canary build): leases and markers
+are summarized when read, and `gate mem-report` summarizes each old
+`memory.jsonl` line on read, so nothing shows them as they were; old lines
+stay on disk until trimmed or deleted. `gate mem-report` now groups by
+directory and summary, so runs that differ only in argument values (two
+test files, two `--grep` patterns) share one row; that is accepted.
+
+`busiest()` in a refusal shows each process as a summary too: on Linux its
+argv from the first 4 KB of `/proc/<pid>/cmdline` and its `comm`, else (macOS,
+or `/proc` unreadable) the first 4 KB of `ps` `args` split at spaces. A
+process with an empty command line shows as `[comm]` when `comm` is a plain
+name, else `?`. The wrapper's "cannot start" message names the summary and
+the error, not the path.
+
+The raw command stays in memory where it is needed: `gate run` executes its
+own argv, a waiter that re-executes after a gate update reuses `sys.argv`,
+nested-run detection reads `GATE_LEASE` and lease pids, and queue order
+compares start times and pids. The hook's own messages still suggest `gate
+run '<cmd>'` and `gate run --wait '<cmd>'` with the command as typed; that
+text goes to the agent that typed it and the gate writes it nowhere. A
+`gate run` refusal and a waiter's timeout suggest the rerun in words and
+never print the command.

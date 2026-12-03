@@ -1,10 +1,14 @@
 import argparse
+import base64
 import contextlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import random
+import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -91,6 +95,167 @@ class PrefilterTest(unittest.TestCase):
             quiet = subprocess.run([str(hook)], input='{"tool_input":{"command":"git status"}}',
                                    capture_output=True, text=True).stdout
             self.assertEqual(quiet, "")
+
+
+# Every fake credential is assembled at runtime, so no literal in this file has a token's shape for push
+# protection or a secret scanner to find (test_no_literal_in_this_file_has_a_token_shape checks this file).
+LOWER = "abcdefghijklmnopqrstuvwxyz"
+UPPER = LOWER.upper()
+PW = "hunter" + "2"
+FAKE = {
+    "github": "gh" + "p_" + LOWER + "0123",
+    "telegram": "1234567" + "89:" + "AA" + UPPER[:16] + LOWER[:17],
+    "stripe": "s" + "k_" + "live_" + LOWER[:20] + "4321",
+    "google": "AI" + "za" + "Sy" + UPPER[:16] + LOWER[:17],
+    "huggingface": "h" + "f_" + UPPER[:17] + LOWER[:17],
+    "npm": "n" + "pm_" + LOWER[:18] + UPPER[:18],
+    "pypi": "py" + "pi-" + "AgEI" + LOWER[:24] + UPPER[:24],
+    "jwt": ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
+                    for part in (b'{"alg":"HS256"}', b'{"sub":"x"}', b"BaselineSecretValueAbcdef")),
+    "password": PW,
+    "phrase": "correct" + "horse",
+}
+TELEGRAM_URL = "https://api.telegram.org/bot" + FAKE["telegram"] + "/getMe"
+WATCH = GATE.parent / "runaway-watch.py"
+
+
+class CommandSummaryTest(unittest.TestCase):
+    """A command is stored and shown as a summary: the program, for an interpreter or runner its script, module or
+    subcommand, the names of options, and how many other arguments there were. Never an argument's value.
+    The cases up to the mysql line are deploy/runaway-watch.py's, whose summarize this copy must match."""
+
+    SUMMARIES = [
+        (["node", "/home/ubuntu/w/node_modules/.bin/jest", "--runInBand", "a", "b", "c"], "node jest --runInBand (+3 args)"),
+        (["/usr/bin/python3.11", "-u", "/srv/app/train.py", "--epochs", "3"], "python3.11 -u train.py --epochs (+1 arg)"),
+        (["python3", "-m", "pytest", "-x", "tests/unit"], "python3 -m pytest -x (+1 arg)"),
+        (["python3", "-c", "import os; print(1)"], "python3 -c (+1 arg)"),
+        (["node", "--max-old-space-size=4096", "jest"], "node --max-old-space-size jest"),
+        (["node", "-r", "dotenv/config", "app.js"], "node -r (+2 args)"),
+        (["/bin/bash", "-lc", "PORT=1 npm test"], "bash -lc npm (+1 arg)"),
+        (["sh", "deploy/run.sh", "--fast"], "sh run.sh --fast"),
+        (["npx", "tsc", "--noEmit", "-p", "tsconfig.json"], "npx tsc --noEmit -p (+1 arg)"),
+        (["pnpm", "exec", "vitest", "run"], "pnpm exec vitest (+1 arg)"),
+        (["yarn", "dlx", "create-thing", "app"], "yarn dlx create-thing (+1 arg)"),
+        (["npm", "run", "dev"], "npm run dev"),
+        (["uv", "run", "pytest", "-q"], "uv run pytest -q"),
+        (["deno", "run", "--allow-net", "server.ts"], "deno run --allow-net (+1 arg)"),
+        (["blender", "-b", "/home/ubuntu/renders/scene.blend", "-a"], "blender -b -a (+1 arg)"),
+        (["mysql", "-uroot", "-p" + PW, "app"], "mysql -u -p (+1 arg)"),
+        (["tool", "--client-secret", "--looks-like-a-flag value"], "tool --client-secret (+1 arg)"),
+    ]
+    # How `gate run` and `gate job` describe their own command: a one-string command by its shell words.
+    RUNS = [
+        (["npm test"], "npm test"),
+        (["npx jest src/a.test.ts"], "npx jest (+1 arg)"),
+        (["PORT=1 CI=true pnpm run build"], "pnpm run build"),
+        (["GREETING=hi", "sh", "-c", "echo $GREETING"], "sh -c echo (+1 arg)"),
+        (["python3", "-m", "pytest", "tests/test_x.py"], "python3 -m pytest (+1 arg)"),
+        (["cd app && npm test"], "cd (+4 args)"),
+        ([""], "?"),
+    ]
+
+    @staticmethod
+    def forms(secret):
+        """Command shapes that leaked through pattern redaction, each carrying `secret`."""
+        return [
+            ["tool", secret], ["tool", "--key", secret], ["tool", "-k", secret], ["tool", "-p" + secret],
+            ["tool", "--opaque=" + secret], ["curl", "-u", "admin:" + secret, "https://x"], ["curl", "-uadmin:" + secret],
+            ["node", "app.js", secret], ["node", "--inspect", secret, "app.js"], ["python3", "-W", secret, "x.py"],
+            ["python3", "-c", "print('" + secret + "')"], ["bash", "-s", secret],
+            ["bash", "-c", "curl -u admin:" + secret + " https://x"], ["bash", "-c", "TOKEN=" + secret + " node x.js"],
+            ["npm", "--_authToken", secret, "publish"], ["npx", "--registry", secret, "pkg"],
+            ["env", "API_TOKEN=" + secret, "node", "x.js"], ["psql", "postgres://admin:" + secret + "@db/app"],
+            ["redis-cli", "-a", secret, "ping"], ["zip", "-P", secret, "out.zip", "f"],
+            ["docker", "run", "-e", "DB_PASSWORD=" + secret + " horse", "img"],
+            ["curl", "https://api.telegram.org/bot" + secret + "/sendMessage"],
+            ["curl", "-H", "Authorization: Bearer " + secret], ["twine", "upload", "-p", secret, "dist/x"],
+            ["sh -c " + shlex.quote("curl -u admin:" + secret + " https://x")],
+            ["docker run -e \"DB_PASSWORD=" + secret + " horse\" img"],
+            ["curl 'https://api.telegram.org/bot" + secret + "/getMe' && echo done"],
+            ["STRIPE_KEY=" + secret + " node pay.js"],
+        ]
+
+    def test_a_summary_names_the_program_script_and_options(self):
+        for argv, expected in self.SUMMARIES:
+            with self.subTest(argv=argv):
+                self.assertEqual(gate.summarize(argv, argv[0][:15]), expected)
+        self.assertEqual(gate.summarize(["postgres: app app 127.0.0.1(5555) idle"], "postgres"), "postgres")
+
+    def test_review_shapes_log_no_value(self):
+        """Shapes an independent review of the runaway-watch summarize found logging values."""
+        hidden = [
+            (["bash", "-c", "PASSPHRASE='correct horse battery staple' gpg -d f"], "horse"),
+            (["bash", "-c", 'MSG="deploy token abc123 expires" ./run'], "token"),
+            (["bash", "-c", "A='a b c' cmd"], "b"),
+            (["bash", "-c", "-l", "curl https://user:pass@host/api/TOKEN123"], "TOKEN123"),
+            (["perl", "-pe", "SECRETCODE", "file"], "SECRET"),
+            (["perl", "-ne", "print if m/x/SECRET"], "SECRET"),
+            (["ruby", "-ne", "SECRET"], "SECRET"),
+            (["python3", "-c", "-u", "print(1)/SECRET"], "SECRET"),
+        ]
+        for argv, secret in hidden:
+            with self.subTest(argv=argv):
+                summary = gate.summarize(argv, argv[0])
+                self.assertNotIn(secret, summary.split() if len(secret) == 1 else summary)
+        shown = [
+            (["bash", "deploy.sh", "-phunter2"], "bash deploy.sh -p"),
+            (["bash", "sign.sh", "-kbeef1234cafe"], "bash sign.sh -k"),
+            (["python3", "tool.py", "-sSECRET"], "python3 tool.py -s"),
+            (["bash", "-c", "PORT=8080 HOST=a.b:1 npm test"], "bash -c npm (+1 arg)"),
+        ]
+        for argv, expected in shown:
+            with self.subTest(argv=argv):
+                self.assertEqual(gate.summarize(argv, argv[0]), expected)
+        self.assertLess(len(gate.summarize(["bash", "-" + "e" * 3000, "x.sh"], "bash")), 24)
+
+    def test_a_runs_own_command_is_summarized_by_its_words(self):
+        for command, expected in self.RUNS:
+            with self.subTest(command=command):
+                self.assertEqual(gate.command_summary(command), expected)
+
+    def test_no_argument_value_reaches_a_summary(self):
+        for name, secret in FAKE.items():
+            for argv in self.forms(secret):
+                with self.subTest(name=name, argv=argv):
+                    self.assertNotIn(secret[:6], gate.summarize(argv, argv[0][:15]))
+                    self.assertNotIn(secret[:6], gate.command_summary(argv))
+
+    def test_summaries_are_linear_on_long_arguments(self):
+        shapes = {"dotted": "a." * 65536, "dashes": "-" * 131072, "options": "-a " * 43690, "quotes": "'" * 131072,
+                  "spaces": "a" + " " * 131070 + "b", "assignments": "a=" * 65536}
+        for name, text in shapes.items():
+            with self.subTest(name):
+                for _ in range(3):
+                    began = time.perf_counter()
+                    gate.command_summary([text])
+                    gate.summarize(["node", *text.split(" ")[:20000], text], "node")
+                    took = time.perf_counter() - began
+                    if took < 0.3:
+                        break
+                self.assertLess(took, 0.3)
+
+    @unittest.skipUnless(WATCH.is_file(), "deploy/runaway-watch.py is not in this checkout")
+    def test_the_gate_and_runaway_watch_summarize_alike(self):
+        spec = importlib.util.spec_from_file_location("runaway_watch_copy", WATCH)
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        table = [argv for argv, _ in self.SUMMARIES + self.RUNS] + [argv for secret in FAKE.values()
+                                                                    for argv in self.forms(secret)]
+        pick = random.Random(35)
+        alphabet = ["-", "--", "-c", "-m", "-e", "-pX", "--a=b", "x/y.py", "run", "exec", "sh", "bash", "python3",
+                    "node", "npm", "uv", "a b", "K=v", "--eval", "-lc", "", "é"]
+        table += [[pick.choice(alphabet) for _ in range(pick.randint(1, 12))] for _ in range(2000)]
+        for argv in table:
+            with self.subTest(argv=argv):
+                self.assertEqual(gate.summarize(argv, argv[0][:15]), watch.summarize(argv, argv[0][:15]))
+
+    def test_no_literal_in_this_file_has_a_token_shape(self):
+        text = Path(__file__).read_text()
+        for shape in (r"AKIA[0-9A-Z]{16}", r"gh[pousr]_[A-Za-z0-9]{20,}", r"\bsk-[A-Za-z0-9_-]{16,}", r"sk_live_\w+",
+                      r"xox[abposr]-[A-Za-z0-9-]{10,}", r"eyJ[A-Za-z0-9_-]{8,}\.", r"\b[0-9a-f]{32,}\b",
+                      r"AIza[\w-]{20,}", r"\bhf_\w{20,}", r"\bnpm_\w{20,}", r"pypi-\w{20,}", r"\d{8,}:AA[\w-]{20,}"):
+            with self.subTest(shape=shape):
+                self.assertEqual(re.findall(shape, text), [])
 
 
 class GateProcessTest(unittest.TestCase):
@@ -372,22 +537,23 @@ class GateProcessTest(unittest.TestCase):
             self.assertIn("memory to reserve before starting; also a hard limit when mem_enforce is on",
                           " ".join(self.gate(action, "--help").stdout.split()))
 
-    def test_a_waiting_run_shows_its_command_redacted_and_runs_it_unchanged(self):
+    def test_a_waiting_run_shows_a_summary_of_its_command_and_runs_it_unchanged(self):
         holder = self.hold_slot("4")
         out = Path(self.directory.name) / "out"
         waiter = subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--name", "deployer", "--",
-                                   "sh", "-c", f"echo deploy --token abc123 > {out}"],
+                                   "sh", "-c", f"echo deploy --token {PW} > {out}"],
                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.await_status("deployer")
         state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
         [marker] = state.glob("wait-*.json")
-        shown = [self.gate("status").stdout, self.gate("status", "--json").stdout, marker.read_text()]
-        self.assertIn("--token ***", shown[0])
-        self.assertEqual([text for text in shown if "abc123" in text], [])
+        shown = [self.gate("status").stdout, self.gate("status", "--json").stdout, marker.read_text(),
+                 *(path.read_text() for path in state.glob("heavy-*.json"))]
+        self.assertIn("sh -c echo (+1 arg)", shown[0])
+        self.assertEqual([text for text in shown if PW in text], [])
         _, err = waiter.communicate(timeout=60)
         holder.wait()
         self.assertEqual(waiter.returncode, 0, err)
-        self.assertEqual(out.read_text(), "deploy --token abc123\n")
+        self.assertEqual(out.read_text(), f"deploy --token {PW}\n")
 
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
@@ -708,12 +874,12 @@ class MemoryTest(unittest.TestCase):
     def test_finished_run_logs_its_peak(self):
         sidecar = self.sidecar(peak_bytes=2 * GiB, oom_kill=0)
         record = gate.lease_record("heavy", "app", "npm test")
-        self.assertEqual(gate.finish_run(record, "npm test", sidecar, 1, time.time() - 5, None), 1)
+        self.assertEqual(gate.finish_run(record, sidecar, 1, time.time() - 5, None), 1)
         self.assertFalse(sidecar.exists())
         [entry] = self.log_entries()
-        self.assertEqual(set(entry), {"ts", "host", "pool", "terminal", "cwd", "command", "peak_bytes",
+        self.assertEqual(set(entry), {"ts", "host", "pool", "terminal", "cwd", "summary", "peak_bytes",
                                       "duration_s", "exit", "limit_bytes", "oom_kill"})
-        self.assertEqual((entry["pool"], entry["command"], entry["peak_bytes"], entry["exit"], entry["cwd"]),
+        self.assertEqual((entry["pool"], entry["summary"], entry["peak_bytes"], entry["exit"], entry["cwd"]),
                          ("heavy", "npm test", 2 * GiB, 1, os.getcwd()))
         self.assertAlmostEqual(entry["duration_s"], 5, delta=1)
 
@@ -724,8 +890,8 @@ class MemoryTest(unittest.TestCase):
                 sidecar = self.sidecar(peak_bytes=8 * GiB, oom_kill=1)
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
-                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137,
-                                           time.time(), limit)
+                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137, time.time(),
+                                           limit)
                 self.assertEqual((code, err.getvalue().strip()), (137, line))
         self.assertEqual([entry["oom_kill"] for entry in self.log_entries()], [1, 1])
         self.assertFalse(hasattr(gate, "MEM_KILLED"))
@@ -743,7 +909,7 @@ class MemoryTest(unittest.TestCase):
         self.assertFalse(hasattr(gate, "gate_command"))
     def test_run_without_a_scope_logs_nothing(self):
         record = gate.lease_record("heavy", "app", "npm test")
-        self.assertEqual(gate.finish_run(record, "npm test", self.state / "scopes/9.json", 0, time.time(), None), 0)
+        self.assertEqual(gate.finish_run(record, self.state / "scopes/9.json", 0, time.time(), None), 0)
         self.assertFalse((self.state / "memory.jsonl").exists())
 
     def test_peak_log_is_trimmed(self):
@@ -757,9 +923,9 @@ class MemoryTest(unittest.TestCase):
 
     def test_mem_report_prints_percentiles_per_command(self):
         for peak in range(1, 21):
-            gate.log_peak({"cwd": "/w/app", "command": "npm test", "pool": "heavy", "peak_bytes": peak * GiB})
+            gate.log_peak({"cwd": "/w/app", "summary": "npm test", "pool": "heavy", "peak_bytes": peak * GiB})
         for peak in (1, 3):
-            gate.log_peak({"cwd": "/w/app", "command": "npx tsc", "pool": "heavy", "peak_bytes": peak * GiB})
+            gate.log_peak({"cwd": "/w/app", "summary": "npx tsc", "pool": "heavy", "peak_bytes": peak * GiB})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(gate.mem_report(argparse.Namespace(top=20)), 0)
@@ -1009,8 +1175,9 @@ class MemoryTest(unittest.TestCase):
         sidecar = self.sidecar(peak_bytes=GiB, oom_kill=1)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            gate.finish_run(gate.lease_record("heavy", "app", "x"), "make all\nmake test", sidecar, 1, time.time(), None)
-        self.assertEqual(err.getvalue().strip(), "gate: a process in make all ... was killed for memory (peak 1G).")
+            gate.finish_run(gate.lease_record("heavy", "app", gate.command_summary(["make all\nmake test"])), sidecar, 1,
+                            time.time(), None)
+        self.assertEqual(err.getvalue().strip(), "gate: a process in make (+3 args) was killed for memory (peak 1G).")
         self.fake_systemd()
         out = io.StringIO()
         with mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stdout(out):
@@ -1093,98 +1260,78 @@ class MemoryTest(unittest.TestCase):
         [service] = calls
         self.assertIn("--description=gate job t5r render", service[:service.index("--")])
 
-    def test_redaction_is_linear_on_long_unbroken_arguments(self):
-        """Patterns with nested or ambiguous quantifiers took 19 s on one 128 KB dotted argument."""
-        shapes = {"dotted": "a." * 65536, "dashes": "-" * 131072, "colons": "a:" * 65536,
-                  "secret words": "key" * 43690, "assignments": "a=" * 65536, "url": "https://" + "a:" * 65532,
-                  "options": "-a " * 43690, "quotes": "'" * 131072, "spaces": "a" + " " * 131070 + "b",
-                  "headers": "-H 'Cookie: " * 10922, "bearers": "Bearer " * 18724}
-        for name, text in shapes.items():
-            with self.subTest(name):
-                for _ in range(3):
-                    began = time.perf_counter()
-                    gate.redact(text)
-                    took = time.perf_counter() - began
-                    if took < 0.2:
-                        break
-                self.assertLess(took, 0.2)
+    def fake_proc(self, pid, argv, comm, environ=b""):
+        directory = self.root / "proc" / str(pid)
+        directory.mkdir(parents=True)
+        (directory / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in argv))
+        (directory / "comm").write_text(comm + "\n")
+        (directory / "environ").write_bytes(environ)
+        (directory / "cgroup").write_text("0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1.scope\n")
 
-    def test_secret_values_are_hidden(self):
-        keys = ("AKIAABCDEFGHIJKLMNOP sk-ant-api03-abcdefghijklmnop sk-abcdefghijklmnopqrst "
-                "ghp_abcdefghijklmnop1234 gho_abcdefghijklmnop1234 ghs_abcdefghijklmnop1234 "
-                "github_pat_11ABCDEFG0123456789 xoxb-1234-5678-abcdefgh xoxp-1234-5678-abcdefgh "
-                "glpat-abcdefghij1234567890")
-        cases = (
-            ("deploy --token abc123 --verbose", "deploy --token *** --verbose"),
-            ("deploy --token 'a b c' --verbose", "deploy --token '***' --verbose"),
-            ("node --no-auth --port 80 -p 8080", "node --no-auth --port 80 -p 8080"),
-            ("curl -H 'Authorization: Bearer eyJ1 x' https://example.com",
-             "curl -H 'Authorization: ***' https://example.com"),
-            ("curl --header 'X-Api-Key: k1' -H 'Accept: text/html'", "curl --header 'X-Api-Key: ***' -H 'Accept: text/html'"),
-            ("curl -H Cookie:sid=1 -H 'X-Auth-Token: t 1' -H \"Proxy-Authorization: Basic b1\"",
-             "curl -H Cookie:*** -H 'X-Auth-Token: ***' -H \"Proxy-Authorization: ***\""),
-            ("curl --header=X-Session-Secret:s1 -H 'X-Request-Id: r1'", "curl --header=X-Session-Secret:*** -H 'X-Request-Id: r1'"),
-            ("node app.js Bearer abc", "node app.js Bearer ***"),
-            ("curl -u alice:pw1 https://x", "curl -u alice:*** https://x"),
-            ("curl --user 'alice:p w' https://x", "curl --user 'alice:***' https://x"),
-            ("mysql -uroot -pHunter2 db", "mysql -uroot -p*** db"),
-            ("/usr/bin/mysqldump -p'my pw' db", "/usr/bin/mysqldump -p'***' db"),
-            ("mariadb -ps1 db", "mariadb -p*** db"),
-            ("mysql -p db", "mysql -p db"),
-            ("node -p8080 x.js", "node -p8080 x.js"),
-            ("sshpass -p pw1 ssh host", "sshpass -p *** ssh host"),
-            ("sshpass -ppw1 ssh host", "sshpass -p*** ssh host"),
-            ("docker login -u bob -p pw1 reg.io", "docker login -u bob -p *** reg.io"),
-            ("docker login --password pw1 reg.io", "docker login --password *** reg.io"),
-            ("docker run -p 8080:80 img", "docker run -p 8080:80 img"),
-            ("tool --pass p1 --pwd p2 --pat p3 --path /x", "tool --pass *** --pwd *** --pat *** --path /x"),
-            ("openssl rsa -passin pass:pw1 -in f", "openssl rsa -passin pass:*** -in f"),
-            ("git clone https://ghp_abc123@github.com/o/r", "git clone https://***@github.com/o/r"),
-            ("curl https://bob:pw1@example.com/x", "curl https://bob:***@example.com/x"),
-            ("curl 'https://s3.example.com/o?X-Amz-Credential=AK%2F1&X-Amz-Signature=ab12&x=1'",
-             "curl 'https://s3.example.com/o?X-Amz-Credential=***&X-Amz-Signature=***&x=1'"),
-            ("open 'https://x/cb?code=c1&state=s&sig=g1&access_token=a1&token=t1&key=k1#f'",
-             "open 'https://x/cb?code=***&state=s&sig=***&access_token=***&token=***&key=***#f'"),
-            ("python -c '{\"password\": \"a b\", \"user\": \"u\"}'", "python -c '{\"password\": \"***\", \"user\": \"u\"}'"),
-            ("python -c \"api_key = 'k 1'\"", "python -c \"api_key = '***'\""),
-            ("GITHUB_TOKEN=t1 AWS_SECRET_ACCESS_KEY='a b' npm publish", "GITHUB_TOKEN=*** AWS_SECRET_ACCESS_KEY='***' npm publish"),
-            ("tool --api-key=k1 --client-secret s1 --auth-file /a", "tool --api-key=*** --client-secret *** --auth-file ***"),
-            (f"echo {keys}", "echo AKIA*** sk-ant-*** sk-*** ghp_*** gho_*** ghs_*** github_pat_*** xoxb-*** xoxp-*** glpat-***"),
-            ("pip install scikit-learn sk-learn; npm run task-runner", "pip install scikit-learn sk-learn; npm run task-runner"))
-        for command, shown in cases:
-            with self.subTest(command):
-                self.assertEqual(gate.redact(command), shown)
-                self.assertEqual(gate.redact(shown), shown)
+    def test_no_command_value_is_stored_or_shown(self):
+        def launch_in_scope(argv, _pool, _limit, sidecar, _swap=None, _description=None):
+            gate.write_json(sidecar, {"cgroup": None, "peak_bytes": GiB, "oom_kill": 1})  # as the wrapper would
+            return [*argv], None
 
-    def test_the_runs_own_command_is_stored_and_shown_with_secrets_hidden(self):
-        record = {**gate.lease_record("heavy", "app", "deploy --token abc123"), "terminal": "t5r"}
-        self.assertEqual(record["command"], "deploy --token ***")
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            gate.finish_run(record, "deploy --token abc123", self.sidecar(peak_bytes=GiB, oom_kill=1), 137,
-                            time.time(), None)
-        self.assertIn("deploy --token ***", err.getvalue())
-        older = {**self.log_entries()[0], "command": "x --token abc123"}
+        command = ["sh", "-c", "exit 3", "curl", "-u", "admin:" + PW, TELEGRAM_URL]
+        with mock.patch.object(gate, "low_priority", launch_in_scope), contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_gate(command, name="app"), 3)
+        self.assertEqual(err.getvalue().strip(), "gate: a process in sh -c exit -u (+4 args) was killed for memory (peak 1G).")
+        [entry] = self.log_entries()
+        self.assertEqual((entry["summary"], "command" in entry), ("sh -c exit -u (+4 args)", False))
+        logged = (self.state / "memory.jsonl").read_text()
+        written_by_an_older_gate = {"cwd": "/w/app", "command": "deploy --token " + FAKE["github"], "peak_bytes": GiB}
         with (self.state / "memory.jsonl").open("a") as stream:
-            stream.write(json.dumps(older) + "\n")
-        gate.write_json(self.state / "heavy-1.json", {**record, "slot": 1, "command": "x --token abc123"})
-        shown = [err.getvalue(), (self.state / "memory.jsonl").read_text().splitlines()[0]]
+            stream.write(json.dumps(written_by_an_older_gate) + "\n")
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        gate.write_json(self.state / "heavy-1.json", {
+            "pool": "heavy", "slot": 1, "pid": holder.pid, "terminal": "t5r", "name": "old", "cwd": "/w/app",
+            "command": "redis-cli -a " + PW + " ping", "started": time.time()})
+        self.fake_proc(701, ["node", "app.js", "--token", FAKE["github"]], "node", b"HC_TERMINAL_ID=t7a\0")
+        ps = (f"{holder.pid} 0.5 sleep 30\n  701 95.0 node app.js --token {FAKE['github']}\n"
+              f"  702 50.0 zip -P {PW} out.zip f\n")
+        with mock.patch.object(gate.subprocess, "check_output", return_value=ps), \
+                mock.patch.object(gate, "PROC", self.root / "proc"):
+            shown = [err.getvalue(), logged,
+                     gate.refusal("heavy", ["x"], "", self.cfg, gate.QUEUE_AGAIN)]
         for action, options in ((gate.status, {"json": False}), (gate.status, {"json": True}),
                                 (gate.mem_report, {"top": 30})):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 action(argparse.Namespace(**options))
             shown.append(out.getvalue())
-        self.assertIn("x --token ***", shown[2])
-        self.assertIn("x --token ***", shown[4])
-        self.assertEqual([text for text in shown if "abc123" in text], [])
+        refused, status, as_json, report = shown[2:]
+        for expected in ("redis-cli -a (+2 args)", "node app.js --token (+1 arg)", "terminal t7a", "zip -P (+3 args)"):
+            self.assertIn(expected, refused)
+        self.assertIn("redis-cli -a (+2 args)", status)
+        self.assertEqual([{key: lease.get(key) for key in ("summary", "command")} for lease in json.loads(as_json)["leases"]],
+                         [{"summary": "redis-cli -a (+2 args)", "command": None}])
+        self.assertIn("sh -c exit -u (+4 args)", report)
+        self.assertIn("deploy --token (+1 arg)", report)
+        for secret in (PW, FAKE["telegram"], FAKE["github"]):
+            self.assertEqual([text for text in shown if secret in text], [], secret)
+
+    def test_another_process_is_summarized_from_the_first_4_kb_of_its_command_line(self):
+        self.fake_proc(703, ["node", "x.js"] + ["a" * 1000] * 100, "node")
+        self.fake_proc(704, [], "kswapd0")
+        self.fake_proc(706, [], "kworker/0:1")
+        self.fake_proc(707, [], "pw=" + PW)
+        with mock.patch.object(gate, "PROC", self.root / "proc"):
+            self.assertEqual(gate.process_summary(703), "node x.js (+5 args)")
+            self.assertEqual(gate.process_summary(704, "[kswapd0]"), "[kswapd0]")
+            self.assertEqual([gate.process_summary(pid) for pid in (706, 707)], ["?", "?"])
+            self.assertEqual(gate.process_summary(705, "redis-cli -a " + PW + " ping"), "redis-cli -a (+2 args)")
+        with mock.patch.object(gate, "LINUX", False):
+            self.assertEqual(gate.process_summary(703, "zip -P " + PW + " out.zip f"), "zip -P (+3 args)")
 
     def test_the_run_log_is_readable_only_by_its_owner(self):
         log = self.state / "memory.jsonl"
-        gate.log_peak({"command": "npm test"})
+        gate.log_peak({"summary": "npm test"})
         self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
         log.chmod(0o644)
-        gate.log_peak({"command": "npm test"})
+        gate.log_peak({"summary": "npm test"})
         self.assertEqual((stat.S_IMODE(log.stat().st_mode), len(self.log_entries())), (0o600, 2))
 
     def test_new_state_directories_are_private(self):

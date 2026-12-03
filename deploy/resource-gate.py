@@ -289,6 +289,166 @@ def describe(snap: dict) -> str:
             f"disk {snap['disk_used_pct']:.0f}% used")
 
 
+# ---------------------------------------------------------------- command summaries
+
+# A command is stored and shown only as a summary, never with an argument's value. NAME through summarize are a
+# copy of deploy/runaway-watch.py's, kept identical so both describe a command alike while each installs as one
+# file; change both together (tests/test_resource_gate.py compares them when both are in the checkout).
+NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}")  # a program, script, module or subcommand that may be logged
+LONG_OPTION = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_.-]{0,30}")
+SUMMARY_OPTIONS = 8
+RUN_VERBS = ("run", "run-script", "exec", "dlx", "x", "task")
+# Programs whose script, module or subcommand is named in a summary, by family: single-letter options known to take
+# no value, letters whose option is followed by inline code, letters followed by a module name, and the verbs
+# after which the next argument is named too. Any other option may take the next argument as its value, so
+# after one nothing more is named.
+LAUNCHERS = {
+    "python": ("bBdEhiIOPqsSuvVx", "c", "m", ()),
+    "node": ("", "ep", "", ()),
+    "bun": ("", "e", "", RUN_VERBS),
+    "deno": ("", "", "", RUN_VERBS),
+    "ruby": ("", "e", "", ()),
+    "perl": ("", "eE", "", ()),
+    "sh": ("abefhiklmnprtuvxBCDEHPT", "c", "", ()),
+    "npx": ("", "c", "", ()),
+    "npm": ("", "c", "", RUN_VERBS),
+    "uv": ("", "", "", ("run",)),
+}
+FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "pnpx": "npx", "uvx": "npx",
+          "pnpm": "npm", "yarn": "npm", "poetry": "uv", "pipx": "uv"}
+LONG_CODE = {"--eval", "--print", "--call", "--command"}
+SHORT_SHOWN = 4  # letters of a short-option cluster that may be shown
+PLAIN_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")
+
+
+def family(program: str) -> str:
+    """python3.11 -> python, bash -> sh."""
+    stem = program.rstrip("0123456789.")
+    return FAMILY.get(stem, stem)
+
+
+def name_of(path: str) -> str | None:
+    """The last component of a path, if it is a plain name of at most 64 characters."""
+    base = path.rpartition("/")[2]
+    return base if NAME.fullmatch(base) else None
+
+
+def first_command(code: str) -> str | None:
+    """The program a shell string runs: its first word after plain VAR=value assignments. Nothing once a word holds
+    a quote, $, backtick or backslash, since the words may then not end where the shell's do."""
+    for word in code.split(None, 8)[:8]:
+        if any(char in word for char in "'\"$`\\"):
+            return None
+        if not PLAIN_ASSIGNMENT.fullmatch(word):
+            return name_of(word)
+    return None
+
+
+def summarize(argv, comm: str) -> str:
+    """`program [script, module or subcommand] [option names] (+N args)`, never an argument's value: `--foo=bar`
+    is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv.
+    The launcher's flag, code and module letters apply only until its script or code is consumed."""
+    program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
+    kin = family(program)
+    spec = LAUNCHERS.get(kin)
+    flags, code, module, verbs = spec or ("", "", "", ())
+    words, hidden, options = [program], 0, 0
+    slots = 1 if spec else 0  # arguments that may still be named
+    expect = None  # what the next non-option argument is: "code", "module" or an option's "value"
+    dashdash = False
+    for arg in argv[1:]:
+        if arg.startswith("-") and len(arg) > 1 and not dashdash:
+            if arg == "--":
+                dashdash, expect = True, None
+                continue
+            if arg.startswith("--"):
+                name, eq, _ = arg.partition("=")
+                shown = name if LONG_OPTION.fullmatch(name) else None
+                expect = None if eq else "code" if name in LONG_CODE else "value"
+                if eq and name in LONG_CODE:
+                    slots = 0
+                    flags = code = module = ""
+            else:
+                letters = arg[1:]
+                i = 0
+                while i < len(letters) and letters[i] in flags:
+                    i += 1
+                last = letters[i:i + 1]
+                shown = "-" + letters[:i + 1][:SHORT_SHOWN] if not last or (last.isascii() and last.isalnum()) else None
+                kind = ("code" if last in code else "module" if last in module else "value") if last else None
+                if kind == "value" and any(letter in code + module for letter in letters[i:]):
+                    kind = "code"  # perl -pe CODE: a code letter after a value letter still takes code
+                attached = i + 1 < len(letters)
+                if kind or expect not in ("code", "module"):  # bash -c -l CODE: a flag cluster keeps the wait
+                    expect = None if attached else kind
+                if attached and kind in ("code", "module"):
+                    slots = 0
+                    flags = code = module = ""
+            if shown and options < SUMMARY_OPTIONS:
+                words.append(shown)
+                options += 1
+            else:
+                hidden += 1
+            continue
+        if expect == "code":
+            command = first_command(arg) if slots and kin == "sh" else None
+            if command:
+                words.append(command)
+            hidden += 1
+            slots = 0
+        elif slots and expect in (None, "module"):
+            named = name_of(arg)
+            if named:
+                words.append(named)
+            else:
+                hidden += 1
+            slots = 1 if expect is None and named in verbs else 0
+        else:
+            hidden += 1
+            slots = 0
+        expect = None
+        flags = code = module = ""
+    return " ".join(words) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
+
+
+CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
+PROC = Path("/proc")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+
+
+def command_summary(command: list[str]) -> str:
+    """A gated run's command as stored and shown: the summary of its words (a one-string shell command is split
+    into words first, from its first 4 KB), leading VAR=value assignments left out."""
+    argv = words(command[0][:CMDLINE_MAX_BYTES]) if len(command) == 1 else list(command)
+    while argv and ASSIGNMENT.fullmatch(argv[0]):
+        argv = argv[1:]
+    return summarize(argv, "") if argv else "?"
+
+
+def summary_of(record: dict) -> str:
+    """A lease's, wait marker's or memory.jsonl line's summary. One written by an older gate holds its command
+    (pattern-redacted at most) instead; that is summarized here and never shown as it was."""
+    summary = record.get("summary")
+    return summary if isinstance(summary, str) else command_summary([str(record.get("command") or "")])
+
+
+def process_summary(pid: int, args: str = "") -> str:
+    """Another process's command as a summary: its argv from the first 4 KB of /proc/<pid>/cmdline on Linux,
+    else (macOS, or /proc unreadable) its first 4 KB of ps `args` split at spaces."""
+    argv, comm = args[:CMDLINE_MAX_BYTES].split(), ""
+    if LINUX:
+        try:
+            with (PROC / str(pid) / "cmdline").open("rb") as stream:
+                raw = stream.read(CMDLINE_MAX_BYTES)
+            argv = [part for part in raw.decode("utf-8", "replace").split("\0") if part]
+            comm = (PROC / str(pid) / "comm").read_text().strip()
+        except OSError:
+            pass
+    if argv:
+        return summarize(argv, comm)
+    return f"[{comm}]" if NAME.fullmatch(comm) else "?"
+
+
 # ---------------------------------------------------------------- leases
 
 def alive(pid: int) -> bool:
@@ -302,8 +462,8 @@ def alive(pid: int) -> bool:
 
 
 def leases() -> list[dict]:
-    """Live leases, their commands redacted (one written by an older gate may not be). A lease whose process died
-    is reclaimed here."""
+    """Live leases, each with its command summary (see summary_of) and never a command. A lease whose process
+    died is reclaimed here."""
     found = []
     for path in sorted(STATE.glob("*.json")):
         try:
@@ -311,7 +471,8 @@ def leases() -> list[dict]:
         except (OSError, ValueError):
             continue
         if alive(lease["pid"]):
-            found.append({**lease, "command": redact(str(lease.get("command") or ""))})
+            found.append({**{key: value for key, value in lease.items() if key != "command"},
+                          "summary": summary_of(lease)})
             continue
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
@@ -336,10 +497,10 @@ def write_json(path: Path, data: dict) -> None:
     os.replace(staged, path)
 
 
-def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:
+def lease_record(pool: str, name: str, summary: str, slot: int | None = None) -> dict:
     return {
         "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
-        "name": name, "command": redact(command)[:200], "cwd": os.getcwd(), "started": time.time(),
+        "name": name, "summary": summary, "cwd": os.getcwd(), "started": time.time(),
     }
 
 
@@ -447,7 +608,7 @@ def holder_lines(held: list[dict], cfg: dict) -> list[str]:
         flag = "LONG" if is_long(lease, cfg) else ""
         size = used[lease["pid"]]
         mem = f" {fmt_size(size) if size is not None else '':>6}" if shown else ""
-        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}{mem}  {lease['command'][:70]}")
+        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}{mem}  {lease['summary'][:70]}")
     return lines
 
 
@@ -459,7 +620,7 @@ def long_note(held: list[dict], cfg: dict) -> str | None:
 
 
 def busiest() -> list[str]:
-    """Top CPU users, with their Herdr terminal or systemd unit when this account can see it."""
+    """Top CPU users as command summaries, with their Herdr terminal or systemd unit when this account can see it."""
     try:
         out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,args="], text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
@@ -474,13 +635,13 @@ def busiest() -> list[str]:
         owner = ""
         if LINUX:
             try:
-                env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+                env = (PROC / str(pid) / "environ").read_bytes().split(b"\0")
                 terminal = next((item[15:].decode() for item in env if item.startswith(b"HC_TERMINAL_ID=")), "")
-                unit = Path(f"/proc/{pid}/cgroup").read_text().strip().rsplit("/", 1)[-1]
+                unit = (PROC / str(pid) / "cgroup").read_text().strip().rsplit("/", 1)[-1]
                 owner = f"terminal {terminal}" if terminal else unit
             except OSError:
                 owner = "another account"
-        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {args[:70]}")
+        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {process_summary(pid, args)[:70]}")
     return lines
 
 
@@ -489,7 +650,8 @@ WAIT_LONGER = "To keep waiting, run the same gate command again with a longer --
 
 
 def refusal(pool: str, reasons: list[str], command: str, cfg: dict, first: str | None = None) -> str:
-    """`first`: option 1 in words, for a request that came from a gate command (it is not rebuilt)."""
+    """`first`: option 1 in words, for a request that came from a gate command (it is not rebuilt). `command` is
+    shown only in the hook's option 1, to the agent that typed it."""
     snap = snapshot()
     held = [lease for lease in leases() if lease["pid"] != os.getpid()]
     quoted = shlex.quote(command) if command else "'<command>'"
@@ -801,7 +963,7 @@ def run(args: argparse.Namespace) -> int:
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = {**lease_record(pool, name, text), "mem_request": args.mem}
+    record = {**lease_record(pool, name, command_summary(command)), "mem_request": args.mem}
     impossible = never_fits(cfg, pool, args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
@@ -815,7 +977,7 @@ def run(args: argparse.Namespace) -> int:
         pass
     fd, reasons = admit(pool, record, cfg)
     if fd is None and not args.wait:
-        print(refusal(pool, reasons, text, cfg, QUEUE_AGAIN), file=sys.stderr)
+        print(refusal(pool, reasons, "", cfg, QUEUE_AGAIN), file=sys.stderr)
         return REFUSED
     if fd is None:
         fd = wait_for(pool, record, cfg, reasons, args.max_wait)
@@ -840,7 +1002,7 @@ def run(args: argparse.Namespace) -> int:
         child = subprocess.Popen(launch, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
         forward_signals(child)
         code = shell_code(child.wait())
-        return finish_run(record, text, sidecar, code, started, limit) if launch is not argv else code
+        return finish_run(record, sidecar, code, started, limit) if launch is not argv else code
     finally:
         release(pool, record["pid"])
 
@@ -988,64 +1150,6 @@ def oom_kills(cgroup: Path) -> int:
     return int(counts.get("oom_kill", 0))
 
 
-# Secret values in a command line, hidden before it is stored or shown. Each rule is a prefix pattern, a test on its
-# match (None: always) and the value pattern that follows it (None: up to the closing quote when the prefix ended in
-# one, else the rest of the word). Every pattern is linear: no nested or adjacent ambiguous quantifiers, and each
-# starts only at the beginning of a run of the characters it repeats.
-SECRET_NAME = re.compile(r"token|secret|key|passw(?:or)?d|passphrase|auth|credential|cookie|session|pwd|signature",
-                         re.IGNORECASE)
-SECRET_HEADER = re.compile(r"auth|cookie|token|secret|key", re.IGNORECASE)
-PROGRAMS = re.compile(r"(?<![\w.-])(mysql|mysqldump|mariadb|sshpass|docker|login)(?![\w.-])")
-WORD = r"""(?<![^\s'"])"""  # at the start of a word, also of one inside a quoted argument
-BARE = re.compile(r"""[^\s'"]*(?:['"]\S+)?""")  # a closing quote that ends the word stays
-QUOTED = {"'": re.compile(r"[^']*"), '"': re.compile(r'[^"]*')}
-
-
-def secret_name(name: str) -> bool:
-    bare = name.lstrip("-").lower()
-    return bool(SECRET_NAME.search(bare)) or bare in ("pass", "pat")
-
-
-def secret_option(match: re.Match, programs: set[str]) -> bool:
-    name = match["name"].lstrip("-")
-    return secret_name(name) or name == "p" and ("sshpass" in programs or {"docker", "login"} <= programs)
-
-
-REDACTIONS = tuple((re.compile(prefix, flags), test, value and re.compile(value)) for prefix, test, value, flags in (
-    (r"(?<![\w+.-])[a-z][\w+.-]*://(?:[^\s/@:]*:)?(?=[^\s/@]+@)", None, r"[^\s/@]+", re.IGNORECASE),
-    (WORD + r"""(?:-H|--header)(?:\s+|=)(?P<q>['"]?)(?P<name>[\w-]+)\s*:\s*""",
-     lambda match, _: SECRET_HEADER.search(match["name"]), None, 0),
-    (r"""\b(?:bearer|basic)\s+(?P<q>['"]?)""", None, None, re.IGNORECASE),
-    (WORD + r"""(?:-u|--user)(?:\s+|=)(?P<q>['"]?)[^\s:'"]*:""", None, None, 0),
-    (WORD + r"""(?P<name>--?[\w.-]+)\s+(?P<q>['"]?)(?!-)""", secret_option, None, 0),
-    (r"[?&](?P<name>[\w.-]+)=", lambda match, _: match["name"].lower() in ("sig", "code") or secret_name(match["name"]),
-     r"""[^&#\s'"]*""", 0),
-    (r"""(?<![\w.?&-])(?P<name>[\w.-]+)['"]?\s*[:=]\s*(?P<q>['"]?)""", lambda match, _: secret_name(match["name"]),
-     None, 0),
-    (WORD + r"""-p(?P<q>['"]?)(?=[^\s'"])""",
-     lambda _, programs: programs & {"mysql", "mysqldump", "mariadb", "sshpass"}, None, 0),
-    (r"(?<![\w-])(?:AKIA|sk-ant-|sk-|gh[opsur]_|github_pat_|xox[abpr]-|glpat-)(?=[\w-]{12})", None, r"[\w-]+", 0)))
-
-
-def redact(text: str) -> str:
-    """Replace secret values with ***: of an option, variable or JSON field with a secret-looking name, an
-    Authorization, Cookie or key header, a Bearer or Basic credential, -u user:pass, a URL's userinfo password or
-    token, a signed URL's query parameters, -p for mysql, mariadb, sshpass and docker login, and well-known key
-    prefixes. A value that starts with a quote is hidden up to its closing quote. Over-hiding is accepted."""
-    programs = set(PROGRAMS.findall(text))
-    for prefix, test, value in REDACTIONS:
-        kept, cursor = [], 0
-        for match in prefix.finditer(text):
-            if match.start() < cursor or test and not test(match, programs):
-                continue
-            end = (value or QUOTED.get(match.groupdict().get("q") or "", BARE)).match(text, match.end()).end()
-            if end > match.end():
-                kept += [text[cursor:match.end()], "***"]
-                cursor = end
-        text = "".join(kept) + text[cursor:]
-    return text
-
-
 def write_sidecar(path: Path, data: dict) -> None:
     """Memory telemetry is best effort: an unwritable state directory must not stop the command."""
     try:
@@ -1083,7 +1187,7 @@ def inscope(args: argparse.Namespace) -> int:
         child = subprocess.Popen(command, preexec_fn=lambda: child_setup(mask))
         forward_signals(child)
     except OSError as exc:
-        print(f"gate: {exc}", file=sys.stderr)
+        print(f"gate: cannot start {summarize(command, '')}: {exc.strerror}", file=sys.stderr)
         return 126 if isinstance(exc, PermissionError) else 127
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -1106,7 +1210,7 @@ def lease_memory(lease: dict) -> int | None:
     return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
 
 
-def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None) -> int:
+def finish_run(record: dict, sidecar: Path, code: int, started: float, limit: int | None) -> int:
     """Log the finished scope's memory peak and say when a process in it was killed for memory.
     Returns the run's own exit code."""
     try:
@@ -1118,15 +1222,14 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
         return code
     try:
         log_peak({"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
-                  "cwd": record["cwd"], "command": record["command"], "peak_bytes": result["peak_bytes"],
+                  "cwd": record["cwd"], "summary": record["summary"], "peak_bytes": result["peak_bytes"],
                   "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
                   "oom_kill": result.get("oom_kill", 0)})
     except OSError:
         pass
     if result.get("oom_kill"):
         cap = f", limit {fmt_size(limit)}" if limit else ""
-        shown = redact(text.splitlines()[0]) + (" ..." if "\n" in text else "")
-        print(f"gate: a process in {shown} was killed for memory (peak {fmt_size(result['peak_bytes'])}{cap}).",
+        print(f"gate: a process in {record['summary']} was killed for memory (peak {fmt_size(result['peak_bytes'])}{cap}).",
               file=sys.stderr)
     return code
 
@@ -1168,7 +1271,7 @@ def mem_report(args: argparse.Namespace) -> int:
         except ValueError:
             continue
         if isinstance(entry.get("peak_bytes"), int):
-            groups.setdefault((entry.get("cwd", ""), redact(str(entry.get("command") or ""))), []).append(entry)
+            groups.setdefault((entry.get("cwd", ""), summary_of(entry)), []).append(entry)
     if not groups:
         print(f"No memory peaks logged on {HOST} yet. Gated runs record one each on Linux, in {STATE}/memory.jsonl.")
         return 0
@@ -1177,7 +1280,7 @@ def mem_report(args: argparse.Namespace) -> int:
         peaks = sorted(entry["peak_bytes"] for entry in entries)
         killed = sum(1 for entry in entries if entry.get("oom_kill"))
         rows.append((percentile(peaks, 0.95), percentile(peaks, 0.5), peaks[-1], len(peaks), killed, cwd, command))
-    print(f"Memory peaks of gated runs on {HOST} (runs, p50, p95, max, directory, command):")
+    print(f"Memory peaks of gated runs on {HOST} (runs, p50, p95, max, directory, command summary):")
     for p95, p50, top, count, killed, cwd, command in sorted(rows, reverse=True)[:args.top]:
         note = f"  [{killed} OOM-killed]" if killed else ""
         where = cwd.replace(str(HOME), "~", 1) if cwd.startswith(str(HOME)) else cwd
@@ -1215,7 +1318,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
-        print(refusal(pool, reasons, record["command"], cfg, WAIT_LONGER), file=sys.stderr)
+        print(refusal(pool, reasons, "", cfg, WAIT_LONGER), file=sys.stderr)
         return None
     finally:
         marker.unlink(missing_ok=True)
@@ -1358,7 +1461,7 @@ Memory (Linux only; macOS ignores all of it), in `~/.config/resource-gate/config
 
 - `"mem_enforce": false` (the default) applies no memory limit anywhere. Set it back to false to stop the `gate job` limit (`mem.job`, default 8G, OOMPolicy=stop, MemorySwapMax `mem.swap_max` 1G) and `--mem` limits; runs already started keep theirs.
 - `"mem": {"admit_gb": {"heavy": 0, "job": 0}}` turns off the free-memory reserve checked before admitting a run (the smaller of 4 / 8 GB and 12.5% / 25% of RAM).
-- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory and the command with secrets redacted, read by `gate mem-report`; mode 0600); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
+- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory and a summary of the command: program, script and option names, never their values; read by `gate mem-report`; mode 0600); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
 
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
 Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
