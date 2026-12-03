@@ -311,7 +311,8 @@ class HoldCommandTest(unittest.TestCase):
             self.assertEqual((status["release"], status["revision"], status["held"]),
                              (str(deploy / "app-first"), None, True))
             self.assertEqual(run.call_count, 1)
-            with self.assertRaisesRegex(ValueError, "Could not read main on origin"):
+            with self.assertRaisesRegex(ValueError,
+                                        r"Could not read main on origin \(git was not found\)"):
                 herdr_host.release(home, OLD)
             self.assertEqual(herdr_run.hold_reason(deploy), "canary")
             (deploy / ".hold-updates").unlink()
@@ -340,11 +341,14 @@ class HoldCommandTest(unittest.TestCase):
             run.assert_not_called()
             with self.assertRaises(ValueError) as refused:
                 herdr_host.release(home, OLD)
-            self.assertIn(f"main on origin is {NEW}, not the verified {OLD}", str(refused.exception))
-            self.assertIn("Nothing was changed", str(refused.exception))
-            self.assertEqual(run.call_args.args[0],
-                             ["git", "-C", str(deploy / "app"), "ls-remote", "--exit-code",
-                              "origin", "refs/heads/main"])
+            message = str(refused.exception)
+            self.assertIn(f"main on origin is {NEW}, not the verified {OLD}. Nothing was changed.",
+                          message)
+            self.assertIn("newer merge", message)
+            self.assertIn("pull request head instead of its merge commit", message)
+            self.assertIn(f"Check {NEW} on the canary, then release with --verified {NEW}.", message)
+            self.assertNotIn("Another change reached main", message)
+            self.assert_git_like_the_launcher(run, deploy / "app", "refs/heads/main")
             self.assertEqual((herdr_run.hold_reason(deploy), checked.exists()), ("canary", True))
             self.assertFalse(herdr_host.release(home, NEW)["held"])
         self.assertEqual((herdr_run.hold_reason(deploy), checked.exists()), (None, False))
@@ -352,21 +356,88 @@ class HoldCommandTest(unittest.TestCase):
     def test_release_keeps_the_hold_when_main_cannot_be_read(self):
         home, deploy = self.home()
         herdr_host.hold(home, "canary")
-        for run in (Mock(return_value=subprocess.CompletedProcess([], 128, "", "offline")),
-                    ls_remote("not-a-revision"),
-                    Mock(side_effect=subprocess.TimeoutExpired("git", 30))):
+        offline = "fatal: unable to access 'https://example.test/': Could not resolve host"
+        for run, cause in (
+            (Mock(return_value=subprocess.CompletedProcess([], 128, "", f"\n{offline}\nmore\n")),
+             offline),
+            (Mock(return_value=subprocess.CompletedProcess([], 2, "", "")),
+             "git ls-remote exited with code 2"),
+            (ls_remote("not-a-revision"), "unexpected git ls-remote output"),
+            (Mock(side_effect=subprocess.TimeoutExpired("git", 30)), "git timed out after 30 s"),
+            (Mock(side_effect=PermissionError("git")), "PermissionError"),
+        ):
             with patch.object(herdr_host.subprocess, "run", run), \
-                    self.assertRaisesRegex(ValueError, "Could not read main on origin.*Nothing was changed"):
+                    self.assertRaises(ValueError) as refused:
                 herdr_host.release(home, NEW)
+            self.assertEqual(str(refused.exception),
+                             f"Could not read main on origin ({cause}). Nothing was changed.")
             self.assertEqual(herdr_run.hold_reason(deploy), "canary")
+
+    def test_verified_release_of_an_unheld_host_checks_main(self):
+        home, deploy = self.home()
+        checked = deploy / ".last-update-check"
+        checked.touch()
+        with patch.object(herdr_host.subprocess, "run", ls_remote(NEW)):
+            with self.assertRaisesRegex(ValueError, f"main on origin is {NEW}, not the verified {OLD}"):
+                herdr_host.release(home, OLD)
+        with patch.object(herdr_host.subprocess, "run", Mock(side_effect=FileNotFoundError("git"))):
+            with self.assertRaisesRegex(ValueError, "Could not read main on origin"):
+                herdr_host.release(home, NEW)
+        self.assertTrue(checked.exists())
+        with patch.object(herdr_host.subprocess, "run", ls_remote(NEW)):
+            self.assertFalse(herdr_host.release(home, NEW)["held"])
+        self.assertFalse(checked.exists())
+
+    def assert_git_like_the_launcher(self, run, checkout, ref):
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["git", "-C", str(checkout), "ls-remote", "--exit-code",
+                                   "origin", ref])
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["env"], {**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+    def test_compare_branch_runs_git_like_the_launcher(self):
+        home, deploy = self.home()
+        checkout = str(deploy / "app-first")
+        installed = {"checkout": checkout, "revision": NEW, "tools": {"hc": True}}
+
+        def compare(run):
+            argv = ["herdr-host.py", "check", "--compare-branch", "feature", "--home", str(home)]
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(herdr_host, "check", return_value=dict(installed)), \
+                    patch.object(herdr_host.subprocess, "run", run), \
+                    patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                try:
+                    code = herdr_host.main()
+                except SystemExit as stop:
+                    code = stop.code
+            return code, output.getvalue(), errors.getvalue()
+
+        run = Mock(return_value=subprocess.CompletedProcess(
+            [], 0, f"{OLD}\trefs/heads/feature/x/refs/heads/feature\n{NEW}\trefs/heads/feature\n", ""))
+        code, output, _ = compare(run)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)["remote_revision"], NEW)
+        self.assert_git_like_the_launcher(run, checkout, "refs/heads/feature")
+        code, _, errors = compare(Mock(return_value=subprocess.CompletedProcess(
+            [], 128, "", "fatal: could not read Username\n")))
+        self.assertEqual(code, 1)
+        self.assertEqual(errors, "Could not read feature on origin "
+                                 "(fatal: could not read Username).\n")
 
     def test_hold_refuses_while_a_receiver_reload_is_pending(self):
         home, deploy = self.home()
         (deploy / ".receiver-reload-pending").touch()
         with self.assertRaises(ValueError) as refused:
             herdr_host.hold(home, "canary")
-        self.assertIn("receiver reload is pending", str(refused.exception))
-        self.assertIn("Nothing was changed", str(refused.exception))
+        message = str(refused.exception)
+        for part in ("receiver reload is pending", "Nothing was changed",
+                     "also installs the current main",
+                     'If it prints "Herdr update check failed", fix that first',
+                     "already held, a Herdr command cannot clear the file. Release the host first",
+                     f"{deploy / 'app/telegram_control.py'} request-restart",
+                     f"then delete {deploy / '.receiver-reload-pending'}"):
+            self.assertIn(part, message)
         self.assertFalse((deploy / ".hold-updates").exists())
         self.assertTrue(herdr_host.hold_status(home)["receiver_reload_pending"])
         (deploy / ".receiver-reload-pending").unlink()

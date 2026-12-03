@@ -386,26 +386,45 @@ def hold(home: Path, reason: str) -> dict:
     with update_lock(deploy):
         # A hold now would keep the receiver on its old code under the new release.
         if (deploy / RELOAD_PENDING).exists():
-            raise ValueError("A receiver reload is pending on this host. Nothing was changed. "
-                             "Run any Herdr command so the launcher submits the restart, "
-                             "check that hold-status shows receiver_reload_pending: false, "
-                             "then run hold again.")
+            raise ValueError(
+                "A receiver reload is pending on this host. Nothing was changed. Run any Herdr "
+                "command so the launcher submits the restart. The command also installs the "
+                'current main. If it prints "Herdr update check failed", fix that first. Then '
+                "check that hold-status shows receiver_reload_pending: false and run hold again. "
+                "On a host that is already held, a Herdr command cannot clear the file. Release "
+                "the host first. As an operator fallback, queue the restart with python3 "
+                f"{deploy / 'app/telegram_control.py'} request-restart --reason \"Apply updated "
+                f"Herdr integration\", then delete {deploy / RELOAD_PENDING}.")
         replace_file(deploy / HOLD_FILE, (reason + "\n").encode(), 0o644)
     return {"held": True, "reason": first_line(reason), "hold_file": str(deploy / HOLD_FILE)}
 
 
-def main_revision(deploy: Path) -> str:
-    """Return the revision of main on origin, as the launcher's next update would read it."""
+def origin_revision(checkout: Path | str, branch: str) -> str:
+    """Return the revision of a branch on origin, running git as the launcher's git() does."""
+    ref = "refs/heads/" + branch
     try:
-        result = subprocess.run(["git", "-C", str(deploy / "app"), "ls-remote", "--exit-code",
-                                 "origin", "refs/heads/main"],
-                                capture_output=True, text=True, check=False, timeout=30)
-        fields = result.stdout.split() if result.returncode == 0 else []
-    except (OSError, subprocess.SubprocessError):
-        fields = []
-    if len(fields) != 2 or fields[1] != "refs/heads/main" or not FULL_REVISION.fullmatch(fields[0]):
-        raise ValueError("Could not read main on origin. Nothing was changed.")
-    return fields[0]
+        result = subprocess.run(["git", "-C", str(checkout), "ls-remote", "--exit-code",
+                                 "origin", ref],
+                                capture_output=True, text=True, check=False, timeout=30,
+                                stdin=subprocess.DEVNULL,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        cause = "git timed out after 30 s"
+    except FileNotFoundError:
+        cause = "git was not found"
+    except (OSError, subprocess.SubprocessError) as exc:
+        cause = type(exc).__name__
+    else:
+        if result.returncode != 0:
+            lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+            cause = lines[0] if lines else f"git ls-remote exited with code {result.returncode}"
+        else:
+            matches = [fields[0] for fields in map(str.split, result.stdout.splitlines())
+                       if len(fields) == 2 and fields[1] == ref]
+            if len(matches) == 1 and FULL_REVISION.fullmatch(matches[0]):
+                return matches[0]
+            cause = "unexpected git ls-remote output"
+    raise ValueError(f"Could not read {branch} on origin ({cause}).")
 
 
 def release(home: Path, verified: str | None = None) -> dict:
@@ -415,12 +434,16 @@ def release(home: Path, verified: str | None = None) -> dict:
             if verified is None:
                 raise ValueError("This host is on hold. Nothing was changed. Run release "
                                  "--verified <sha> with the main revision you checked on the canary.")
-            remote = main_revision(deploy)
+            try:
+                remote = origin_revision(deploy / "app", "main")
+            except ValueError as exc:
+                raise ValueError(f"{exc} Nothing was changed.") from None
             if remote != verified:
-                raise ValueError(f"main on origin is {remote}, not the verified {verified}. "
-                                 "Nothing was changed. Another change reached main after the one "
-                                 f"you checked. Check {remote} on the canary, then release with "
-                                 f"--verified {remote}.")
+                raise ValueError(
+                    f"main on origin is {remote}, not the verified {verified}. Nothing was "
+                    f"changed. {remote} may be a newer merge, or {verified} may be the wrong "
+                    "revision, such as a pull request head instead of its merge commit. "
+                    f"Check {remote} on the canary, then release with --verified {remote}.")
         # Clearing the check time makes the next launcher use fetch main right away.
         # The hold goes last, so a failure leaves the host held.
         for name in (".last-update-check", HOLD_FILE):
@@ -466,17 +489,9 @@ def main() -> int:
                       "hold-status": hold_status}
             result = action[args.command](args.home)
         if args.compare_branch:
-            branch = "refs/heads/" + args.compare_branch
-            output = subprocess.check_output(
-                ["git", "-C", result["checkout"], "ls-remote", "--exit-code", "origin", branch],
-                text=True, timeout=30,
-            )
-            matches = [line.split()[0] for line in output.splitlines()
-                       if line.split()[1] == branch]
-            if len(matches) != 1:
-                raise ValueError(f"Could not resolve branch {args.compare_branch}.")
-            result["remote_revision"] = matches[0]
-            result["matches_remote"] = result.get("revision") == matches[0]
+            remote = origin_revision(result["checkout"], args.compare_branch)
+            result["remote_revision"] = remote
+            result["matches_remote"] = result.get("revision") == remote
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, indent=2))
