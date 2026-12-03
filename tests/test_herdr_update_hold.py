@@ -458,12 +458,12 @@ class HoldCommandTest(unittest.TestCase):
                 self.assertEqual(host("hold-status", reason, check=False).returncode, 2)
             self.assertEqual(herdr_run.hold_reason(deploy), "still held")
 
-            (home / ".local/bin/herdr-telegram").unlink()
             (deploy / ".receiver-reload-pending").touch()
             refused = host("hold", "another reason", check=False)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("receiver reload is pending", refused.stderr)
             self.assertEqual(herdr_run.hold_reason(deploy), "still held")
+            (home / ".local/bin/herdr-telegram").unlink()
             refused = host("release", check=False)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("No installed Herdr launcher", refused.stderr)
