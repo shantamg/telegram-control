@@ -2608,7 +2608,8 @@ above 1.5 per CPU on macOS, available memory under 10%, or disk 90% used.
 `~/.config/resource-gate/config.json`.
 
 A slot is an `flock` on `~/.local/state/resource-gate/<pool>-<n>.lock`, so the
-kernel frees it when the holder dies; the matching `.json` records the holder's
+kernel frees it when the holder dies (`gate run` also closes it as soon as its
+command ends and its record is removed); the matching `.json` records the holder's
 terminal (`HC_TERMINAL_ID`), name, command summary and start, and `gate status`
 deletes any record whose process is gone. There is no daemon and no queue:
 `gate run --wait` polls every five seconds.

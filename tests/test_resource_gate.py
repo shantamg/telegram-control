@@ -996,6 +996,11 @@ class MemoryTest(unittest.TestCase):
                 self.run_gate(["true"])
         self.assertEqual(list(self.state.glob("heavy-*.json")), [])
 
+    def test_a_finished_run_frees_its_slot(self):
+        one_slot = {**{key: value for key, value in RELAXED.items() if key != "mem"}, "heavy_slots": 1}
+        with mock.patch.object(gate.shutil, "which", return_value=None):
+            self.assertEqual([self.run_gate(["true"], config=one_slot) for _ in range(2)], [0, 0])
+
     def test_every_linux_fallback_without_the_limit_warns(self):
         sidecar = self.state / "scopes/1.json"
         for case, setup in (("no launcher", lambda: mock.patch.object(gate.shutil, "which", return_value=None)),

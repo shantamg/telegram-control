@@ -1005,6 +1005,8 @@ def run(args: argparse.Namespace) -> int:
         return finish_run(record, sidecar, code, started, limit) if launch is not argv else code
     finally:
         release(pool, record["pid"])
+        if fd >= 0:
+            os.close(fd)  # frees the slot's flock now, not at exit
 
 
 def release(pool: str, pid: int) -> None:
