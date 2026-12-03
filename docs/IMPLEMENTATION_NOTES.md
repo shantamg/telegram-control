@@ -2872,16 +2872,27 @@ now writes the command as a JSON list to a new 0600 file,
 0700 `jobs/`), and the unit runs `resource-gate.py run --wait --pool job
 --name <name> [--mem N] --command-file <path>`. The inner run reads the
 file and deletes it when the run ends, whatever its outcome (also when it
-is refused, times out waiting, or the file is unreadable). SIGTERM or
-SIGHUP while it waits ends it through the same cleanup (exit 128+N); while
-the command runs they are forwarded to it, as before, and the file is
-deleted when the run then exits. The path is also stored in the lease and
-wait marker (`command_file`, never shown by `gate status`), so when the run
-was killed outright the next reclaim of its lease deletes the file. `gate
-run --command-file` refuses any path that is not a regular file
-`<state>/jobs/<name>.<random>.cmd` after resolving it (a symlink is
-refused), and refuses it without deleting it; a reclaim deletes only a
-path that passes the same check. A waiter that
+is refused, times out waiting, or the file is unreadable); a failure to
+delete it never changes the exit code. SIGTERM, SIGHUP or SIGQUIT while it
+waits ends it through the same cleanup (exit 128+N), except a signal it
+inherited as ignored (`nohup`), which stays ignored; while the command
+runs TERM and HUP are forwarded to it, as before, and the file is deleted
+when the run then exits.
+
+A run that dies without unwinding (SIGKILL, also with the gate off, where
+no lease exists, or before it wrote its lease or wait marker) leaves the
+file, so cleanup goes by liveness, not by a lease's reference: the inner
+run holds an exclusive `flock` on its file for its whole life, and every
+`gate status`, admission check (`leases()`) and `gate job` sweeps
+`jobs/*.cmd` files whose lock is free and whose mtime is over 60 s old
+(`COMMAND_FILE_GRACE`, so a file just written for an inner run that has
+not started yet is kept). A waiter that re-executes after a gate update
+drops its lock at `exec`; it touches the file first, so no sweep takes it
+before the new process holds it again, and a rollback to a gate that does
+not lock the file has read it by then. `gate run --command-file` refuses
+any path that is not a regular file `<state>/jobs/<name>.<random>.cmd`
+after resolving it (a symlink is refused), and refuses it without deleting
+it; a sweep deletes only a path that passes the same check. A waiter that
 re-executes after a gate update keeps the file, because `exec` skips the
 cleanup and the new process reads the same path from `sys.argv`. When the
 gate is off, the inner run starts the command as a child instead of
@@ -2898,10 +2909,10 @@ owner can read the full command with `cat` on its `.cmd` file. A unit is
 transient with no `Restart=`, so systemd never restarts a job on its own;
 `systemctl --user restart gate-job-<name>` while it runs now fails, since
 the stopped inner run deletes the file, with "no command in <path>; start
-the job again with gate job". A `.cmd` file stays behind only if the inner
-run dies without unwinding (SIGKILL, the host losing power) and no gate has
-reclaimed its lease since; it is readable only by the owner and safe to
-delete.
+the job again with gate job". A `.cmd` file stays behind only while no
+gate command has run for a minute after its inner run died without
+unwinding (SIGKILL, the host losing power); it is readable only by the
+owner and safe to delete.
 
 `memory.jsonl` is opened with mode 0600, and a file wider than that (one an
 older gate created) is narrowed with `fchmod` on the next write; a failed
@@ -2921,68 +2932,56 @@ Google, Hugging Face, npm and PyPI keys, JWTs, `curl -uuser:pw`, `redis-cli
 -a`, `zip -P`, and every refusal printed other processes' raw `ps` arguments.
 `redact` and its pattern table are deleted.
 
-A summary is `program [script, module or subcommand] [option names] (+N
-args)`, built by `summarize`, a copy of the one in `deploy/runaway-watch.py`
-(the runaway watcher's notes in `docs/runaway-watch.md` describe its rules).
-The two copies must stay identical, and a change goes into both: each
-program installs as one file, so neither imports the other.
-`tests/test_resource_gate.py` loads `deploy/runaway-watch.py` when the
-checkout has it, compares the source text from `NAME = re.compile(` to the
-end of `summarize` in both files, and compares both on the shared case
-table, the leak shapes and 2000 seeded random argvs; it skips when the
-file is absent. The source must match byte for byte except for the
-watcher's `INTERPRETERS`, `last_part` and `gate_scope`, which the gate does
-not use and leaves out (`WATCH_ONLY` in the test). The copy is taken from
-the watcher at 7b202c0. 08edff6 closed the leaks a review found: a shell
-string names its program only after plain `NAME=[A-Za-z0-9_.,:/@%+-]*`
-assignments and nothing at a word with a
-quote, `$`, backtick or backslash; a cluster of flags alone between `-c`
-(or perl/ruby `-e`) and the code keeps the code pending; a cluster with a
-code or module letter anywhere is that option, and the next argument is
-code only when that letter is last (`bash -ce CODE` is `bash -c (+1
-arg)`, `perl -pe CODE` is `perl -p (+1 arg)`); a launcher's flag letters
-count only until its first non-option argument (an option's value
-included), after which a short option shows only its first letter; and a
-shown cluster is at most four letters (`CLUSTER_LETTERS`). 7edbb6d keeps a
-pending code or module argument pending past `--`, a long option and an
-unknown short option, and then hides it whole (`bash -c --norc=1 CODE` is
-`bash -c --norc (+1 arg)`, `bash -c -- CODE` is `bash -c (+1 arg)`), and
-for python, node, ruby and perl takes the argument after a code option as
-the code even when it starts with a dash (`python3 -c -u CODE` is
-`python3 -c (+2 args)`). 7b202c0 names no argument after a shell's `-s`
-(in any cluster, even past `--`), names a `-c` string's first word only when
-it is letters, digits and `_.+/-` alone (a redirection, `;`, `~`, `?` or an
-`=` outside a plain assignment names nothing), and lets a runner hop one
-verb only (`npm run task ARG` is `npm run task (+1 arg)`).
+A summary is `program [verb] (+N args)`, built by `summarize` only from
+two fixed lists in the code, `PROGRAMS` and `VERBS`, plus a count: the
+program is the last path part of the first word if it is in `PROGRAMS`,
+else `other`; the next argument is shown if it is in `VERBS`; every other
+argument is only counted. The first argument is split at spaces, tabs and
+newlines only, and nothing else is parsed, so a one-string `gate run 'npm
+test'` is `npm test`, `gate run 'PORT=1 pnpm run build'` is `other (+4
+args)` and `cd app && npm test` is `other (+4 args)`. A process with no
+command line is `[comm]` if its name is in `PROGRAMS`, else `[other]`. No
+word of a summary can come from a command line. It replaced a parser that
+named an interpreter's script, a runner's subcommand and option names; each
+round of review found another shape that named a value (a leading
+redirection such as `2>/tmp/NAME sleep 2`, `K+=`, `arr[0]=`, a command
+substitution, a non-ASCII space inside an assignment), so the parser,
+its launcher tables and their tests are deleted.
 
-The gate's own command is summarized from its words: a one-string shell
-command (the common case, `gate run 'npm test'`) is split with `shlex` from
-its first 4 KB, and leading `VAR=value` assignments are left out, so `gate
-run 'PORT=1 pnpm run build'` is `pnpm run build`. A compound command shows
-only its first program (`cd (+4 args)` for `cd app && npm test`). The
-summary is what lease files, wait markers and `memory.jsonl` store (field
-`summary`; lease files and wait markers also write `command` as the same
-summary, so an older gate that reads `lease["command"]` after a rollback
-does not crash, and never the command itself), what `gate status`
+`summarize` is a copy of the one in `deploy/runaway-watch.py` (the
+runaway watcher's notes in `docs/runaway-watch.md` describe the same
+rule). The two copies must stay identical, and a change goes into both:
+each program installs as one file, so neither imports the other.
+`tests/test_resource_gate.py` loads `deploy/runaway-watch.py` when the
+checkout has it, compares the source text from `PROGRAMS = frozenset(` to
+the end of `summarize` in both files byte for byte, and compares both on
+the case table, the leak shapes and 2000 seeded random argvs; it skips
+when the file is absent. A property test checks that every summary of the
+secret corpus, the adversarial shapes and 4000 random command lines is
+made of listed words and a count.
+
+The summary is what lease files, wait markers and `memory.jsonl` store
+(field `summary`; lease files and wait markers also write `command` as the
+same summary, so an older gate that reads `lease["command"]` after a
+rollback does not crash, and never the command itself), what `gate status`
 and `--json` (`leases[].summary`) and refusals' holder lines show, and what
 the "killed for memory" line names. Records an older gate wrote still carry
 `command` (raw, or pattern-redacted by the canary build): leases and markers
 are summarized when read, and `gate mem-report` summarizes each old
 `memory.jsonl` line on read, so nothing shows them as they were; old lines
-stay on disk until trimmed or deleted. `gate mem-report` now groups by
-directory and summary, so runs that differ only in argument values (two
-test files, two `--grep` patterns) share one row; that is accepted.
+stay on disk until trimmed or deleted. `gate mem-report` groups by
+directory and summary, so runs that differ only in arguments share one
+row; that is accepted.
 
 `busiest()` in a refusal shows each process as a summary too: on Linux its
-argv from the first 4 KB of `/proc/<pid>/cmdline` and its `comm`. Else
-(macOS, or `/proc` unreadable) it shows only `[name]` from `ps -o comm=`:
-`ps` joins the arguments with spaces, so splitting them is not the argv,
-and a path with a space came out split mid-path. On macOS `comm` is the
-executable's path and `name` its last component. A process with an empty
-command line shows as `[comm]`. Either way the name is shown only when it
-is a plain name, else `[?]` (`comm` is settable by the process itself, so
-`kworker/0:1` is `[?]`). The wrapper's "cannot start" message names the summary and
-the error, not the path.
+argv from the first 4 KB of `/proc/<pid>/cmdline`. Else (macOS, or `/proc`
+unreadable) it shows only `[name]` from `ps -o ucomm=`, the kernel's short
+process name, and only if that is in `PROGRAMS`, else `[other]`. It does
+not use `comm`: on macOS that is the process title, which a process can
+set to its arguments (`npm run build /Users/x/clients/NAME`). macOS pads
+`ps` columns, so each row is split on whitespace and stripped, and a row
+that does not parse is skipped. The wrapper's "cannot start" message names
+the summary and the error, not the path.
 
 The raw command stays in memory where it is needed: `gate run` executes its
 own argv, a waiter that re-executes after a gate update reuses `sys.argv`,

@@ -292,166 +292,52 @@ def describe(snap: dict) -> str:
 
 # ---------------------------------------------------------------- command summaries
 
-# A command is stored and shown only as a summary, never with an argument's value. NAME through summarize are a
-# byte-identical copy of deploy/runaway-watch.py's, less its INTERPRETERS, last_part and gate_scope, so both
-# describe a command alike while each installs as one file; change both together (tests/test_resource_gate.py
-# compares their source and output when both are in the checkout).
-NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}")  # a program, script, module or subcommand that may be logged
-LONG_OPTION = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_.-]{0,30}")
-SUMMARY_OPTIONS = 8
-DASH_CODE = {"python", "node", "ruby", "perl"}  # take the argument after a code option as the code, even "-x"
-RUN_VERBS = ("run", "run-script", "exec", "dlx", "x", "task")
-# Programs whose script, module or subcommand is named in a summary, by family: single-letter options known to take
-# no value, letters whose option is followed by inline code, letters followed by a module name, and the verbs
-# after which the next argument is named too. Any other option may take the next argument as its value, so
-# after one nothing more is named.
-LAUNCHERS = {
-    "python": ("bBdEhiIOPqsSuvVx", "c", "m", ()),
-    "node": ("", "ep", "", ()),
-    "bun": ("", "e", "", RUN_VERBS),
-    "deno": ("", "", "", RUN_VERBS),
-    "ruby": ("", "e", "", ()),
-    "perl": ("", "eE", "", ()),
-    "sh": ("abefhiklmnprtuvxBCDEHPT", "c", "", ()),
-    "npx": ("", "c", "", ()),
-    "npm": ("", "c", "", RUN_VERBS),
-    "uv": ("", "", "", ("run",)),
-}
-FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "pnpx": "npx", "uvx": "npx",
-          "pnpm": "npm", "yarn": "npm", "poetry": "uv", "pipx": "uv"}
-LONG_CODE = {"--eval", "--print", "--call", "--command"}
-CLUSTER_LETTERS = 4  # of a short-option cluster that may be shown
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")  # a plain, unquoted shell assignment
-COMMAND_WORD = re.compile(r"[A-Za-z0-9_.+/-]+")  # a shell word that can only be a program's name or path
-STDIN_SCRIPT = {"sh": "s"}  # a letter after which the script comes from stdin and every argument is the script's
+# A command is stored and shown only as a summary built from fixed word lists, never with an argument's value.
+# PROGRAMS through summarize are a byte-identical copy of deploy/runaway-watch.py's block, so both describe a
+# command alike while each installs as one file; change both together (tests/test_resource_gate.py compares their
+# source and output when both are in the checkout).
+PROGRAMS = frozenset((
+    "npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "node", "deno", "tsx", "ts-node",
+    "python", "python3", "pip", "pip3", "uv", "uvx", "poetry", "pipx", "pytest", "ruby", "perl", "bundle", "rake",
+    "playwright", "jest", "vitest", "mocha", "tsc", "eslint", "prettier", "biome", "vite", "webpack", "esbuild",
+    "next", "turbo", "nx", "cargo", "rustc", "go", "make", "cmake", "ninja", "gcc", "g++", "cc", "clang", "java",
+    "gradle", "mvn", "dotnet", "swift", "xcodebuild", "git", "docker", "podman", "bash", "sh", "zsh", "dash", "fish",
+    "env", "nice", "timeout", "nohup", "xargs", "sudo", "gate", "herdr", "claude", "codex", "sleep", "blender",
+    "ffmpeg", "rg", "grep", "find", "tar", "rsync", "curl", "wget", "ssh", "psql", "postgres", "redis-server",
+))
+VERBS = frozenset((
+    "run", "run-script", "test", "build", "install", "i", "ci", "add", "remove", "update", "upgrade", "sync", "check",
+    "lint", "exec", "x", "dlx", "start", "dev", "serve", "watch", "format", "fmt", "typecheck", "compile", "bench",
+    "clippy", "vet", "generate", "preview", "deploy", "clean", "job", "status", "compose", "up", "down", "pull",
+    "push", "fetch", "clone", "render", "train",
+))
+SHELL_SPACE = re.compile(r"[ \t\n]+")  # only these split a one-string command; nothing else is parsed
 
 
-def family(program: str) -> str:
-    """python3.11 -> python, bash -> sh."""
-    stem = program.rstrip("0123456789.")
-    return FAMILY.get(stem, stem)
-
-
-def name_of(path: str) -> str | None:
-    """The last component of a path, if it is a plain name of at most 64 characters."""
-    base = path.rpartition("/")[2]
-    return base if NAME.fullmatch(base) else None
-
-
-def first_command(code: str) -> str | None:
-    """The program a shell string runs: its first word after plain VAR=value assignments, if that word is only a
-    name or path. None at any other word: a quote, expansion or escape can hide a space, so the next word may
-    still be a value, and a redirection, `;`, `~`, `?` or `=` makes the word's last part a value."""
-    for word in code.split(None, 8)[:8]:
-        if not ASSIGNMENT.fullmatch(word):
-            return name_of(word) if COMMAND_WORD.fullmatch(word) else None
-    return None
-
-
-def summarize(argv, comm: str) -> str:
-    """`program [script, module or subcommand] [option names] (+N args)`, never an argument's value: `--foo=bar`
-    is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv.
-
-    A launcher's flag, code and module letters apply only until its first non-option argument; after that a short
-    option shows only its first letter. A cluster that contains a code or module letter anywhere is that option.
-    A pending code or module argument stays pending past flags, `--`, long options and unknown options, and after
-    anything but known flags it is hidden even from a shell's first-command naming. For DASH_CODE interpreters
-    the argument after a code option is the code whatever it starts with. A shell's `-s` (in any cluster) names
-    nothing more. A runner names at most one verb and the argument after it."""
-    program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
-    kin = family(program)
-    spec = LAUNCHERS.get(kin)
-    flags, code, module, verbs = spec or ("", "", "", ())
-    words, hidden, options = [program], 0, 0
-    slots = 1 if spec else 0  # arguments that may still be named
-    expect = None  # what the next non-option argument is: "code", "module" or an option's "value"
-    dashdash = started = False
-    for arg in argv[1:]:
-        pending = expect in ("code", "module")
-        if expect == "code" and kin in DASH_CODE:
-            hidden += 1
-            expect, slots, started = None, 0, True
-            continue
-        if arg.startswith("-") and len(arg) > 1 and not dashdash:
-            if arg == "--":
-                dashdash = True
-                if pending:
-                    slots = 0
-                else:
-                    expect = None
-                continue
-            if arg.startswith("--"):
-                name, eq, _ = arg.partition("=")
-                shown = name if LONG_OPTION.fullmatch(name) else None
-                if pending:
-                    slots = 0
-                else:
-                    expect = None if eq else "code" if name in LONG_CODE else "value"
-                    if eq and name in LONG_CODE:
-                        slots, started = 0, True
-            else:
-                letters = arg[1:]
-                if any(ch in letters for ch in STDIN_SCRIPT.get(kin, "")):
-                    slots = 0
-                i, at = 0, None
-                if not started:
-                    while i < len(letters) and letters[i] in flags:
-                        i += 1
-                    at = next((k for k, ch in enumerate(letters) if ch in code or ch in module), None)
-                head = letters[:min(i + 1, CLUSTER_LETTERS)]
-                shown = "-" + head if head[-1].isascii() and head[-1].isalnum() else None
-                if at is not None:
-                    kind = "code" if letters[at] in code else "module"
-                    if at + 1 < len(letters):
-                        expect, slots, started = None, 0, True
-                    else:
-                        expect = kind
-                elif pending:
-                    if i < len(letters):
-                        slots = 0
-                elif i < len(letters):
-                    expect = None if i + 1 < len(letters) else "value"
-                else:
-                    expect = None
-            if shown and options < SUMMARY_OPTIONS:
-                words.append(shown)
-                options += 1
-            else:
-                hidden += 1
-            continue
-        if expect == "code":
-            command = first_command(arg) if slots and kin == "sh" else None
-            if command:
-                words.append(command)
-            hidden += 1
-            slots = 0
-        elif slots and expect in (None, "module"):
-            named = name_of(arg)
-            if named:
-                words.append(named)
-            else:
-                hidden += 1
-            slots = 1 if expect is None and named in verbs else 0
-            verbs = ()
-        else:
-            hidden += 1
-            slots = 0
-        expect, started = None, True
-    return " ".join(words) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
+def summarize(argv, comm: str = "") -> str:
+    """`program [verb] (+N args)` built only from the fixed lists above, so no argument, path, option or other free
+    text can ever appear: the program is argv[0]'s last path part if it is in PROGRAMS, else "other"; the next
+    argument is shown if it is in VERBS; the rest are only counted. argv[0] is split at spaces, tabs and newlines
+    first, so a one-string command or a process title counts its words. Without a command line, `[comm]` if comm
+    is in PROGRAMS, else `[other]`."""
+    words = [word for word in SHELL_SPACE.split(argv[0]) if word] + list(argv[1:]) if argv else []
+    if not words:
+        return f"[{comm if comm in PROGRAMS else 'other'}]"
+    program = words[0].rpartition("/")[2]
+    shown = [program if program in PROGRAMS else "other"]
+    if len(words) > 1 and words[1] in VERBS:
+        shown.append(words[1])
+    hidden = len(words) - len(shown)
+    return " ".join(shown) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
 
 
 CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
 PROC = Path("/proc")
-VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
 def command_summary(command: list[str]) -> str:
-    """A gated run's command as stored and shown: the summary of its words (a one-string shell command is split
-    into words first, from its first 4 KB), leading VAR=value assignments left out."""
-    argv = words(command[0][:CMDLINE_MAX_BYTES]) if len(command) == 1 else list(command)
-    while argv and VARIABLE.fullmatch(argv[0]):
-        argv = argv[1:]
-    return summarize(argv, "") if argv else "?"
+    """A gated run's command as stored and shown (see summarize); of a one-string command only its first 4 KB."""
+    return summarize([command[0][:CMDLINE_MAX_BYTES]] if len(command) == 1 else command)
 
 
 def summary_of(record: dict) -> str:
@@ -462,9 +348,9 @@ def summary_of(record: dict) -> str:
 
 
 def process_summary(pid: int, comm: str = "") -> str:
-    """Another process's command as a summary: its argv from the first 4 KB of /proc/<pid>/cmdline on Linux,
-    else (macOS, or /proc unreadable) `[name]` from the ps `comm` given. ps shows the arguments joined by spaces,
-    so their words are not the argv; on macOS `comm` is the executable's path and only its last part is shown."""
+    """Another process's command as a summary (see summarize): its argv from the first 4 KB of /proc/<pid>/cmdline
+    on Linux, else (macOS, or /proc unreadable) `[comm]` from the `comm` given, ps's `ucomm`: the kernel's short
+    process name, which a process title cannot change."""
     argv = []
     if LINUX:
         try:
@@ -474,10 +360,7 @@ def process_summary(pid: int, comm: str = "") -> str:
             comm = (PROC / str(pid) / "comm").read_text().strip()
         except OSError:
             pass
-    if argv:
-        return summarize(argv, comm)
-    name = comm if LINUX else comm.rpartition("/")[2]
-    return f"[{name if NAME.fullmatch(name) else '?'}]"
+    return summarize(argv, comm)
 
 
 # ---------------------------------------------------------------- leases
@@ -509,11 +392,9 @@ def leases() -> list[dict]:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
                 path.unlink()
                 (STATE / "scopes" / f"{lease['pid']}.json").unlink(missing_ok=True)
-                left = job_command_file(lease.get("command_file"))
-                if left:
-                    left.unlink(missing_ok=True)  # a job run killed outright never reached its own cleanup
         except (OSError, ValueError, KeyError):
             pass
+    sweep_command_files()
     return found
 
 
@@ -658,14 +539,19 @@ def long_note(held: list[dict], cfg: dict) -> str | None:
 def busiest() -> list[str]:
     """Top CPU users as command summaries, with their Herdr terminal or systemd unit when this account can see it."""
     try:
-        out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,comm="], text=True, timeout=3)
+        # ucomm, not comm: on macOS comm is the process title, which can carry the arguments.
+        out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,ucomm="], text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []
     for line in out.splitlines():
         parts = line.split(None, 2)
-        if len(parts) == 3 and float(parts[1]) >= 30 and int(parts[0]) != os.getpid():
-            rows.append((float(parts[1]), int(parts[0]), parts[2]))
+        try:
+            pid, cpu = int(parts[0]), float(parts[1].replace(",", "."))
+        except (IndexError, ValueError):
+            continue
+        if cpu >= 30 and pid != os.getpid():
+            rows.append((cpu, pid, parts[2].strip() if len(parts) == 3 else ""))
     lines = []
     for cpu, pid, comm in sorted(rows, reverse=True)[:5]:
         owner = ""
@@ -993,13 +879,19 @@ def run(args: argparse.Namespace) -> int:
         path = job_command_file(args.command_file)
         if path is None:
             sys.exit("gate run: --command-file takes only a command file that gate job wrote")
-        # TERM or HUP while it waits must still reach the finally below; once the command runs they are forwarded.
-        for signum in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(signum, exit_on_signal)
+        # TERM, HUP or QUIT while it waits must still reach the finally below; once the command runs TERM and HUP
+        # are forwarded. A signal this process inherited as ignored (nohup) stays ignored.
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                signal.signal(signum, exit_on_signal)
         try:
+            hold(path)
             return gated_run(args, job_command(path), path)
         finally:
-            path.unlink(missing_ok=True)  # an exec (waiter re-exec after an update) skips this and keeps it
+            try:
+                path.unlink(missing_ok=True)  # an exec (waiter re-exec after an update) skips this and keeps it
+            except OSError:
+                pass
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("gate run: give a command")
@@ -1029,6 +921,44 @@ def job_command_file(text: object) -> Path | None:
         return None
 
 
+COMMAND_FILE_GRACE = 60  # seconds a command file may wait, unheld, for its inner run to start
+
+
+def hold(path: Path) -> None:
+    """Hold the command file's flock for the rest of this process's life (the descriptor is never closed and is
+    not inherited by the command), so a sweep knows its run is alive."""
+    try:
+        fcntl.flock(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), fcntl.LOCK_EX)
+    except OSError:
+        pass  # job_command then reports the missing file
+
+
+def sweep_command_files() -> None:
+    """Remove the job command files no run holds (see hold) that are older than COMMAND_FILE_GRACE: their run
+    died, however it died (killed outright, with the gate off, before it wrote a lease, or after an exec to a
+    gate that does not hold them), or never started."""
+    try:
+        candidates = list((STATE / "jobs").glob("*.cmd"))
+    except OSError:
+        return
+    for candidate in candidates:
+        path = job_command_file(str(candidate))
+        if path is None:
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            if time.time() - os.fstat(fd).st_mtime >= COMMAND_FILE_GRACE:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                path.unlink()
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
 def job_command(path: Path) -> list[str]:
     """The command `gate job` wrote for its inner run (see job)."""
     try:
@@ -1051,7 +981,7 @@ def run_directly(argv: list[str], private: bool) -> int:
 
 
 def gated_run(args: argparse.Namespace, command: list[str], command_file: Path | None) -> int:
-    """`command_file` is a job's (see job): recorded in the lease, so a reclaim removes it if this process is killed."""
+    """`command_file` is a job's (see job); the lease records its path, never its command."""
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
     private = command_file is not None
@@ -1414,6 +1344,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
                 os.environ["GATE_WAIT_SINCE"] = repr(record["started"])
+                touch(record.get("command_file"))  # the exec drops its flock; this keeps a sweep off it meanwhile
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             if OFF.exists():
                 print("gate: the gate was turned off; running now.", file=sys.stderr)
@@ -1431,6 +1362,14 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
         return None
     finally:
         marker.unlink(missing_ok=True)
+
+
+def touch(path: str | None) -> None:
+    try:
+        if path:
+            os.utime(path)
+    except OSError:
+        pass
 
 
 def installed_version() -> tuple[int, int] | None:
@@ -1483,6 +1422,7 @@ def job(args: argparse.Namespace) -> int:
     # The command goes to the inner run in a private file, not in its argv, which systemd stores as the unit's
     # ExecStart and journald attaches (_CMDLINE) to every line the job prints. The inner run deletes it when done.
     private_dir(STATE / "jobs")
+    sweep_command_files()
     fd, command_file = tempfile.mkstemp(prefix=f"{args.name}.", suffix=".cmd", dir=STATE / "jobs")
     with os.fdopen(fd, "w") as stream:
         json.dump(command, stream)

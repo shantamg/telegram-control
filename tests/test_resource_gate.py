@@ -1,6 +1,7 @@
 import argparse
 import base64
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -117,54 +118,54 @@ FAKE = {
 }
 TELEGRAM_URL = "https://api.telegram.org/bot" + FAKE["telegram"] + "/getMe"
 WATCH = GATE.parent / "runaway-watch.py"
-WATCH_ONLY = ("INTERPRETERS = ", "def last_part(", "def gate_scope(")  # in the watcher's block, not the gate's copy
+# One-string commands whose first word named a value under the earlier parsing summary: redirections,
+# assignments, command substitutions and a non-ASCII space inside a -c assignment.
+ADVERSARIAL = [
+    "2>/tmp/SECRETLOGNAME sleep 2", "X=$(echo SECRETVALUE x) sleep 2", "K+=/x/SECRETV sleep 2", ">/x/SECRETA prog",
+    ">>/x/SECRETB prog", "</x/SECRETC prog", "&>/x/SECRETD prog", "arr[0]=/x/SECRETE prog", "X=`echo SECRETF` prog",
+    "sh -c 'PASSPHRASE=correct\u00a0SECRETHORSE env'", "/x/SECRETG\u2003npm test", "npm\x0bSECRETH",
+]
 
 
-def summarize_source(path: Path, leave_out: tuple[str, ...] = ()) -> str:
-    """The source text from `NAME = re.compile(` to the end of `summarize`, without top-level lines and definitions
-    that start with one of `leave_out`."""
+def summarize_source(path: Path) -> str:
+    """The source text from `PROGRAMS = frozenset(` to the end of `summarize`."""
     text = path.read_text()
-    start = text.index("\nNAME = re.compile(") + 1
+    start = text.index("\nPROGRAMS = frozenset(") + 1
     body = text.index("\n", text.index("\ndef summarize(", start) + 1)
-    end = re.compile(r"^\S", re.M).search(text, body).start()
-    parts = text[start:end].rstrip("\n").split("\n\n\n")
-    return "\n\n\n".join("\n".join(line for line in part.split("\n") if not line.startswith(leave_out))
-                         for part in parts if not part.startswith(leave_out))
+    return text[start:re.compile(r"^\S", re.M).search(text, body).start()].rstrip("\n")
+
+
+def only_listed_words(summary: str) -> bool:
+    """Whether a summary is `[program]`, `[other]` or `program [verb] [(+N args)]` with listed words only."""
+    programs = gate.PROGRAMS | {"other"}
+    bracket = re.fullmatch(r"\[(.*)\]", summary)
+    if bracket:
+        return bracket.group(1) in programs
+    match = re.fullmatch(r"(\S+)(?: (\S+))?(?: \(\+([1-9][0-9]*) args?\))?", summary)
+    return bool(match) and match.group(1) in programs and match.group(2) in (None, *gate.VERBS) and (
+        match.group(3) is None or summary.endswith("arg)" if match.group(3) == "1" else "args)"))
 
 
 class CommandSummaryTest(unittest.TestCase):
-    """A command is stored and shown as a summary: the program, for an interpreter or runner its script, module or
-    subcommand, the names of options, and how many other arguments there were. Never an argument's value.
-    The cases up to the mysql line are deploy/runaway-watch.py's, whose summarize this copy must match."""
+    """A command is stored and shown as `program [verb] (+N args)`, built only from the PROGRAMS and VERBS lists."""
 
     SUMMARIES = [
-        (["node", "/home/ubuntu/w/node_modules/.bin/jest", "--runInBand", "a", "b", "c"], "node jest --runInBand (+3 args)"),
-        (["/usr/bin/python3.11", "-u", "/srv/app/train.py", "--epochs", "3"], "python3.11 -u train.py --epochs (+1 arg)"),
-        (["python3", "-m", "pytest", "-x", "tests/unit"], "python3 -m pytest -x (+1 arg)"),
-        (["python3", "-c", "import os; print(1)"], "python3 -c (+1 arg)"),
-        (["node", "--max-old-space-size=4096", "jest"], "node --max-old-space-size jest"),
-        (["node", "-r", "dotenv/config", "app.js"], "node -r (+2 args)"),
-        (["/bin/bash", "-lc", "PORT=1 npm test"], "bash -lc npm (+1 arg)"),
-        (["sh", "deploy/run.sh", "--fast"], "sh run.sh --fast"),
-        (["npx", "tsc", "--noEmit", "-p", "tsconfig.json"], "npx tsc --noEmit -p (+1 arg)"),
-        (["pnpm", "exec", "vitest", "run"], "pnpm exec vitest (+1 arg)"),
-        (["yarn", "dlx", "create-thing", "app"], "yarn dlx create-thing (+1 arg)"),
-        (["npm", "run", "dev"], "npm run dev"),
-        (["uv", "run", "pytest", "-q"], "uv run pytest -q"),
-        (["deno", "run", "--allow-net", "server.ts"], "deno run --allow-net (+1 arg)"),
-        (["blender", "-b", "/home/ubuntu/renders/scene.blend", "-a"], "blender -b -a (+1 arg)"),
-        (["mysql", "-uroot", "-p" + PW, "app"], "mysql -u -p (+1 arg)"),
-        (["tool", "--client-secret", "--looks-like-a-flag value"], "tool --client-secret (+1 arg)"),
+        (["npm", "run", "dev"], "npm run (+1 arg)"),
+        (["/usr/bin/python3", "-m", "pytest", "-x", "tests/unit"], "python3 (+4 args)"),
+        (["cargo", "build", "--release"], "cargo build (+1 arg)"),
+        (["/opt/acme/bin/deploy-tool", "build", "x"], "other build (+1 arg)"),
+        (["mysql", "-uroot", "-p" + PW, "app"], "other (+3 args)"),
+        (["npm run build /Users/x/clients/ACMECORP"], "npm run (+2 args)"),
     ]
-    # How `gate run` and `gate job` describe their own command: a one-string command by its shell words.
+    # How `gate run` and `gate job` describe their own command: a one-string command by its words.
     RUNS = [
         (["npm test"], "npm test"),
-        (["npx jest src/a.test.ts"], "npx jest (+1 arg)"),
-        (["PORT=1 CI=true pnpm run build"], "pnpm run build"),
-        (["GREETING=hi", "sh", "-c", "echo $GREETING"], "sh -c echo (+1 arg)"),
-        (["python3", "-m", "pytest", "tests/test_x.py"], "python3 -m pytest (+1 arg)"),
-        (["cd app && npm test"], "cd (+4 args)"),
-        ([""], "?"),
+        (["npx jest src/a.test.ts"], "npx (+2 args)"),
+        (["PORT=1 CI=true pnpm run build"], "other (+4 args)"),
+        (["python3", "-m", "pytest", "tests/test_x.py"], "python3 (+3 args)"),
+        (["cd app && npm test"], "other (+4 args)"),
+        (["sleep 2"], "sleep (+1 arg)"),
+        ([""], "[other]"),
     ]
 
     @staticmethod
@@ -185,149 +186,35 @@ class CommandSummaryTest(unittest.TestCase):
             ["sh -c " + shlex.quote("curl -u admin:" + secret + " https://x")],
             ["docker run -e \"DB_PASSWORD=" + secret + " horse\" img"],
             ["curl 'https://api.telegram.org/bot" + secret + "/getMe' && echo done"],
-            ["STRIPE_KEY=" + secret + " node pay.js"],
+            ["STRIPE_KEY=" + secret + " node pay.js"], ["/srv/" + secret + "/bin/tool", "run"], [secret + " run x"],
         ]
 
-    def test_a_summary_names_the_program_script_and_options(self):
+    def test_a_summary_names_a_listed_program_and_verb_and_counts_the_rest(self):
         for argv, expected in self.SUMMARIES:
             with self.subTest(argv=argv):
                 self.assertEqual(gate.summarize(argv, argv[0][:15]), expected)
-        self.assertEqual(gate.summarize(["postgres: app app 127.0.0.1(5555) idle"], "postgres"), "postgres")
-
-    def test_a_shell_string_names_its_command_only_after_plain_assignments(self):
-        phrase = "correct horse battery staple"
-        hidden = [
-            f"PASSPHRASE='{phrase}' gpg -d f",
-            'MSG="deploy token abc123 expires" ./run',
-            "A='a b c' cmd",
-            "KEY=$SECRET_FROM_ENV tool",
-            "KEY=`cat key` tool",
-            "KEY=a\\ b tool",
-            "'gpg' -d f",
-            'KEY="" tool',
-        ]
-        for code in hidden:
-            with self.subTest(code=code):
-                self.assertEqual(gate.summarize(["bash", "-c", code], "bash"), "bash -c (+1 arg)")
-        named = {"PORT=1 HOST=db.local:5432 URL=https://a/b@c,%+- npm test": "npm", "EMPTY= make": "make",
-                 "cd /srv/app && make": "cd"}
-        for code, command in named.items():
-            with self.subTest(code=code):
-                self.assertEqual(gate.summarize(["bash", "-c", code], "bash"), f"bash -c {command} (+1 arg)")
-
-    def test_a_flag_between_the_code_option_and_the_code_does_not_unhide_it(self):
-        cases = [
-            (["bash", "-c", "-l", "curl https://user:pass@host/api/TOKEN123"], "bash -c -l curl (+1 arg)"),
-            (["bash", "-c", "-e", "-x", "curl -u admin:SECRET https://x"], "bash -c -e -x curl (+1 arg)"),
-            (["bash", "-ce", "curl -u admin:SECRET https://x"], "bash -c (+1 arg)"),
-            (["perl", "-pe", "SECRETCODE", "file"], "perl -p (+2 args)"),
-            (["perl", "-ne", "print if m/x/SECRET"], "perl -n (+1 arg)"),
-            (["ruby", "-ne", "SECRET"], "ruby -n (+1 arg)"),
-            (["python3", "-c", "-u", "x/SECRET"], "python3 -c (+2 args)"),  # python's code is "-u"
-            (["python3", "-m", "-u", "pytest"], "python3 -m -u pytest"),
-            (["python3", "-uc", "x/SECRET"], "python3 -uc (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = gate.summarize(argv, argv[0])
-                self.assertEqual(summary, expected)
-                self.assertNotIn("SECRET", summary)
-                self.assertNotIn("TOKEN", summary)
-
-    def test_a_long_option_or_double_dash_before_the_code_does_not_unhide_it(self):
-        cases = [
-            (["bash", "-c", "--norc=1", "curl https://h/api/TOKEN123"], "bash -c --norc (+1 arg)"),
-            (["bash", "-c", "--", "x/SECRETZ"], "bash -c (+1 arg)"),
-            (["bash", "-c", "-Z", "v", "curl https://h/api/TOKEN123"], "bash -c -Z (+2 args)"),
-            (["perl", "-e", "--x=y", "SECRETX"], "perl -e (+2 args)"),
-            (["python3", "-c", "--x=1", "a/SECRETY"], "python3 -c (+2 args)"),
-            (["node", "-e", "--", "a/SECRETN"], "node -e (+2 args)"),
-            (["ruby", "-e", "-x", "a/SECRETR"], "ruby -e (+2 args)"),
-            (["node", "--eval", "--x", "a/SECRETE"], "node --eval (+2 args)"),
-            (["python3", "-m", "--", "a/SECRETM"], "python3 -m (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = gate.summarize(argv, argv[0])
-                self.assertNotIn("SECRET", summary)
-                self.assertNotIn("TOKEN", summary)
-                self.assertEqual(summary, expected)
-
-    def test_a_shell_reading_its_script_from_stdin_names_no_argument(self):
-        """`sh -s` takes its script from stdin, so every argument after it, even past `--`, is the script's."""
-        cases = [
-            (["bash", "-s", "--", "SECRETARG"], "bash -s (+1 arg)"),
-            (["zsh", "-s", "--", "SECRETARG"], "zsh -s (+1 arg)"),
-            (["sh", "-s", "--", "--token", "SECRETX"], "sh -s (+2 args)"),
-            (["bash", "-xs", "SECRETARG"], "bash -xs (+1 arg)"),
-            (["dash", "-s", "SECRETARG"], "dash -s (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = gate.summarize(argv, argv[0])
-                self.assertNotIn("SECRET", summary)
-                self.assertNotIn("token", summary)
-                self.assertEqual(summary, expected)
-
-    def test_a_shell_string_names_nothing_unless_its_first_word_is_plain(self):
-        hidden = [
-            "DIR=~/clients/ACMECORP make",
-            "API=https://h/v1?next=/SECRETPATH run",
-            "A=1;B=tok/SECRETTAIL cmd",
-            ">/var/tmp/SECRETFILE prog",
-            "2>/x/SECRETLOG prog",
-            "K+=/x/SECRETV prog",
-            "arr[0]=/x/SECRETV prog",
-            "~/ACMECORP/bin/tool",
-            "a?b/SECRETQ x",
-        ]
-        for code in hidden:
-            for argv in (["sh", "-c", code], ["bash", "-lc", code]):
-                with self.subTest(argv=argv):
-                    summary = gate.summarize(argv, argv[0])
-                    self.assertNotIn("SECRET", summary)
-                    self.assertNotIn("ACMECORP", summary)
-                    self.assertEqual(summary, f"{argv[0]} {argv[1]} (+1 arg)")
-        self.assertEqual(gate.summarize(["sh", "-c", "A=/x/y ./bin/make-it all"], "sh"), "sh -c make-it (+1 arg)")
-
-    def test_a_runner_names_at_most_one_verb_and_its_target(self):
-        cases = [
-            (["npm", "run", "task", "SECRETARG"], "npm run task (+1 arg)"),
-            (["pnpm", "exec", "task", "SECRETX"], "pnpm exec task (+1 arg)"),
-            (["uv", "run", "run", "SECRETX"], "uv run run (+1 arg)"),
-            (["yarn", "run", "exec", "x", "SECRETX"], "yarn run exec (+2 args)"),
-            (["bun", "x", "run", "SECRETX"], "bun x run (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = gate.summarize(argv, argv[0])
-                self.assertNotIn("SECRET", summary)
-                self.assertEqual(summary, expected)
-
-    def test_after_the_script_a_short_option_shows_only_its_first_letter(self):
-        cases = [
-            (["bash", "deploy.sh", "-p" + PW], "bash deploy.sh -p"),
-            (["bash", "sign.sh", "-kbeef1234cafe"], "bash sign.sh -k"),
-            (["python3", "tool.py", "-sSECRET"], "python3 tool.py -s"),
-            (["python3", "-c", "pass", "-sSECRET"], "python3 -c -s (+1 arg)"),
-            (["bash", "-" + "e" * 3000], "bash -eeee"),
-            (["bash", "-euxo", "pipefail", "x.sh"], "bash -euxo (+2 args)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=" ".join(argv)[:40]):
-                self.assertEqual(gate.summarize(argv, argv[0]), expected)
+        self.assertEqual(gate.summarize([], "node"), "[node]")
+        self.assertEqual(gate.summarize([], "kworker/0:1"), "[other]")
 
     def test_a_runs_own_command_is_summarized_by_its_words(self):
         for command, expected in self.RUNS:
             with self.subTest(command=command):
                 self.assertEqual(gate.command_summary(command), expected)
 
-    def test_no_argument_value_reaches_a_summary(self):
-        for name, secret in FAKE.items():
-            for argv in self.forms(secret):
-                with self.subTest(name=name, argv=argv):
-                    self.assertNotIn(secret[:6], gate.summarize(argv, argv[0][:15]))
-                    self.assertNotIn(secret[:6], gate.command_summary(argv))
+    def test_every_summary_is_made_of_listed_words_and_a_count(self):
+        corpus = [argv for secret in FAKE.values() for argv in self.forms(secret)] + [[case] for case in ADVERSARIAL]
+        pick = random.Random(35)
+        alphabet = [*FAKE.values(), *sorted(gate.PROGRAMS)[:12], *sorted(gate.VERBS)[:12], "-", "--", "-c", "a b",
+                    "K=v", "x/y.py", "/a/npm", "npm\u00a0" + PW, "", "\u00e9", "\t", "\n", "\u2003", "SECRETZ"]
+        corpus += [[pick.choice(alphabet) for _ in range(pick.randint(1, 12))] for _ in range(3000)]
+        corpus += [["".join(pick.choice(alphabet) for _ in range(pick.randint(1, 6)))] for _ in range(1000)]
+        for argv in corpus:
+            for summary in (gate.summarize(argv, argv[0][:15]), gate.command_summary(argv), gate.summarize([], argv[0])):
+                with self.subTest(argv=argv, summary=summary):
+                    self.assertTrue(only_listed_words(summary))
+                    self.assertNotIn("SECRET", summary)
+                    for secret in FAKE.values():
+                        self.assertNotIn(secret[:6], summary)
 
     def test_summaries_are_linear_on_long_arguments(self):
         shapes = {"dotted": "a." * 65536, "dashes": "-" * 131072, "options": "-a " * 43690, "quotes": "'" * 131072,
@@ -345,7 +232,7 @@ class CommandSummaryTest(unittest.TestCase):
 
     @unittest.skipUnless(WATCH.is_file(), "deploy/runaway-watch.py is not in this checkout")
     def test_the_gate_and_runaway_watch_summarize_alike(self):
-        self.assertEqual(summarize_source(GATE), summarize_source(WATCH, leave_out=WATCH_ONLY))
+        self.assertEqual(summarize_source(GATE), summarize_source(WATCH))
         spec = importlib.util.spec_from_file_location("runaway_watch_copy", WATCH)
         watch = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(watch)
@@ -353,7 +240,7 @@ class CommandSummaryTest(unittest.TestCase):
                                                                     for argv in self.forms(secret)]
         pick = random.Random(35)
         alphabet = ["-", "--", "-c", "-m", "-e", "-pX", "--a=b", "x/y.py", "run", "exec", "sh", "bash", "python3",
-                    "node", "npm", "uv", "a b", "K=v", "--eval", "-lc", "", "é"]
+                    "node", "npm", "uv", "a b", "K=v", "--eval", "-lc", "", "\u00e9", "\u00a0"]
         table += [[pick.choice(alphabet) for _ in range(pick.randint(1, 12))] for _ in range(2000)]
         for argv in table:
             with self.subTest(argv=argv):
@@ -610,10 +497,33 @@ class GateProcessTest(unittest.TestCase):
         path.write_text(json.dumps(command))
         return path
 
-    def job_run(self, path, *options):
+    def job_run(self, path, *options, **popen):
         return subprocess.Popen([sys.executable, str(GATE), "run", *options, "--pool", "job", "--name", "render",
                                  "--command-file", str(path)], env=self.env, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+                                stderr=subprocess.DEVNULL, **popen)
+
+    @staticmethod
+    def held(path):
+        """Whether a run holds the command file's flock."""
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def await_held(self, path):
+        deadline = time.time() + 20
+        while not self.held(path):
+            self.assertLess(time.time(), deadline, "the run never held its command file")
+            time.sleep(0.05)
+
+    @staticmethod
+    def age(path, seconds=120):
+        old = time.time() - seconds
+        os.utime(path, (old, old))
 
     def job_holder(self):
         holder = subprocess.Popen([sys.executable, str(GATE), "run", "--pool", "job", "--name", "holder", "--",
@@ -622,9 +532,9 @@ class GateProcessTest(unittest.TestCase):
         self.await_status("holder")
         return holder
 
-    def test_a_job_run_stopped_by_term_or_hup_leaves_no_command_file(self):
+    def test_a_job_run_stopped_by_term_hup_or_quit_leaves_no_command_file(self):
         holder = self.job_holder()
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest("queued", signal=signum):
                 path = self.job_file(["echo", "ran"])
                 waiter = self.job_run(path, "--wait")
@@ -641,7 +551,7 @@ class GateProcessTest(unittest.TestCase):
         running.wait(timeout=30)
         self.assertEqual((running.returncode, path.exists()), (128 + signal.SIGTERM, False))
 
-    def test_a_killed_job_runs_command_file_is_removed_when_its_lease_is_reclaimed(self):
+    def test_a_killed_job_runs_command_file_is_swept_once_no_run_holds_it(self):
         holder = self.job_holder()
         path = self.job_file(["echo", "ran"])
         waiter = self.job_run(path, "--wait")
@@ -649,6 +559,9 @@ class GateProcessTest(unittest.TestCase):
         waiter.kill()
         waiter.wait()
         self.assertNotIn("wait:job", self.gate("status").stdout)
+        self.assertTrue(path.exists())  # under a minute old: it may still be awaiting its run
+        self.age(path)
+        self.gate("status")
         self.assertFalse(path.exists())
         holder.kill()
         holder.wait()
@@ -657,8 +570,52 @@ class GateProcessTest(unittest.TestCase):
         self.await_status("render")
         running.kill()
         running.wait()
+        self.age(path)
         self.assertNotIn("render", self.gate("status").stdout)
         self.assertFalse(path.exists())
+
+    def test_with_the_gate_off_a_killed_job_runs_file_is_swept_and_a_live_ones_never(self):
+        self.assertEqual(self.gate("off", "testing").returncode, 0)
+        path = self.job_file(["sleep", "30"])
+        running = self.job_run(path, start_new_session=True)
+        def stop_group():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(running.pid, signal.SIGKILL)
+            running.wait()
+        self.addCleanup(stop_group)
+        self.await_held(path)
+        self.age(path)
+        self.gate("status")
+        self.assertTrue(path.exists())
+        running.kill()  # SIGKILL: no cleanup runs, and no lease was ever written
+        running.wait()
+        self.gate("status")
+        self.assertFalse(path.exists())
+
+    def test_a_command_file_awaiting_its_run_is_kept_for_a_minute(self):
+        path = self.job_file(["echo", "ran"])
+        self.gate("status")
+        self.assertTrue(path.exists())
+        self.age(path, 50)
+        self.gate("status")
+        self.assertTrue(path.exists())
+        self.age(path, 70)
+        self.gate("status")
+        self.assertFalse(path.exists())
+
+    def test_a_job_run_under_nohup_keeps_ignoring_hup(self):
+        holder = self.job_holder()
+        path = self.job_file(["echo", "ran"])
+        waiter = self.job_run(path, "--wait", preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.await_status("wait:job")
+        waiter.send_signal(signal.SIGHUP)
+        time.sleep(1)
+        self.assertIsNone(waiter.poll())
+        waiter.send_signal(signal.SIGTERM)
+        waiter.wait(timeout=30)
+        self.assertEqual((waiter.returncode, path.exists()), (128 + signal.SIGTERM, False))
+        holder.kill()
+        holder.wait()
 
     def test_crashed_holder_lease_is_reclaimed(self):
         holder = self.hold_slot()
@@ -737,7 +694,7 @@ class GateProcessTest(unittest.TestCase):
         [marker] = state.glob("wait-*.json")
         shown = [self.gate("status").stdout, self.gate("status", "--json").stdout, marker.read_text(),
                  *(path.read_text() for path in state.glob("heavy-*.json"))]
-        self.assertIn("sh -c echo (+1 arg)", shown[0])
+        self.assertIn("sh (+2 args)", shown[0])
         self.assertEqual([text for text in shown if PW in text], [])
         # An older gate reads lease["command"]; it finds the summary there, never the command.
         records = [json.loads(text) for text in shown[2:]]
@@ -747,6 +704,30 @@ class GateProcessTest(unittest.TestCase):
         holder.wait()
         self.assertEqual(waiter.returncode, 0, err)
         self.assertEqual(out.read_text(), f"deploy --token {PW}\n")
+
+    def test_a_one_string_command_names_no_word_of_its_own_in_a_lease_or_status(self):
+        holder = self.hold_slot()
+        waiters = [subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--name", f"w{i}", case],
+                                    env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   for i, case in enumerate(ADVERSARIAL)]
+        try:
+            state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+            deadline = time.time() + 30
+            while len(list(state.glob("wait-*.json"))) < len(ADVERSARIAL):
+                self.assertLess(time.time(), deadline, "the waiters never queued")
+                time.sleep(0.1)
+            status, as_json = self.gate("status").stdout, self.gate("status", "--json").stdout
+            files = [path.read_text() for path in state.glob("*.json")]
+            for text in (status, as_json, *files):
+                self.assertNotIn("SECRET", text)
+            summaries = {lease["name"]: lease["summary"] for lease in json.loads(as_json)["leases"]}
+            self.assertEqual([summaries[f"w{i}"] for i in range(len(ADVERSARIAL))],
+                             ["other (+2 args)", "other (+4 args)", "other (+2 args)", *["other (+1 arg)"] * 5,
+                              "other (+2 args)", "sh (+3 args)", "other test", "other"])
+        finally:
+            for process in (*waiters, holder):
+                process.kill()
+                process.wait()
 
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
@@ -1233,6 +1214,18 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("start the job again with gate job", str(stopped.exception.code))
         self.assertFalse(path.exists())
 
+    def test_a_command_file_that_cannot_be_removed_never_changes_the_exit_code(self):
+        path = self.command_file(["sh", "-c", "exit 4"])
+        real = Path.unlink
+
+        def refuse(self, *args, **kwargs):
+            if self.suffix == ".cmd":
+                raise PermissionError(13, "denied")
+            return real(self, *args, **kwargs)
+
+        with mock.patch.object(gate.shutil, "which", return_value=None), mock.patch.object(Path, "unlink", refuse):
+            self.assertEqual(self.run_gate([], command_file=str(path), pool="job", name="render"), 4)
+
     def test_a_job_run_with_the_gate_off_keeps_its_command_out_of_its_own_argv(self):
         gate.OFF.write_text("testing\n")
         path = self.command_file(["sh", "-c", "exit 6"])
@@ -1526,9 +1519,9 @@ class MemoryTest(unittest.TestCase):
         command = ["sh", "-c", "exit 3", "curl", "-u", "admin:" + PW, TELEGRAM_URL]
         with mock.patch.object(gate, "low_priority", launch_in_scope), contextlib.redirect_stderr(err):
             self.assertEqual(self.run_gate(command, name="app"), 3)
-        self.assertEqual(err.getvalue().strip(), "gate: a process in sh -c exit -u (+4 args) was killed for memory (peak 1G).")
+        self.assertEqual(err.getvalue().strip(), "gate: a process in sh (+6 args) was killed for memory (peak 1G).")
         [entry] = self.log_entries()
-        self.assertEqual((entry["summary"], "command" in entry), ("sh -c exit -u (+4 args)", False))
+        self.assertEqual((entry["summary"], "command" in entry), ("sh (+6 args)", False))
         logged = (self.state / "memory.jsonl").read_text()
         written_by_an_older_gate = {"cwd": "/w/app", "command": "deploy --token " + FAKE["github"], "peak_bytes": GiB}
         with (self.state / "memory.jsonl").open("a") as stream:
@@ -1551,13 +1544,13 @@ class MemoryTest(unittest.TestCase):
                 action(argparse.Namespace(**options))
             shown.append(out.getvalue())
         refused, status, as_json, report = shown[2:]
-        for expected in ("redis-cli -a (+2 args)", "node app.js --token (+1 arg)", "terminal t7a", "[zip]"):
+        for expected in ("other (+3 args)", "node (+3 args)", "terminal t7a", "[other]"):
             self.assertIn(expected, refused)
-        self.assertIn("redis-cli -a (+2 args)", status)
+        self.assertIn("other (+3 args)", status)
         self.assertEqual([{key: lease.get(key) for key in ("summary", "command")} for lease in json.loads(as_json)["leases"]],
-                         [{"summary": "redis-cli -a (+2 args)", "command": None}])
-        self.assertIn("sh -c exit -u (+4 args)", report)
-        self.assertIn("deploy --token (+1 arg)", report)
+                         [{"summary": "other (+3 args)", "command": None}])
+        self.assertIn("sh (+6 args)", report)
+        self.assertIn("other (+2 args)", report)
         for secret in (PW, FAKE["telegram"], FAKE["github"]):
             self.assertEqual([text for text in shown if secret in text], [], secret)
 
@@ -1568,27 +1561,27 @@ class MemoryTest(unittest.TestCase):
         for pid, comm in enumerate(comms, 706):
             self.fake_proc(pid, [], comm)
         with mock.patch.object(gate, "PROC", self.root / "proc"):
-            self.assertEqual(gate.process_summary(703), "node x.js (+5 args)")
-            self.assertEqual(gate.process_summary(704, "[kswapd0]"), "[kswapd0]")
-            self.assertEqual([gate.process_summary(pid) for pid in range(706, 706 + len(comms))], ["[?]"] * len(comms))
-            self.assertEqual(gate.process_summary(705, "redis-cli"), "[redis-cli]")  # /proc unreadable: ps comm
+            self.assertEqual(gate.process_summary(703), "node (+6 args)")
+            self.assertEqual(gate.process_summary(704, "kswapd0"), "[other]")
+            self.assertEqual([gate.process_summary(pid) for pid in range(706, 706 + len(comms))],
+                             ["[other]"] * len(comms))
+            self.assertEqual(gate.process_summary(705, "node"), "[node]")  # /proc unreadable: ps ucomm
         with mock.patch.object(gate, "LINUX", False):
-            self.assertEqual(gate.process_summary(703, "/usr/bin/zip"), "[zip]")
+            self.assertEqual(gate.process_summary(703, "node"), "[node]")
 
-    def test_on_a_mac_the_busiest_processes_are_named_by_their_executable_alone(self):
-        """macOS ps joins the arguments with spaces, so its words are not the argv; a path with a space would be
-        split mid-path. Only the executable's last path component is shown."""
+    def test_on_a_mac_the_busiest_processes_are_named_by_their_kernel_name_alone(self):
+        """macOS ps's comm is the process title, which a process can set to its arguments; ucomm is the kernel's
+        short name. macOS pads the columns, and a name can hold a space."""
         def ps(argv, **_kwargs):
-            tool = "/Users/me/ACMECORP files/bin/tool"
-            app = "/Applications/Big App.app/Contents/MacOS/Big App"
-            if "args=" in argv[-1]:
-                tool, app = tool + " --client ACMECORP", app + " --type=renderer"
-            return f"  702 95.0 {tool}\n  703 60.0 {app}\n  704 1.0 idle\n"
+            if "ucomm=" not in argv[-1]:
+                return ("  702  95.0 npm run build /Users/x/clients/SECRETCLIENT\n"
+                        "  703  60.0 /Applications/Big App.app/Contents/MacOS/SECRETAPP --type=renderer\n")
+            return "  702  95.0 npm             \n  703  60,0 Big App         \n  704   1.0 idle    \n  bad line\n\n"
 
         with mock.patch.object(gate, "LINUX", False), mock.patch.object(gate.subprocess, "check_output", ps):
             lines = gate.busiest()
-        self.assertEqual([line.split()[-1] for line in lines], ["[tool]", "[?]"])
-        self.assertEqual([line for line in lines if "ACME" in line or "App" in line], [])
+        self.assertEqual([(line.split()[2], line.split()[-1]) for line in lines], [("702", "[npm]"), ("703", "[other]")])
+        self.assertEqual([line for line in lines if "SECRET" in line], [])
 
     def test_the_run_log_is_readable_only_by_its_owner(self):
         log = self.state / "memory.jsonl"
