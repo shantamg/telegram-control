@@ -2987,8 +2987,8 @@ process name, and only if that is in `PROGRAMS`, else `[other]`. It does
 not use `comm`: on macOS that is the process title, which a process can
 set to its arguments (`npm run build /Users/x/clients/NAME`). macOS pads
 `ps` columns, so each row is split on whitespace and stripped, and a row
-that does not parse is skipped. The wrapper's "cannot start" message names
-the summary and the error, not the path. A `gate run` whose program is
+that does not parse is skipped. The in-scope wrapper reports a start
+failure the same way as below. A `gate run` whose program is
 missing prints `gate: program not found` and exits 127, and one whose
 program cannot be executed prints `gate: program cannot be run` and exits
 126, as a shell does; neither names the path, with the gate off or on, and

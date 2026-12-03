@@ -1267,8 +1267,7 @@ def inscope(args: argparse.Namespace) -> int:
         child = subprocess.Popen(command, preexec_fn=lambda: child_setup(mask))
         forward_signals(child)
     except OSError as exc:
-        print(f"gate: cannot start {summarize(command, '')}: {exc.strerror}", file=sys.stderr)
-        return 126 if isinstance(exc, PermissionError) else 127
+        return not_started(exc)
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     code = child.wait()
