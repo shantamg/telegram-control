@@ -253,6 +253,57 @@ class CommandSummaryTest(unittest.TestCase):
                 self.assertNotIn("TOKEN", summary)
                 self.assertEqual(summary, expected)
 
+    def test_a_shell_reading_its_script_from_stdin_names_no_argument(self):
+        """`sh -s` takes its script from stdin, so every argument after it, even past `--`, is the script's."""
+        cases = [
+            (["bash", "-s", "--", "SECRETARG"], "bash -s (+1 arg)"),
+            (["zsh", "-s", "--", "SECRETARG"], "zsh -s (+1 arg)"),
+            (["sh", "-s", "--", "--token", "SECRETX"], "sh -s (+2 args)"),
+            (["bash", "-xs", "SECRETARG"], "bash -xs (+1 arg)"),
+            (["dash", "-s", "SECRETARG"], "dash -s (+1 arg)"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                summary = gate.summarize(argv, argv[0])
+                self.assertNotIn("SECRET", summary)
+                self.assertNotIn("token", summary)
+                self.assertEqual(summary, expected)
+
+    def test_a_shell_string_names_nothing_unless_its_first_word_is_plain(self):
+        hidden = [
+            "DIR=~/clients/ACMECORP make",
+            "API=https://h/v1?next=/SECRETPATH run",
+            "A=1;B=tok/SECRETTAIL cmd",
+            ">/var/tmp/SECRETFILE prog",
+            "2>/x/SECRETLOG prog",
+            "K+=/x/SECRETV prog",
+            "arr[0]=/x/SECRETV prog",
+            "~/ACMECORP/bin/tool",
+            "a?b/SECRETQ x",
+        ]
+        for code in hidden:
+            for argv in (["sh", "-c", code], ["bash", "-lc", code]):
+                with self.subTest(argv=argv):
+                    summary = gate.summarize(argv, argv[0])
+                    self.assertNotIn("SECRET", summary)
+                    self.assertNotIn("ACMECORP", summary)
+                    self.assertEqual(summary, f"{argv[0]} {argv[1]} (+1 arg)")
+        self.assertEqual(gate.summarize(["sh", "-c", "A=/x/y ./bin/make-it all"], "sh"), "sh -c make-it (+1 arg)")
+
+    def test_a_runner_names_at_most_one_verb_and_its_target(self):
+        cases = [
+            (["npm", "run", "task", "SECRETARG"], "npm run task (+1 arg)"),
+            (["pnpm", "exec", "task", "SECRETX"], "pnpm exec task (+1 arg)"),
+            (["uv", "run", "run", "SECRETX"], "uv run run (+1 arg)"),
+            (["yarn", "run", "exec", "x", "SECRETX"], "yarn run exec (+2 args)"),
+            (["bun", "x", "run", "SECRETX"], "bun x run (+1 arg)"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                summary = gate.summarize(argv, argv[0])
+                self.assertNotIn("SECRET", summary)
+                self.assertEqual(summary, expected)
+
     def test_after_the_script_a_short_option_shows_only_its_first_letter(self):
         cases = [
             (["bash", "deploy.sh", "-p" + PW], "bash deploy.sh -p"),
@@ -553,6 +604,62 @@ class GateProcessTest(unittest.TestCase):
         self.assertIn("updated while waiting", err)
         self.assertFalse(path.exists())
 
+    def job_file(self, command):
+        path = Path(self.env["XDG_STATE_HOME"]) / "resource-gate/jobs/render.abcd1234.cmd"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(command))
+        return path
+
+    def job_run(self, path, *options):
+        return subprocess.Popen([sys.executable, str(GATE), "run", *options, "--pool", "job", "--name", "render",
+                                 "--command-file", str(path)], env=self.env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+
+    def job_holder(self):
+        holder = subprocess.Popen([sys.executable, str(GATE), "run", "--pool", "job", "--name", "holder", "--",
+                                   "sleep", "30"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        self.await_status("holder")
+        return holder
+
+    def test_a_job_run_stopped_by_term_or_hup_leaves_no_command_file(self):
+        holder = self.job_holder()
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest("queued", signal=signum):
+                path = self.job_file(["echo", "ran"])
+                waiter = self.job_run(path, "--wait")
+                self.await_status("wait:job")
+                waiter.send_signal(signum)
+                waiter.wait(timeout=30)
+                self.assertEqual((waiter.returncode, path.exists()), (128 + signum, False))
+        holder.kill()
+        holder.wait()
+        path = self.job_file(["sleep", "30"])
+        running = self.job_run(path)
+        self.await_status("render")
+        running.send_signal(signal.SIGTERM)  # forwarded to the command, which ends; the run then exits
+        running.wait(timeout=30)
+        self.assertEqual((running.returncode, path.exists()), (128 + signal.SIGTERM, False))
+
+    def test_a_killed_job_runs_command_file_is_removed_when_its_lease_is_reclaimed(self):
+        holder = self.job_holder()
+        path = self.job_file(["echo", "ran"])
+        waiter = self.job_run(path, "--wait")
+        self.await_status("wait:job")
+        waiter.kill()
+        waiter.wait()
+        self.assertNotIn("wait:job", self.gate("status").stdout)
+        self.assertFalse(path.exists())
+        holder.kill()
+        holder.wait()
+        path = self.job_file(["sleep", "3"])
+        running = self.job_run(path)
+        self.await_status("render")
+        running.kill()
+        running.wait()
+        self.assertNotIn("render", self.gate("status").stdout)
+        self.assertFalse(path.exists())
+
     def test_crashed_holder_lease_is_reclaimed(self):
         holder = self.hold_slot()
         holder.kill()
@@ -632,6 +739,10 @@ class GateProcessTest(unittest.TestCase):
                  *(path.read_text() for path in state.glob("heavy-*.json"))]
         self.assertIn("sh -c echo (+1 arg)", shown[0])
         self.assertEqual([text for text in shown if PW in text], [])
+        # An older gate reads lease["command"]; it finds the summary there, never the command.
+        records = [json.loads(text) for text in shown[2:]]
+        self.assertEqual([record["command"] for record in records], [record["summary"] for record in records])
+        self.assertEqual(len(records), 2)
         _, err = waiter.communicate(timeout=60)
         holder.wait()
         self.assertEqual(waiter.returncode, 0, err)
@@ -1373,25 +1484,30 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(list((self.state / "scopes").glob("*")), [])
         self.assertEqual(list(self.state.glob("job-*.json")), [])
 
-    def test_systemd_describes_a_scope_by_terminal_and_name_not_by_its_command(self):
+    def test_systemd_describes_a_scope_by_its_terminal_alone(self):
+        """journald and syslog keep the description; the run or job name is free text, so it is left out, and so
+        is a terminal not shaped like an HC terminal id."""
         bindir = self.root / "bin"
         bindir.mkdir()
         (bindir / "systemd-run").write_text(FAKE_SYSTEMD_RUN)
         (bindir / "systemd-run").chmod(0o755)
-        log = self.root / "systemd-run.log"
-        env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log), "HC_TERMINAL_ID": "t5r"}
-        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.run_gate(["sh", "-c", "exit 0", "deploy --token abc123"], name="app"), 0)
-        called = log.read_text().splitlines()
-        self.assertEqual([arg for arg in called if arg.startswith("--description")],
-                         ["--description=gate run t5r app"] * 2)
+        cases = (("t5r", "gate run t5r", "gate job t5r"), ("t5r ACME secret", "gate run", "gate job"))
+        for number, (terminal, run, _) in enumerate(cases):
+            log = self.root / f"systemd-run-{number}.log"
+            env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log), "HC_TERMINAL_ID": terminal}
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.run_gate(["sh", "-c", "exit 0", "deploy --token abc123"], name="app"), 0)
+            called = log.read_text().splitlines()
+            self.assertEqual([arg for arg in called if arg.startswith("--description")], [f"--description={run}"] * 2)
         calls = self.fake_systemd()
-        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t5r"}), \
-                mock.patch.object(gate, "held_by_ancestor", return_value=False), \
-                contextlib.redirect_stdout(io.StringIO()):
-            gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", "k1"], mem=None))
-        [service] = calls
-        self.assertIn("--description=gate job t5r render", service[:service.index("--")])
+        for terminal, _, job in cases:
+            with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", "k1"], mem=None))
+            service = calls.pop()
+            self.assertEqual([arg for arg in service[:service.index("--")] if arg.startswith("--description")],
+                             [f"--description={job}"])
 
     def fake_proc(self, pid, argv, comm, environ=b""):
         directory = self.root / "proc" / str(pid)
@@ -1423,8 +1539,7 @@ class MemoryTest(unittest.TestCase):
             "pool": "heavy", "slot": 1, "pid": holder.pid, "terminal": "t5r", "name": "old", "cwd": "/w/app",
             "command": "redis-cli -a " + PW + " ping", "started": time.time()})
         self.fake_proc(701, ["node", "app.js", "--token", FAKE["github"]], "node", b"HC_TERMINAL_ID=t7a\0")
-        ps = (f"{holder.pid} 0.5 sleep 30\n  701 95.0 node app.js --token {FAKE['github']}\n"
-              f"  702 50.0 zip -P {PW} out.zip f\n")
+        ps = f"{holder.pid} 0.5 sleep\n  701 95.0 node\n  702 50.0 zip\n"
         with mock.patch.object(gate.subprocess, "check_output", return_value=ps), \
                 mock.patch.object(gate, "PROC", self.root / "proc"):
             shown = [err.getvalue(), logged,
@@ -1436,7 +1551,7 @@ class MemoryTest(unittest.TestCase):
                 action(argparse.Namespace(**options))
             shown.append(out.getvalue())
         refused, status, as_json, report = shown[2:]
-        for expected in ("redis-cli -a (+2 args)", "node app.js --token (+1 arg)", "terminal t7a", "zip -P (+3 args)"):
+        for expected in ("redis-cli -a (+2 args)", "node app.js --token (+1 arg)", "terminal t7a", "[zip]"):
             self.assertIn(expected, refused)
         self.assertIn("redis-cli -a (+2 args)", status)
         self.assertEqual([{key: lease.get(key) for key in ("summary", "command")} for lease in json.loads(as_json)["leases"]],
@@ -1456,9 +1571,24 @@ class MemoryTest(unittest.TestCase):
             self.assertEqual(gate.process_summary(703), "node x.js (+5 args)")
             self.assertEqual(gate.process_summary(704, "[kswapd0]"), "[kswapd0]")
             self.assertEqual([gate.process_summary(pid) for pid in range(706, 706 + len(comms))], ["[?]"] * len(comms))
-            self.assertEqual(gate.process_summary(705, "redis-cli -a " + PW + " ping"), "redis-cli -a (+2 args)")
+            self.assertEqual(gate.process_summary(705, "redis-cli"), "[redis-cli]")  # /proc unreadable: ps comm
         with mock.patch.object(gate, "LINUX", False):
-            self.assertEqual(gate.process_summary(703, "zip -P " + PW + " out.zip f"), "zip -P (+3 args)")
+            self.assertEqual(gate.process_summary(703, "/usr/bin/zip"), "[zip]")
+
+    def test_on_a_mac_the_busiest_processes_are_named_by_their_executable_alone(self):
+        """macOS ps joins the arguments with spaces, so its words are not the argv; a path with a space would be
+        split mid-path. Only the executable's last path component is shown."""
+        def ps(argv, **_kwargs):
+            tool = "/Users/me/ACMECORP files/bin/tool"
+            app = "/Applications/Big App.app/Contents/MacOS/Big App"
+            if "args=" in argv[-1]:
+                tool, app = tool + " --client ACMECORP", app + " --type=renderer"
+            return f"  702 95.0 {tool}\n  703 60.0 {app}\n  704 1.0 idle\n"
+
+        with mock.patch.object(gate, "LINUX", False), mock.patch.object(gate.subprocess, "check_output", ps):
+            lines = gate.busiest()
+        self.assertEqual([line.split()[-1] for line in lines], ["[tool]", "[?]"])
+        self.assertEqual([line for line in lines if "ACME" in line or "App" in line], [])
 
     def test_the_run_log_is_readable_only_by_its_owner(self):
         log = self.state / "memory.jsonl"
@@ -1467,6 +1597,48 @@ class MemoryTest(unittest.TestCase):
         log.chmod(0o644)
         gate.log_peak({"summary": "npm test"})
         self.assertEqual((stat.S_IMODE(log.stat().st_mode), len(self.log_entries())), (0o600, 2))
+
+    def test_a_run_refuses_a_command_file_gate_job_did_not_write_and_keeps_it(self):
+        ran = self.root / "ran"
+        command = json.dumps(["sh", "-c", f"touch {ran}"])
+        jobs = self.state / "jobs"
+        jobs.mkdir(parents=True)
+        outside = self.root / "notes.cmd"
+        beside = self.state / "render.abcd1234.cmd"
+        linked = jobs / "render.abcd1234.cmd"
+        unshaped = jobs / "notes.txt"
+        for path in (outside, beside, unshaped):
+            path.write_text(command)
+        linked.symlink_to(outside)
+        for given in (outside, jobs / ".." / beside.name, linked, unshaped):
+            with self.subTest(path=given), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.run_gate([], command_file=str(given), pool="job")
+        self.assertEqual([path.exists() for path in (outside, beside, linked, unshaped)], [True] * 4)
+        self.assertFalse(ran.exists())
+
+    def test_install_makes_the_state_directories_private(self):
+        """A host set up by an older gate has 0755 directories; install tightens them."""
+        for path in (self.state, self.state / "jobs", self.state / "scopes"):
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o755)
+        home = self.root / "home"
+        with mock.patch.multiple(gate, INSTALLED=home / "gate.py", LINK=home / "bin/gate", HOOK=home / "hook",
+                                 UNDO=home / "undo.md", install_slices=lambda: [], config_dirs=lambda: ([], [])), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.install(argparse.Namespace()), 0)
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (self.state, self.state / "jobs", self.state / "scopes")],
+                         [0o700] * 3)
+
+    def test_a_jobs_log_is_readable_only_by_its_owner(self):
+        log = self.state / "jobs" / "render.log"
+        for _ in range(2):
+            with mock.patch.object(gate.shutil, "which", return_value=None), \
+                    mock.patch.object(gate.subprocess, "Popen", return_value=mock.Mock(pid=4321)), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.job(argparse.Namespace(name="render", command=["--", "true"], mem=None)), 0)
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+            log.chmod(0o644)  # one created by an older gate
 
     def test_new_state_directories_are_private(self):
         gate.write_json(self.state / "scopes" / "1.json", {})

@@ -2850,9 +2850,12 @@ command was stored as typed in `memory.jsonl`, lease files and wait markers,
 and shown by `gate status`.
 
 Every systemd-run the gate starts now passes a fixed description: `gate run
-<terminal> <name>` for a run's scope (and its probe), `gate job <terminal>
-<name>` for a `gate job` service; the terminal is left out when
-`HC_TERMINAL_ID` is unset. systemd keeps its generated unit name. Not checked
+<terminal>` for a run's scope (and its probe), `gate job <terminal>` for a
+`gate job` service. The terminal is `HC_TERMINAL_ID` only when it is shaped
+like a terminal id (`[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,63}`), else left out.
+The run or job name is free text, so it is not in the description either.
+systemd keeps its generated unit name, and a job's unit stays
+`gate-job-<name>`. Not checked
 on a Linux host yet: whether any other journal line carries the argv. A
 `gate run` scope inherits the caller's terminal and writes nothing to the
 journal.
@@ -2869,7 +2872,16 @@ now writes the command as a JSON list to a new 0600 file,
 0700 `jobs/`), and the unit runs `resource-gate.py run --wait --pool job
 --name <name> [--mem N] --command-file <path>`. The inner run reads the
 file and deletes it when the run ends, whatever its outcome (also when it
-is refused, times out waiting, or the file is unreadable). A waiter that
+is refused, times out waiting, or the file is unreadable). SIGTERM or
+SIGHUP while it waits ends it through the same cleanup (exit 128+N); while
+the command runs they are forwarded to it, as before, and the file is
+deleted when the run then exits. The path is also stored in the lease and
+wait marker (`command_file`, never shown by `gate status`), so when the run
+was killed outright the next reclaim of its lease deletes the file. `gate
+run --command-file` refuses any path that is not a regular file
+`<state>/jobs/<name>.<random>.cmd` after resolving it (a symlink is
+refused), and refuses it without deleting it; a reclaim deletes only a
+path that passes the same check. A waiter that
 re-executes after a gate update keeps the file, because `exec` skips the
 cleanup and the new process reads the same path from `sys.argv`. When the
 gate is off, the inner run starts the command as a child instead of
@@ -2887,15 +2899,19 @@ transient with no `Restart=`, so systemd never restarts a job on its own;
 `systemctl --user restart gate-job-<name>` while it runs now fails, since
 the stopped inner run deletes the file, with "no command in <path>; start
 the job again with gate job". A `.cmd` file stays behind only if the inner
-run dies without unwinding (SIGKILL, the host losing power); it is
-readable only by the owner and safe to delete.
+run dies without unwinding (SIGKILL, the host losing power) and no gate has
+reclaimed its lease since; it is readable only by the owner and safe to
+delete.
 
 `memory.jsonl` is opened with mode 0600, and a file wider than that (one an
 older gate created) is narrowed with `fchmod` on the next write; a failed
 `chmod` is ignored so the record is still written. Lease files, wait markers
 and scope sidecars were already 0600 (`mkstemp`). State directories the gate
 creates (the state directory itself, `scopes/`, `jobs/`) are now 0700;
-existing directories keep their mode.
+existing directories keep their mode until `gate install`, which sets the
+state directory and every directory in it to 0700. A job's log
+(`jobs/<name>.log`, macOS and hosts without systemd-run) is created 0600
+and narrowed to 0600 when an older one is reopened.
 
 The gate stores and shows a command only as a summary, never with an
 argument's value. Pattern redaction came first and kept missing shapes: an
@@ -2917,7 +2933,7 @@ table, the leak shapes and 2000 seeded random argvs; it skips when the
 file is absent. The source must match byte for byte except for the
 watcher's `INTERPRETERS`, `last_part` and `gate_scope`, which the gate does
 not use and leaves out (`WATCH_ONLY` in the test). The copy is taken from
-the watcher at 7edbb6d. 08edff6 closed the leaks a review found: a shell
+the watcher at 7b202c0. 08edff6 closed the leaks a review found: a shell
 string names its program only after plain `NAME=[A-Za-z0-9_.,:/@%+-]*`
 assignments and nothing at a word with a
 quote, `$`, backtick or backslash; a cluster of flags alone between `-c`
@@ -2933,7 +2949,11 @@ unknown short option, and then hides it whole (`bash -c --norc=1 CODE` is
 `bash -c --norc (+1 arg)`, `bash -c -- CODE` is `bash -c (+1 arg)`), and
 for python, node, ruby and perl takes the argument after a code option as
 the code even when it starts with a dash (`python3 -c -u CODE` is
-`python3 -c (+2 args)`).
+`python3 -c (+2 args)`). 7b202c0 names no argument after a shell's `-s`
+(in any cluster, even past `--`), names a `-c` string's first word only when
+it is letters, digits and `_.+/-` alone (a redirection, `;`, `~`, `?` or an
+`=` outside a plain assignment names nothing), and lets a runner hop one
+verb only (`npm run task ARG` is `npm run task (+1 arg)`).
 
 The gate's own command is summarized from its words: a one-string shell
 command (the common case, `gate run 'npm test'`) is split with `shlex` from
@@ -2941,7 +2961,9 @@ its first 4 KB, and leading `VAR=value` assignments are left out, so `gate
 run 'PORT=1 pnpm run build'` is `pnpm run build`. A compound command shows
 only its first program (`cd (+4 args)` for `cd app && npm test`). The
 summary is what lease files, wait markers and `memory.jsonl` store (field
-`summary`; the field `command` is no longer written), what `gate status`
+`summary`; lease files and wait markers also write `command` as the same
+summary, so an older gate that reads `lease["command"]` after a rollback
+does not crash, and never the command itself), what `gate status`
 and `--json` (`leases[].summary`) and refusals' holder lines show, and what
 the "killed for memory" line names. Records an older gate wrote still carry
 `command` (raw, or pattern-redacted by the canary build): leases and markers
@@ -2952,10 +2974,13 @@ directory and summary, so runs that differ only in argument values (two
 test files, two `--grep` patterns) share one row; that is accepted.
 
 `busiest()` in a refusal shows each process as a summary too: on Linux its
-argv from the first 4 KB of `/proc/<pid>/cmdline` and its `comm`, else (macOS,
-or `/proc` unreadable) the first 4 KB of `ps` `args` split at spaces. A
-process with an empty command line shows as `[comm]` when `comm` is a plain
-name, else `[?]` (`comm` is settable by the process itself, so
+argv from the first 4 KB of `/proc/<pid>/cmdline` and its `comm`. Else
+(macOS, or `/proc` unreadable) it shows only `[name]` from `ps -o comm=`:
+`ps` joins the arguments with spaces, so splitting them is not the argv,
+and a path with a space came out split mid-path. On macOS `comm` is the
+executable's path and `name` its last component. A process with an empty
+command line shows as `[comm]`. Either way the name is shown only when it
+is a plain name, else `[?]` (`comm` is settable by the process itself, so
 `kworker/0:1` is `[?]`). The wrapper's "cannot start" message names the summary and
 the error, not the path.
 

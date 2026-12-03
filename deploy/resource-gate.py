@@ -22,6 +22,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -321,7 +322,8 @@ FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "
 LONG_CODE = {"--eval", "--print", "--call", "--command"}
 CLUSTER_LETTERS = 4  # of a short-option cluster that may be shown
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")  # a plain, unquoted shell assignment
-SHELL_QUOTING = re.compile(r"['\"$`\\]")
+COMMAND_WORD = re.compile(r"[A-Za-z0-9_.+/-]+")  # a shell word that can only be a program's name or path
+STDIN_SCRIPT = {"sh": "s"}  # a letter after which the script comes from stdin and every argument is the script's
 
 
 def family(program: str) -> str:
@@ -337,13 +339,12 @@ def name_of(path: str) -> str | None:
 
 
 def first_command(code: str) -> str | None:
-    """The program a shell string runs: its first word after plain VAR=value assignments. None at the first word
-    that quotes, expands or escapes anything: a quoted value can hold spaces, so the next word is still the value."""
+    """The program a shell string runs: its first word after plain VAR=value assignments, if that word is only a
+    name or path. None at any other word: a quote, expansion or escape can hide a space, so the next word may
+    still be a value, and a redirection, `;`, `~`, `?` or `=` makes the word's last part a value."""
     for word in code.split(None, 8)[:8]:
-        if SHELL_QUOTING.search(word):
-            return None
         if not ASSIGNMENT.fullmatch(word):
-            return name_of(word)
+            return name_of(word) if COMMAND_WORD.fullmatch(word) else None
     return None
 
 
@@ -355,7 +356,8 @@ def summarize(argv, comm: str) -> str:
     option shows only its first letter. A cluster that contains a code or module letter anywhere is that option.
     A pending code or module argument stays pending past flags, `--`, long options and unknown options, and after
     anything but known flags it is hidden even from a shell's first-command naming. For DASH_CODE interpreters
-    the argument after a code option is the code whatever it starts with."""
+    the argument after a code option is the code whatever it starts with. A shell's `-s` (in any cluster) names
+    nothing more. A runner names at most one verb and the argument after it."""
     program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
     kin = family(program)
     spec = LAUNCHERS.get(kin)
@@ -389,6 +391,8 @@ def summarize(argv, comm: str) -> str:
                         slots, started = 0, True
             else:
                 letters = arg[1:]
+                if any(ch in letters for ch in STDIN_SCRIPT.get(kin, "")):
+                    slots = 0
                 i, at = 0, None
                 if not started:
                     while i < len(letters) and letters[i] in flags:
@@ -428,6 +432,7 @@ def summarize(argv, comm: str) -> str:
             else:
                 hidden += 1
             slots = 1 if expect is None and named in verbs else 0
+            verbs = ()
         else:
             hidden += 1
             slots = 0
@@ -456,10 +461,11 @@ def summary_of(record: dict) -> str:
     return summary if isinstance(summary, str) else command_summary([str(record.get("command") or "")])
 
 
-def process_summary(pid: int, args: str = "") -> str:
+def process_summary(pid: int, comm: str = "") -> str:
     """Another process's command as a summary: its argv from the first 4 KB of /proc/<pid>/cmdline on Linux,
-    else (macOS, or /proc unreadable) its first 4 KB of ps `args` split at spaces."""
-    argv, comm = args[:CMDLINE_MAX_BYTES].split(), ""
+    else (macOS, or /proc unreadable) `[name]` from the ps `comm` given. ps shows the arguments joined by spaces,
+    so their words are not the argv; on macOS `comm` is the executable's path and only its last part is shown."""
+    argv = []
     if LINUX:
         try:
             with (PROC / str(pid) / "cmdline").open("rb") as stream:
@@ -470,7 +476,8 @@ def process_summary(pid: int, args: str = "") -> str:
             pass
     if argv:
         return summarize(argv, comm)
-    return f"[{comm if NAME.fullmatch(comm) else '?'}]"
+    name = comm if LINUX else comm.rpartition("/")[2]
+    return f"[{name if NAME.fullmatch(name) else '?'}]"
 
 
 # ---------------------------------------------------------------- leases
@@ -495,13 +502,16 @@ def leases() -> list[dict]:
         except (OSError, ValueError):
             continue
         if alive(lease["pid"]):
-            found.append({**{key: value for key, value in lease.items() if key != "command"},
+            found.append({**{key: value for key, value in lease.items() if key not in ("command", "command_file")},
                           "summary": summary_of(lease)})
             continue
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
                 path.unlink()
                 (STATE / "scopes" / f"{lease['pid']}.json").unlink(missing_ok=True)
+                left = job_command_file(lease.get("command_file"))
+                if left:
+                    left.unlink(missing_ok=True)  # a job run killed outright never reached its own cleanup
         except (OSError, ValueError, KeyError):
             pass
     return found
@@ -522,9 +532,11 @@ def write_json(path: Path, data: dict) -> None:
 
 
 def lease_record(pool: str, name: str, summary: str, slot: int | None = None) -> dict:
+    """A lease or wait marker. `command` repeats the summary for an older gate, which reads lease["command"]
+    (a rollback must not crash on these files); it is never the command itself."""
     return {
         "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
-        "name": name, "summary": summary, "cwd": os.getcwd(), "started": time.time(),
+        "name": name, "summary": summary, "command": summary, "cwd": os.getcwd(), "started": time.time(),
     }
 
 
@@ -646,7 +658,7 @@ def long_note(held: list[dict], cfg: dict) -> str | None:
 def busiest() -> list[str]:
     """Top CPU users as command summaries, with their Herdr terminal or systemd unit when this account can see it."""
     try:
-        out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,args="], text=True, timeout=3)
+        out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,comm="], text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []
@@ -655,7 +667,7 @@ def busiest() -> list[str]:
         if len(parts) == 3 and float(parts[1]) >= 30 and int(parts[0]) != os.getpid():
             rows.append((float(parts[1]), int(parts[0]), parts[2]))
     lines = []
-    for cpu, pid, args in sorted(rows, reverse=True)[:5]:
+    for cpu, pid, comm in sorted(rows, reverse=True)[:5]:
         owner = ""
         if LINUX:
             try:
@@ -665,7 +677,7 @@ def busiest() -> list[str]:
                 owner = f"terminal {terminal}" if terminal else unit
             except OSError:
                 owner = "another account"
-        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {process_summary(pid, args)[:70]}")
+        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {process_summary(pid, comm)[:70]}")
     return lines
 
 
@@ -978,15 +990,43 @@ def command_argv(command: list[str]) -> list[str]:
 
 def run(args: argparse.Namespace) -> int:
     if args.command_file:
-        path = Path(args.command_file)
+        path = job_command_file(args.command_file)
+        if path is None:
+            sys.exit("gate run: --command-file takes only a command file that gate job wrote")
+        # TERM or HUP while it waits must still reach the finally below; once the command runs they are forwarded.
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, exit_on_signal)
         try:
-            return gated_run(args, job_command(path), private=True)
+            return gated_run(args, job_command(path), path)
         finally:
             path.unlink(missing_ok=True)  # an exec (waiter re-exec after an update) skips this and keeps it
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("gate run: give a command")
-    return gated_run(args, command, private=False)
+    return gated_run(args, command, None)
+
+
+def exit_on_signal(number: int, _frame) -> None:
+    raise SystemExit(128 + number)
+
+
+JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}")
+COMMAND_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}\.[A-Za-z0-9_]+\.cmd")  # <job name>.<random>.cmd
+
+
+def job_command_file(text: object) -> Path | None:
+    """`text` resolved, if it names a command file as gate job writes one: a regular file (not a symlink)
+    STATE/jobs/<name>.<random>.cmd. Nothing else is read or ever deleted as one."""
+    if not isinstance(text, str) or not text:
+        return None
+    path = Path(text)
+    try:
+        if not COMMAND_FILE.fullmatch(path.name) or not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        resolved = path.resolve()
+        return resolved if resolved.parent == (STATE / "jobs").resolve() else None
+    except (OSError, RuntimeError):
+        return None
 
 
 def job_command(path: Path) -> list[str]:
@@ -1002,7 +1042,7 @@ def job_command(path: Path) -> list[str]:
 
 def run_directly(argv: list[str], private: bool) -> int:
     """Run argv without the gate. A job's command stays a child instead of replacing this process, whose argv
-    journald records with the unit's output."""
+    journald records with the unit's output, and so that the job's command file is removed after it."""
     if not private:
         os.execvp(argv[0], argv)
     child = subprocess.Popen(argv)
@@ -1010,15 +1050,18 @@ def run_directly(argv: list[str], private: bool) -> int:
     return shell_code(child.wait())
 
 
-def gated_run(args: argparse.Namespace, command: list[str], private: bool) -> int:
+def gated_run(args: argparse.Namespace, command: list[str], command_file: Path | None) -> int:
+    """`command_file` is a job's (see job): recorded in the lease, so a reclaim removes it if this process is killed."""
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
+    private = command_file is not None
     if OFF.exists() or held_by_ancestor():
         return run_directly(argv, private)
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = {**lease_record(pool, name, command_summary(command)), "mem_request": args.mem}
+    record = {**lease_record(pool, name, command_summary(command)), "mem_request": args.mem,
+              "command_file": str(command_file) if command_file else None}
     impossible = never_fits(cfg, pool, args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
@@ -1048,9 +1091,8 @@ def gated_run(args: argparse.Namespace, command: list[str], private: bool) -> in
     except OSError:
         pass
     try:
-        who = f"{record['terminal']} " if record["terminal"] else ""
         launch, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar, cfg["mem"]["swap_max"],
-                                     f"gate run {who}{name}")
+                                     description("run"))
         if limit:
             print(f"gate: memory limit {fmt_size(limit)} applied.", file=sys.stderr)
         started = time.time()
@@ -1086,6 +1128,16 @@ def forward_signals(child: subprocess.Popen) -> None:
 def shell_code(code: int) -> int:
     """A child killed by signal N reports 128+N, as a shell does."""
     return 128 - code if code < 0 else code
+
+
+TERMINAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,63}")  # an HC terminal id
+
+
+def description(kind: str) -> str:
+    """systemd's description of a run's scope or a job's unit, which the user manager logs to the journal and
+    syslog: `gate run <terminal>`, the terminal only if shaped like an HC terminal id. The name is free text."""
+    terminal = os.environ.get("HC_TERMINAL_ID", "")
+    return f"gate {kind} {terminal}" if TERMINAL.fullmatch(terminal) else f"gate {kind}"
 
 
 def scope_prefix(pool: str, limit: int | None, extras: list[str] = (), description: str = "gate run") -> list[str]:
@@ -1417,7 +1469,7 @@ def check_spawn(args: argparse.Namespace) -> int:
 
 def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
+    if not JOB_NAME.fullmatch(args.name) or not command:
         sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
     if held_by_ancestor():
         argv = command_argv(command)
@@ -1448,7 +1500,7 @@ def start_job(args: argparse.Namespace, cfg: dict, inner: list[str]) -> int:
         unit = f"gate-job-{args.name}"
         who = os.environ.get("HC_TERMINAL_ID", "")
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
-                        f"--description=gate job {who + ' ' if who else ''}{args.name}",
+                        f"--description={description('job')}",
                         "--slice=gate-background.slice", "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={who}",
                         "--", *inner], check=True)
         # Requested only: the inner run confirms "memory limit ... applied" in the journal, or warns.
@@ -1460,7 +1512,8 @@ def start_job(args: argparse.Namespace, cfg: dict, inner: list[str]) -> int:
         return 0
     log = STATE / "jobs" / f"{args.name}.log"
     private_dir(log.parent)
-    with log.open("ab") as stream:
+    with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as stream:
+        os.fchmod(stream.fileno(), 0o600)  # one created by an older gate
         process = subprocess.Popen(["nice", "-n", "10", *inner], stdout=stream, stderr=stream,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
     print(f"Started job {args.name} (pid {process.pid}) at low priority. It waits for the background slot.\n"
@@ -1619,6 +1672,10 @@ def install(args: argparse.Namespace) -> int:
     HOOK.write_text(hook_script(f"{shlex.quote(sys.executable)} {shlex.quote(str(INSTALLED))} hook"))
     HOOK.chmod(0o755)
     UNDO.write_text(UNDO_TEXT)
+    private_dir(STATE)
+    for path in (STATE, *STATE.iterdir()):  # older gates created these 0755
+        if path.is_dir() and not path.is_symlink():
+            path.chmod(0o700)
     slices = install_slices()
     claude, codex = config_dirs()
     changed = [str(d / "settings.json") for d in claude if d.is_dir() and edit_hooks(d / "settings.json", True)]
