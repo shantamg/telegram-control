@@ -451,6 +451,20 @@ class AttributionTest(unittest.TestCase):
         self.assertEqual(by_pid[3301].owner["terminal"], "")
         self.assertTrue(by_pid[3301].owner["via"].startswith("unowned"))
 
+    def test_an_agent_ancestor_is_named_only_by_a_listed_program(self):
+        for pid, comm in ((2900, "rotate-acme.sh"), (2910, "acme-q3-rotate")):
+            with self.subTest(comm=comm):
+                h = Harness(self)
+                h.host.add(pid, 500, comm, ["/usr/bin/node", "/x/@anthropic-ai/claude-code/cli.js"],
+                           env={"HC_TERMINAL_ID": "tAgent"})
+                h.host.add(pid + 1, pid, "bash", ["/bin/bash", "-c", "npx jest"])
+                h.host.add(pid + 2, pid + 1, "node", ["node", "jest"], rss=GB)
+                h.wd.light_tick(T0)
+                h.wd.full_tick(T0)
+                owner = h.wd.attribute(pid + 2, {})
+                self.assertEqual(owner["via"], f"agent ancestor other pid {pid}")
+                self.assertNotIn("acme", " ".join(h.lines))
+
     def test_scope_size_excludes_page_cache(self):
         h = Harness(self)
         h.host.add(3001, 500, "blender", ["blender", "-b", "x.blend"], rss=5 * GB, cgroup=scope("run-r3001"))

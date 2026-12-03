@@ -214,12 +214,6 @@ def family(program: str) -> str:
     return program.rstrip("0123456789.")
 
 
-def name_of(path: str) -> str | None:
-    """The last component of a path, if it is a plain name of at most 64 characters."""
-    base = path.rpartition("/")[2]
-    return base if NAME.fullmatch(base) else None
-
-
 def last_part(path: str) -> str:
     """The last component of a path, at most 64 characters; "/" for the root."""
     return path.rstrip("/").rpartition("/")[2][:64] or "/"
@@ -740,7 +734,8 @@ class Observer:
         cur, steps = self.procs.get(p.ppid), 0
         while cur and cur.pid > 1 and steps < 64:
             if self.is_agent(cur):
-                return {"terminal": cur.terminal, "via": f"agent ancestor {name_of(cur.comm) or '?'} pid {cur.pid}", **extra}
+                program = cur.comm if cur.comm in PROGRAMS else "other"
+                return {"terminal": cur.terminal, "via": f"agent ancestor {program} pid {cur.pid}", **extra}
             cur, steps = self.procs.get(cur.ppid), steps + 1
         return {"terminal": "", "via": f"unowned (uid {p.uid})", **extra}
 

@@ -194,11 +194,13 @@ earlier `RestartSec=5` and no journald limit that shape was 88 MB a day.
 ## Event fields and privacy
 
 The journal and syslog keep these lines for weeks and root and the `adm`
-group can read them, so the observer logs no argument values (one narrow
-exception is listed below), environment values or full paths. It does not try to recognise secrets; it leaves out
-values. Names do appear: a program's, a script's or module's last path
-component, a subcommand, an option's name, a directory's last component,
-each only if it is a plain name.
+group can read them, so the observer logs no argument values, environment
+values or full paths. It does not try to recognise secrets; it leaves out
+values. A command, and the agent named in `owner_via`, appear only as words
+from the fixed `PROGRAMS` and `VERBS` lists in the code, or `other`. The
+names below that do not come from those lists are a path's last component
+(the working directory, a gate scope's unit, open directories, a job's log
+file), a lease's pool and job name, and a terminal id.
 
 Unit events carry `unit`, `unit_kind`, `pid` and `command` of the unit's
 root, `cwd`, `owner` and `owner_via`, `size_bytes`, `peak_bytes`, `pct_ram`,
@@ -249,6 +251,10 @@ its log file and its `journalctl` command.
   (with `log` and `journal`) only if it is shaped like a gate job name
   (`[A-Za-z0-9][A-Za-z0-9_.-]{0,40}`, the gate's own rule); otherwise null.
 - `owner` is `HC_TERMINAL_ID`, kept only if it is shaped like a terminal id.
+- `owner_via` is `gate lease`, `its environment`, `unowned (uid N)` or
+  `agent ancestor <program> pid N`, where the program is the agent
+  process's `comm` if it is in `PROGRAMS`, else `other` (a process sets its
+  own `comm`).
 - Each field costs time linear in its input. The tests time every
   agent-controlled field at 4 KB and at 500 bytes in six pathological
   shapes; on the owner's Mac the slowest 4 KB input costs 0.15 ms. (The
