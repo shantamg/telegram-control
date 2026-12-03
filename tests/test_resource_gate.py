@@ -334,7 +334,9 @@ class GateProcessTest(unittest.TestCase):
         holder = self.hold_slot()
         holder.kill()
         holder.wait()
-        self.assertNotIn("holder", self.gate("status").stdout)
+        # Where the host's gate.slice is installed the holder ran in a real scope, whose sleep outlives the
+        # killed gate and is listed under "Still running", so only the lease is checked here.
+        self.assertEqual(json.loads(self.gate("status", "--json").stdout)["leases"], [])
         self.assertEqual(self.gate("run", "--", "true").returncode, 0)
 
     def test_overloaded_host_refuses_heavy_and_spawn_but_admits_after_recovery(self):
@@ -866,6 +868,23 @@ class MemoryTest(unittest.TestCase):
         left = json.loads(sidecar.read_text())["scope_left_running"]
         self.assertEqual((left["count"], left["pids"], left["commands"]), (20, list(range(80000, 80005)), []))
 
+    def test_left_running_commands_hide_secret_values(self):
+        cases = ((["deploy", "--token", "abc123", "--verbose"], "deploy --token *** --verbose"),
+                 (["mysql", "--password", "hunter2", "db"], "mysql --password *** db"),
+                 (["tool", "--api-key=k1", "--client-secret", "s1", "--auth-file", "/a"],
+                  "tool --api-key=*** --client-secret *** --auth-file ***"),
+                 (["sh", "-c", "GITHUB_TOKEN=t1 node x.js --session-cookie c1"],
+                  "sh -c GITHUB_TOKEN=*** node x.js --session-cookie ***"),
+                 (["curl", "-H", "Authorization: Bearer eyJ1", "https://bob:pw1@example.com/x"],
+                  "curl -H Authorization: Bearer *** https://bob:***@example.com/x"),
+                 (["node", "--no-auth", "--port", "80", "-p", "8080"], "node --no-auth --port 80 -p 8080"))
+        for argv, shown in cases:
+            with self.subTest(argv[0]):
+                self.scope_procs(70001, cmdlines={70001: argv})
+                sidecar = self.state / "scopes/1.json"
+                self.in_wrapper(sidecar, "true")
+                self.assertEqual(json.loads(sidecar.read_text())["scope_left_running"]["commands"], [shown])
+
     def test_wrapper_omits_left_running_when_nothing_is_left_or_procs_cannot_be_read(self):
         for name, procs in (("only the wrapper", f"{os.getpid()}\n"), ("empty", ""), ("garbled", "12\nabc\n")):
             with self.subTest(name):
@@ -921,7 +940,7 @@ class MemoryTest(unittest.TestCase):
         self.assertFalse(any((self.state / "leftovers").iterdir()))
 
     def test_leftover_notes_of_gone_scopes_are_removed_by_concurrent_status_calls(self):
-        gone = self.root / "cgroup/gone.scope"
+        gone = self.scope.with_name("run-gone.scope")
         for index in range(5):
             gate.write_json(self.state / "leftovers" / f"run-{index}.scope.json",
                             {"cgroup": str(gone), "terminal": "t1", "name": "app", "command": "npm test",
@@ -954,6 +973,37 @@ class MemoryTest(unittest.TestCase):
         text = self.status_text()
         self.assertIn("Heavy slots 0/", text)
         self.assertRegex(text, r"\n  t5r +app +\d+s +2 processes  npm test\n")
+
+    def test_processes_outside_a_gate_scope_are_never_reported(self):
+        """A wrapper run outside a gate scope (under a stand-in systemd-run) sits in its caller's cgroup, whose
+        processes are not the run's: no field, no stderr line, no note, nothing in gate status."""
+        record = {**gate.lease_record("heavy", "app", "npm test"), "terminal": "t5r"}
+        left = {"count": 2, "pids": [70001, 70002], "commands": []}
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        base = "user.slice/user-1000.slice"
+        for relative in (f"{base}/session-5.scope", f"{base}/user@1000.service/app.slice/run-r1.scope",
+                         f"{base}/user@1000.service/gate.slice"):
+            with self.subTest(relative):
+                other = self.root / "cgroup" / relative
+                other.mkdir(parents=True, exist_ok=True)
+                (other / "memory.current").write_text(f"{GiB}\n")
+                (other / "cgroup.procs").write_text("70001\n70002\n")
+                (self.root / "self-cgroup").write_text(f"0::/{relative}\n")
+                sidecar = self.state / "scopes/1.json"
+                self.assertEqual(self.in_wrapper(sidecar, "true"), 0)
+                self.assertNotIn("scope_left_running", json.loads(sidecar.read_text()))
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                gate.write_json(sidecar, {"cgroup": str(other), "peak_bytes": GiB, "scope_left_running": left})
+                self.assertEqual(self.finish(record, sidecar), "")
+                [entry] = self.log_entries()
+                self.assertNotIn("scope_left_running", entry)
+                gate.write_json(self.state / "heavy-1.json", {**record, "slot": 1, "pid": dead.pid})
+                gate.write_json(self.state / "scopes" / f"{dead.pid}.json", {"cgroup": str(other)})
+                gate.write_json(self.state / "leftovers/hand-written.json",
+                                {"cgroup": str(other), "terminal": "t5r", "command": "npm test", "ended": time.time()})
+                self.assertNotIn("t5r", self.status_text())
+                self.assertEqual(list((self.state / "leftovers").iterdir()), [])
 
     def test_the_gates_forwarded_copy_is_dropped_only_when_the_gate_named_that_signal(self):
         record = gate.lease_record("heavy", "app", "npm test")
@@ -1631,7 +1681,7 @@ class RealScopeTest(unittest.TestCase):
 
     @LINUX_ONLY
     def test_a_background_process_left_in_a_real_scope_is_named(self):
-        scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+        scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=gate.slice"]
         try:
             usable = subprocess.run([*scope, "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, timeout=10).returncode == 0

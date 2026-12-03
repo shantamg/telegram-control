@@ -1058,10 +1058,35 @@ def oom_kills(cgroup: Path) -> int:
     return int(counts.get("oom_kill", 0))
 
 
-SECRET = re.compile(r"(?i)((?:token|secret|passw(?:or)?d|api[_-]?key|auth)[\w-]*=)\S+")
+SECRET_WORD = r"(?:token|secret|key|passw(?:or)?d|auth|credential|cookie|session)"
+SECRETS = tuple((re.compile(pattern, re.IGNORECASE), shown) for pattern, shown in (
+    (r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@", r"\1***@"),
+    (r"(\bbearer\s+)\S+", r"\1***"),
+    (rf"((?<!\S)--?[\w-]*{SECRET_WORD}[\w-]*\s+)(?!-)\S+", r"\1***"),
+    (rf"({SECRET_WORD}[\w-]*=)\S+", r"\1***")))
+
+
+def redact(text: str) -> str:
+    """Hide the value of a secret-named option or variable, a Bearer token and a URL's password."""
+    for pattern, shown in SECRETS:
+        text = pattern.sub(shown, text)
+    return text
+
+
+def gate_scope(cgroup: object) -> bool:
+    """Whether a cgroup is a transient run-*.scope in a gate slice, the only cgroup that holds just one run.
+    A wrapper started outside one (by a stand-in systemd-run) sits in its caller's cgroup, among processes
+    that are not the run's."""
+    if not isinstance(cgroup, (str, Path)):
+        return False
+    path = Path(cgroup)
+    return path.parent.name in SLICES and path.name.startswith("run-") and path.name.endswith(".scope")
 
 
 def scope_processes(cgroup: object) -> list[int]:
+    """The pids in a run's gate scope; none for any other cgroup or when cgroup.procs cannot be read."""
+    if not gate_scope(cgroup):
+        return []
     try:
         return [int(pid) for pid in (Path(cgroup) / "cgroup.procs").read_text().split()]
     except (OSError, TypeError, ValueError):
@@ -1083,7 +1108,7 @@ def left_running(cgroup: Path) -> dict | None:
         except OSError:
             continue
         if argv:
-            commands.append(SECRET.sub(r"\1***", argv.replace(b"\0", b" ").decode(errors="replace"))[:100])
+            commands.append(redact(argv.replace(b"\0", b" ").decode(errors="replace"))[:100])
     return {"count": len(pids), "pids": pids[:5], "commands": commands[:3]}
 
 
@@ -1198,7 +1223,7 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
 
 def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
     """The record fields a run's lease, its wrapper's scope file and the gate's own senders give. A scope-file
-    field of the wrong shape counts as missing."""
+    field of the wrong shape counts as missing, as do leftovers of a cgroup that is not a gate scope."""
     peak = result.get("peak_bytes")
     left = result.get("scope_left_running")
     listed = result.get("signal_from")
@@ -1218,7 +1243,8 @@ def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
             "peak_bytes": peak if type(peak) is int else None, "oom_kill": result.get("oom_kill"),
             **({"signal_from": senders} if senders else {}),
             **({"scope_left_running": left} if isinstance(left, dict) and type(left.get("count")) is int
-               and left["count"] > 0 and isinstance(left.get("pids"), list) else {})}
+               and left["count"] > 0 and isinstance(left.get("pids"), list)
+               and gate_scope(result.get("cgroup")) else {})}
 
 
 def log_lost_gate(lease: dict) -> None:
@@ -1258,8 +1284,8 @@ def note_leftover(lease: dict, cgroup: object) -> None:
 
 
 def leftover_scopes() -> list[dict]:
-    """The noted scopes that still have processes, with their count. A note whose scope is empty, gone or
-    unreadable is removed; concurrent callers may remove the same one."""
+    """The noted scopes that still have processes, with their count. A note whose scope is empty, gone,
+    unreadable or not a gate scope is removed; concurrent callers may remove the same one."""
     found = []
     for path in sorted((STATE / "leftovers").glob("*.json")):
         try:

@@ -2973,11 +2973,23 @@ exit codes are unchanged.
   write adds `"scope_left_running": {"count", "pids", "commands"}`: the
   count, the first five pids and the command lines (`/proc/<pid>/cmdline`)
   of those of the five that have one, at most three, each cut at 100
-  characters, with `key=value` values whose key looks like a secret
-  (token, secret, password, api key, auth) replaced by `***`. When
+  characters. Secret values are replaced by `***`: the value of an
+  option or variable whose name contains token, secret, key, password,
+  passwd, auth, credential, cookie or session (`--token abc`,
+  `--token=abc`, `GITHUB_TOKEN=abc`), a Bearer token, and the password
+  in a URL such as `https://user:pass@host`. A bare `-p abc` is left
+  alone, since `-p` is as often a port or a property. When
   `cgroup.procs` cannot be read, or the scope has no memory cgroup (the
   wrapper finds its cgroup only through `memory.current`), the field is
   left out.
+- Only a transient `run-*.scope` directly under `gate.slice` or
+  `gate-background.slice` counts as the run's own scope. A wrapper
+  started some other way (the tests' stand-in `systemd-run`) sits in its
+  caller's cgroup, such as an ssh session's `session-5.scope`, whose
+  processes are not the run's. For any other cgroup the wrapper writes
+  no field, a record drops a field it was given, a dead gate's scope
+  gets no note, and `gate status` removes such a note without showing
+  it.
 - The run record copies the field (one of the wrong shape is dropped), and
   `gate run` prints `gate: N process(es) from this run are still running in
   its scope after the command exited: <pids>; they are not stopped.` (a
@@ -2989,7 +3001,8 @@ exit codes are unchanged.
   status` lists each noted scope that still has processes, under "Still
   running after their gate run ended", with the time since the run ended
   and the process count (`"leftovers"` in `--json`), and removes the note
-  of a scope that is empty, gone or unreadable. Removal tolerates a note
+  of a scope that is empty, gone, unreadable or not a gate scope.
+  Removal tolerates a note
   another status call removed first.
 - Leftover scopes are not counted against slots or admission. They are
   shown, not enforced: admission still sees their CPU and memory through
@@ -3004,8 +3017,21 @@ stderr line, record field and note, also with a dead stderr and with more
 processes than pids shown; wrong-shaped fields dropped; `gate status`
 listing a leftover scope outside the slot counts and dropping it once
 empty; eight concurrent callers removing notes of gone scopes; and a dead
-gate's still-running scope shown after its lease is reclaimed. On Linux
+gate's still-running scope shown after its lease is reclaimed. The same
+fakes with the cgroup at `session-5.scope`, an `app.slice` run scope and
+`gate.slice` itself give no field, stderr line, note or status line, and
+a test of secret-looking command lines checks the redaction. On Linux
 with a systemd user manager only, `RealScopeTest` runs the wrapper in a
-real scope with `sh -c 'sleep 5 & exit 0'` and checks it names `sleep 5`.
+real scope in `gate.slice` with `sh -c 'sleep 5 & exit 0'` and checks it
+names `sleep 5`.
 It skips where `systemd-run --user --scope` does not work or user scopes
-have no memory controller; it has not been run yet (written on macOS).
+have no memory controller. It passed on an Ubuntu 24.04 bot before it
+moved into `gate.slice`; it has not been run there since.
+
+On that bot `GateProcessTest.test_crashed_holder_lease_is_reclaimed`
+failed because `gate status` listed the killed holder under "Still
+running". `GateProcessTest` keeps the real `HOME`, so where the host's
+`gate.slice` is installed the holder runs in a real gate scope, and its
+`sleep 30` and wrapper (2 processes) do outlive the SIGKILLed gate. That
+reading comes from the code, not a rerun there: the line was correct, so
+the test now checks only that the lease is gone.
