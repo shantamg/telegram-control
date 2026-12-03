@@ -2855,33 +2855,66 @@ before.
 
 - Every run that used the scope wrapper now logs exactly one record. The
   wrapper's last write always carries `peak_bytes` and `oom_kill` (null
-  without a memory cgroup or on kernels before 5.19), so a scope file
-  without `peak_bytes`, or a missing or unreadable one, means the wrapper
-  died first: the record then has `peak_bytes: null`, `oom_kill: null` and
-  `"wrapper_lost": true` (absent otherwise). `gate mem-report` skips null
-  peaks.
+  without a memory cgroup or on kernels before 5.19). When that write never
+  happened, the record has `peak_bytes: null`, `oom_kill: null` and a
+  `wrapper_lost` string (absent otherwise): `"never_started"` when there is
+  no scope file the wrapper wrote (missing, unreadable or not a JSON
+  object; the wrapper writes its first one as it starts, before the
+  command), `"killed"` when its start note is there but not its numbers.
+  `gate mem-report` skips null peaks. A scope file of the wrong shape never
+  costs the run its record or its exit code.
 - Where `signal.sigtimedwait` exists (Linux), `gate run` and the wrapper
-  block the three signals before starting their child (the child restores
-  the original mask before exec) and keep them blocked until they exit, so
-  a late signal cannot kill the gate before it writes the record. A thread
-  takes each signal, forwards it to the child and notes its sender as
-  `{"signal", "pid", "uid", "comm"}` (si_pid, si_uid, `/proc/<pid>/comm` or
-  null; pid 0 is the kernel, as for a terminal's Ctrl-C). The wrapper
-  rewrites its scope file at each signal, so its senders survive a later
-  SIGKILL of the wrapper. The record's `signal_from` is the gate's list
-  followed by the wrapper's (omitted when both are empty). On macOS the
-  handlers forward as before and no senders are recorded.
-- `gate run` notes its parent pid at start. If the parent differs when the
-  command exits (the caller's shell died and the gate was reparented), the
-  record gets `"caller_gone": true`.
+  block the three signals and SIGCHLD before starting their child and keep
+  them blocked until they exit, so a late signal cannot kill the gate
+  before it writes the record. In the child, before exec, any Python handler
+  for the three is reset to the default (exec would reset it anyway; an
+  ignored signal stays ignored) and the original mask is restored, so a
+  SIGINT that arrives between fork and exec ends the command as a SIGINT
+  (exit 130) instead of failing the start in Python. A thread takes each
+  signal, reads the sender's name, forwards the signal, then notes the
+  sender. SIGCHLD only wakes the thread, so it ends as soon as the child
+  exits and the gate waits for it before going on.
+- Forwarding never stops after a failure. A signal that cannot be passed on
+  (the child runs as another user, as under `sudo`) is reported on stderr
+  as `gate: could not pass SIGTERM on to pid N: ...` and its entry gets
+  `forward_error`; later signals are still forwarded. A failure to note a
+  sender is ignored. If the thread cannot start (no pids left) or dies, the
+  gate says so on stderr, installs the handlers that forward on macOS,
+  restores its signal mask (pending signals are then forwarded by those
+  handlers) and waits for the child.
+- Each `signal_from` entry is `{"layer", "signal", "pid", "uid", "si_code",
+  "comm"}`. `layer` is `"gate"` (sent to `gate run`) or `"wrapper"` (sent to
+  the `inscope` wrapper); the gate's lists come first. The wrapper's copy of
+  each signal the gate forwarded (its sender pid is the gate's own) is
+  dropped, so each signal is named once, by the layer it was sent to.
+  `comm` is `/proc/<pid>/comm` read before forwarding, decoded with
+  replacement characters (the kernel cuts it at 15 bytes, possibly inside a
+  UTF-8 character), or null. `si_code` tells a pid of 0 apart: 128
+  (`SI_KERNEL`) is the kernel, as for a terminal's Ctrl-C, while 0
+  (`SI_USER`, a `kill`) with pid 0 is a sender in another pid namespace.
+  The wrapper rewrites its scope file at each signal, so its senders survive
+  a later SIGKILL of the wrapper. On macOS no senders are recorded.
+- `gate run` notes its parent pid at start, in its lease record. A queued
+  run that re-execs itself after a gate update keeps the first one, read
+  back from its wait marker like its start time. If the parent differs when
+  the command exits (the caller's shell died and the gate was reparented),
+  the record gets `"caller_gone": true`.
 
-Tested in `tests/test_resource_gate.py`: unit tests for the record shapes,
-and real-CLI tests (`SignalTest`) whose command is a small Python script that
-logs each signal it gets. On macOS and Linux they prove INT, TERM and HUP
-each reach the command and a double Ctrl-C (two SIGINTs 0.5 s apart) reaches
-it twice, with the command's own exit code returned. On Linux only, through
-a stub `systemd-run` so the wrapper sits in between: the forwarding cases
-again, a TERM from the test process naming that pid, uid and comm in
-`signal_from`, a SIGKILLed wrapper leaving a `wrapper_lost` record (exit
-137, as before), and a SIGKILLed caller shell leaving `caller_gone` while
-the job finishes with exit 0.
+Tested in `tests/test_resource_gate.py`. Unit tests cover the record shapes
+(each `wrapper_lost` case, a non-object scope file, layer tags and the
+dropped forwarded copy, a caller gone before a queued re-exec).
+`ForwardTest` runs the Linux forwarding path in-process on macOS too, by
+passing an emulated `sigtimedwait` (built on `sigwait`, so senders are not
+known): a signal is forwarded and named, a failed send is reported and the
+next signal still forwarded, forwarding falls back to handlers when the
+thread cannot start or dies, a SIGINT before exec ends the command with
+-2/130, and no forwarding thread outlives its command. Real-CLI tests
+(`SignalTest`) on macOS and Linux prove INT, TERM and HUP each reach the
+command and a double Ctrl-C (two SIGINTs 0.5 s apart) reaches it twice, with
+the command's own exit code returned. On Linux only: a sender whose `comm`
+is cut inside a UTF-8 character is still named (`ForwardTest`), and,
+through a stub `systemd-run` so the wrapper sits in between, the forwarding
+cases again, a TERM from the test process logged once as
+`{"layer": "gate", ..., "si_code": 0}`, a SIGKILLed wrapper leaving a
+`"wrapper_lost": "killed"` record (exit 137, as before), and a SIGKILLed
+caller shell leaving `caller_gone` while the job finishes with exit 0.

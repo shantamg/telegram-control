@@ -785,7 +785,6 @@ def command_argv(command: list[str]) -> list[str]:
 
 
 def run(args: argparse.Namespace) -> int:
-    caller = os.getppid()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("gate run: give a command")
@@ -796,7 +795,7 @@ def run(args: argparse.Namespace) -> int:
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = {**lease_record(pool, name, text), "mem_request": args.mem}
+    record = {**lease_record(pool, name, text), "mem_request": args.mem, "caller": os.getppid()}
     impossible = never_fits(cfg, pool, args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
@@ -804,8 +803,8 @@ def run(args: argparse.Namespace) -> int:
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
-        if since and json.loads(marker.read_text())["started"] == float(since):
-            record["started"] = float(since)
+        if since and (queued := json.loads(marker.read_text()))["started"] == float(since):
+            record.update(started=float(since), caller=queued.get("caller", record["caller"]))
     except (OSError, ValueError, KeyError):
         pass
     fd, reasons = admit(pool, record, cfg)
@@ -831,11 +830,11 @@ def run(args: argparse.Namespace) -> int:
             print(f"gate: memory limit {fmt_size(limit)} applied.", file=sys.stderr)
         started = time.time()
         received: list[dict] = []
-        child = start_forwarded(launch, received, setup=(lambda: None) if LINUX else lambda: os.nice(10), env=env)
-        code = shell_code(child.wait())
+        code = shell_code(run_forwarded(launch, received, setup=(lambda: None) if LINUX else lambda: os.nice(10),
+                                        env=env))
         if launch is argv:
             return code
-        return finish_run(record, text, sidecar, code, started, limit, list(received), os.getppid() != caller)
+        return finish_run(record, text, sidecar, code, started, limit, received, os.getppid() != record["caller"])
     finally:
         release(pool, record["pid"])
 
@@ -854,14 +853,20 @@ SLICES = {"gate.slice": 20, "gate-background.slice": 10}
 SLICE_DIR = HOME / ".config/systemd/user"
 
 
-def start_forwarded(argv: list[str], received: list[dict], on_signal=lambda: None, setup=lambda: None,
-                    **popen) -> subprocess.Popen:
-    """Start argv with INT, TERM and HUP forwarded to it; it starts with the signal mask this process had.
-    Where sigtimedwait exists (Linux) the signals stay blocked here for good: a thread takes each one, forwards it,
-    appends its sender to `received` and calls on_signal. Elsewhere a handler forwards it."""
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
+def run_forwarded(argv: list[str], received: list[dict], on_signal=lambda: None, setup=lambda: None,
+                  wait=getattr(signal, "sigtimedwait", None), **popen) -> int:
+    """Run argv with INT, TERM and HUP forwarded to it and return its exit status; it starts with the signal mask
+    this process had. With `wait` (sigtimedwait, Linux) the signals stay blocked here for good: a thread takes
+    each one, forwards it, appends its sender to `received` and calls on_signal, and ends when the child exits.
+    Without it, or if that thread cannot start or dies, handlers forward them instead."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, WAITED)
 
     def preexec() -> None:
+        # A forwarded signal that arrived since fork would run this process's Python handler here and fail the
+        # Popen. exec resets caught signals anyway; ignored ones stay ignored.
+        for signum in FORWARDED:
+            if callable(signal.getsignal(signum)):
+                signal.signal(signum, signal.SIG_DFL)
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         setup()
 
@@ -870,30 +875,57 @@ def start_forwarded(argv: list[str], received: list[dict], on_signal=lambda: Non
     except BaseException:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         raise
-    if hasattr(signal, "sigtimedwait"):
-        threading.Thread(target=forward_with_senders, args=(child, received, on_signal), daemon=True).start()
-    else:
-        for signum in FORWARDED:
-            signal.signal(signum, lambda number, _frame: child.send_signal(number))
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    return child
+    if wait:
+        thread = threading.Thread(target=forward_with_senders, args=(child, received, on_signal, wait), daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            print(f"gate: {exc}; forwarding signals without naming their senders.", file=sys.stderr)
+        else:
+            thread.join()
+        if child.returncode is not None:
+            return child.returncode
+    for signum in FORWARDED:
+        signal.signal(signum, lambda number, _frame: forward(child, number))
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    return child.wait()
 
 
-def forward_with_senders(child: subprocess.Popen, received: list[dict], on_signal) -> None:
+def forward_with_senders(child: subprocess.Popen, received: list[dict], on_signal, wait) -> None:
     while child.poll() is None:
-        info = signal.sigtimedwait(FORWARDED, 0.2)
-        if info:
-            child.send_signal(info.si_signo)
-            received.append(sender(info))
-            on_signal()
+        info = wait(WAITED, 0.2)
+        if info and info.si_signo in FORWARDED:
+            entry = sender(info)
+            error = forward(child, info.si_signo)
+            try:
+                received.append({**entry, "forward_error": error} if error else entry)
+                on_signal()
+            except Exception:
+                pass
+
+
+def forward(child: subprocess.Popen, signum: int) -> str | None:
+    """Send signum on to the child. A failure (a child of another uid, such as sudo) is reported and returned,
+    never raised, so later signals are still forwarded."""
+    try:
+        child.send_signal(signum)
+        return None
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    try:
+        print(f"gate: could not pass {signal.Signals(signum).name} on to pid {child.pid}: {error}", file=sys.stderr)
+    except Exception:
+        pass
+    return error
 
 
 def sender(info) -> dict:
     try:
-        comm = Path(f"/proc/{info.si_pid}/comm").read_text().strip()
+        comm = Path(f"/proc/{info.si_pid}/comm").read_bytes().decode(errors="replace").strip()
     except OSError:
         comm = None
-    return {"signal": signal.Signals(info.si_signo).name, "pid": info.si_pid, "uid": info.si_uid, "comm": comm}
+    return {"signal": signal.Signals(info.si_signo).name, "pid": info.si_pid, "uid": info.si_uid,
+            "si_code": info.si_code, "comm": comm}
 
 
 def shell_code(code: int) -> int:
@@ -1027,6 +1059,7 @@ def write_sidecar(path: Path, data: dict) -> None:
 
 
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+WAITED = (*FORWARDED, signal.SIGCHLD)  # SIGCHLD wakes the forwarding thread as soon as the child exits
 
 
 def raise_oom_score() -> None:
@@ -1051,16 +1084,14 @@ def inscope(args: argparse.Namespace) -> int:
     cgroup = own_cgroup()
     found: dict = {"cgroup": str(cgroup) if cgroup else None}
     received: list[dict] = []
-    lock = threading.Lock()
 
     def save(**numbers) -> None:
-        with lock:
-            found.update(numbers)
-            write_sidecar(sidecar, {**found, **({"signal_from": list(received)} if received else {})})
+        found.update(numbers)
+        write_sidecar(sidecar, {**found, **({"signal_from": received} if received else {})})
 
     save()
     try:
-        code = shell_code(start_forwarded(command, received, save, raise_oom_score).wait())
+        code = shell_code(run_forwarded(command, received, save, raise_oom_score))
     except OSError as exc:
         print(f"gate: {exc}", file=sys.stderr)
         code = 126 if isinstance(exc, PermissionError) else 127
@@ -1088,17 +1119,24 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
     try:
         result = json.loads(sidecar.read_text())
     except (OSError, ValueError):
-        result = {}
+        result = None
     try:
         sidecar.unlink(missing_ok=True)
     except OSError:
         pass
+    if not isinstance(result, dict):
+        result, lost = {}, "never_started"
+    else:
+        lost = None if "peak_bytes" in result else "killed"
     peak = result.get("peak_bytes")
-    senders = [*signal_from, *result.get("signal_from", [])]
+    # The wrapper's own entries include the copy of each signal this gate forwarded to it; drop those.
+    senders = [*({"layer": "gate", **sent} for sent in signal_from),
+               *({"layer": "wrapper", **sent} for sent in result.get("signal_from", [])
+                 if sent.get("pid") != record["pid"])]
     entry = {"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
              "cwd": record["cwd"], "command": record["command"], "peak_bytes": peak,
              "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
-             "oom_kill": result.get("oom_kill"), **({"wrapper_lost": True} if "peak_bytes" not in result else {}),
+             "oom_kill": result.get("oom_kill"), **({"wrapper_lost": lost} if lost else {}),
              **({"signal_from": senders} if senders else {}), **({"caller_gone": True} if caller_gone else {})}
     try:
         log_peak(entry)
