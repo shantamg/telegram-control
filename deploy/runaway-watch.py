@@ -39,16 +39,14 @@ TERMINAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,63}")
 JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}")
 GATE_SCOPE = re.compile(r"/gate(?:-background)?\.slice/[^/]+\.(?:scope|service)$")
 SHELLS = {"bash", "sh", "zsh", "dash", "fish"}
-INTERPRETERS = re.compile(r"(python\d?(\.\d+)?|node|bun|deno|ruby|perl)$")
 NOTICE, WARN, STOP = 1, 2, 3
 INF = float("inf")
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 CONFIG_MAX_BYTES = 64 * 1024
 LEASE_MAX_BYTES = 16 * 1024
-ARG_MAX_CHARS = 256      # each argument is cut to this before redaction
-ARGV_MAX_CHARS = 4096    # and the whole command line to this
+CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
 TEXT_MAX_CHARS = 4096    # any other text is cut to this before redaction
-TABLE_COMMAND_CHARS = 300  # a command in a host event's unit table
+TABLE_COMMAND_CHARS = 300  # an open-directory name
 LINE_MAX_BYTES = 15 * 1024  # one log line, well under journald's LineMax (48K)
 # Never held back by max_events_per_hour: the events an operator most needs.
 UNCAPPED = {"would-stop", "host-critical"}
@@ -231,23 +229,6 @@ REDACTIONS = [
     (re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]*)?"), "[REDACTED]"),  # JWT
 ]
-SENSITIVE_NAME = re.compile(r"(?i)token|secret|key|password|passwd|auth|credential|cookie|session")
-# Options whose value is a secret, per program. -pSECRET style (attached) is caught for the 2-character ones.
-SECRET_OPTIONS = {
-    "curl": {"-u", "--user", "-U", "--proxy-user"},
-    "sshpass": {"-p"},
-    "redis-cli": {"-a", "--pass"},
-    "openssl": {"-pass", "-passin", "-passout", "-k"},
-    "docker": {"-p", "--password"},  # only for `docker login`
-    "twine": {"-p", "--password"},
-    "lftp": {"-u"},
-    "smbclient": {"-U", "--user"},
-}
-# For these, the option's value is user<sep>password: the user is kept (redacted itself). Not curl: its -u value
-# is often a token followed by a colon (`-u TOKEN:x-oauth-basic`, `-u KEY:`), so curl's whole value is hidden.
-USER_SEPARATOR = {"lftp": ",", "smbclient": "%"}
-PASS_FLAG = re.compile(r"--?(?:[\w.]+[-_])?pass")  # --pass, --db-pass (not --bypass or --passthrough)
-PASSWORD_ATTACHED = {"mysql", "mysqldump", "mysqladmin", "mariadb", "mariadb-dump"}  # -pSECRET only
 LONG_RUN = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # candidates; _long_secret decides
 HEX = re.compile(r"[0-9a-fA-F]{32,}")
 
@@ -304,63 +285,110 @@ def redact(text: str) -> str:
     return LONG_RUN.sub(_long_secret, text)
 
 
-def clip_argv(argv) -> list[str]:
-    """Each argument cut to ARG_MAX_CHARS and the whole to ARGV_MAX_CHARS, before any redaction."""
-    out, total = [], 0
-    for arg in argv:
-        arg = clip(arg, ARG_MAX_CHARS)
-        if total + len(arg) > ARGV_MAX_CHARS:
-            out.append("[...]")
-            break
-        out.append(arg)
-        total += len(arg) + 1
-    return out
+NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}")  # a program, script, module or subcommand that may be logged
+LONG_OPTION = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_.-]{0,30}")
+SUMMARY_OPTIONS = 8
+INTERPRETERS = {"python", "node", "bun", "deno", "ruby", "perl"}
+RUN_VERBS = ("run", "run-script", "exec", "dlx", "x", "task")
+# Programs whose script, module or subcommand is named in a summary, by family: single-letter options known to take
+# no value, letters whose option is followed by inline code, letters followed by a module name, and the verbs
+# after which the next argument is named too. Any other option may take the next argument as its value, so
+# after one nothing more is named.
+LAUNCHERS = {
+    "python": ("bBdEhiIOPqsSuvVx", "c", "m", ()),
+    "node": ("", "ep", "", ()),
+    "bun": ("", "e", "", RUN_VERBS),
+    "deno": ("", "", "", RUN_VERBS),
+    "ruby": ("", "e", "", ()),
+    "perl": ("", "eE", "", ()),
+    "sh": ("abefhiklmnprtuvxBCDEHPT", "c", "", ()),
+    "npx": ("", "c", "", ()),
+    "npm": ("", "c", "", RUN_VERBS),
+    "uv": ("", "", "", ("run",)),
+}
+FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "pnpx": "npx", "uvx": "npx",
+          "pnpm": "npm", "yarn": "npm", "poetry": "uv", "pipx": "uv"}
+LONG_CODE = {"--eval", "--print", "--call", "--command"}
 
 
-def redact_argv(argv) -> str:
-    """Clip, then redact each argument before joining, so a value with spaces in it cannot slip past a pattern."""
-    argv = clip_argv(argv)
-    program = os.path.basename(argv[0]) if argv else ""
-    options = SECRET_OPTIONS.get(program, set())
-    if program == "docker" and "login" not in argv[1:3]:
-        options = set()  # docker run -p is a port
-    short = [opt for opt in options if len(opt) == 2]
-    separator = USER_SEPARATOR.get(program)
-    batch_password = None  # htpasswd -b: the password is the last positional argument
-    if program == "htpasswd" and any(re.fullmatch(r"-[A-Za-z]*b[A-Za-z]*", arg) for arg in argv[1:]):
-        positional = [i for i, arg in enumerate(argv) if i and not arg.startswith("-")]
-        batch_password = positional[-1] if positional else None
-    out, hide_next = [], False
-    for index, arg in enumerate(argv):
-        if hide_next:
-            user, sep, _ = arg.partition(separator) if separator else ("", "", "")
-            out.append(f"{redact(user)}{sep}[REDACTED]" if sep else "[REDACTED]")
-            hide_next = False
-            continue
-        if index == batch_password:
-            out.append("[REDACTED]")
-            continue
-        name, eq, _ = arg.partition("=")
-        if arg in options:
-            out.append(arg)
-            hide_next = True
-        elif eq and name in options:
-            out.append(f"{name}=[REDACTED]")
-        elif any(arg.startswith(opt) and len(arg) > 2 and not arg.startswith("--") for opt in short):
-            out.append(arg[:2] + "[REDACTED]")
-        elif program in PASSWORD_ATTACHED and arg.startswith("-p") and len(arg) > 2 and not arg.startswith("--"):
-            out.append("-p[REDACTED]")
-        elif arg.startswith("-") and (SENSITIVE_NAME.search(name) or PASS_FLAG.fullmatch(name)):
-            if eq:
-                out.append(f"{name}=[REDACTED]")
+def family(program: str) -> str:
+    """python3.11 -> python, bash -> sh."""
+    stem = program.rstrip("0123456789.")
+    return FAMILY.get(stem, stem)
+
+
+def name_of(path: str) -> str | None:
+    """The last component of a path, if it is a plain name of at most 64 characters."""
+    base = path.rpartition("/")[2]
+    return base if NAME.fullmatch(base) else None
+
+
+def first_command(code: str) -> str | None:
+    """The program a shell string runs: its first word after any VAR=value assignments."""
+    for word in code.split(None, 8)[:8]:
+        if "=" not in word:
+            return name_of(word)
+    return None
+
+
+def summarize(argv, comm: str) -> str:
+    """`program [script, module or subcommand] [option names] (+N args)`, never an argument's value: `--foo=bar`
+    is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv."""
+    program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
+    kin = family(program)
+    spec = LAUNCHERS.get(kin)
+    flags, code, module, verbs = spec or ("", "", "", ())
+    words, hidden, options = [program], 0, 0
+    slots = 1 if spec else 0  # arguments that may still be named
+    expect = None  # what the next non-option argument is: "code", "module" or an option's "value"
+    dashdash = False
+    for arg in argv[1:]:
+        if arg.startswith("-") and len(arg) > 1 and not dashdash:
+            if arg == "--":
+                dashdash, expect = True, None
+                continue
+            if arg.startswith("--"):
+                name, eq, _ = arg.partition("=")
+                shown = name if LONG_OPTION.fullmatch(name) else None
+                expect = None if eq else "code" if name in LONG_CODE else "value"
+                if eq and name in LONG_CODE:
+                    slots = 0
             else:
-                out.append(arg)
-                hide_next = True
-        elif eq and not arg.startswith("-") and SENSITIVE_NAME.search(name):
-            out.append(f"{name}=[REDACTED]")
+                letters = arg[1:]
+                i = 0
+                while i < len(letters) and letters[i] in flags:
+                    i += 1
+                last = letters[i:i + 1]
+                shown = "-" + letters[:i + 1] if not last or (last.isascii() and last.isalnum()) else None
+                kind = ("code" if last in code else "module" if last in module else "value") if last else None
+                attached = i + 1 < len(letters)
+                expect = None if attached else kind
+                if attached and kind in ("code", "module"):
+                    slots = 0
+            if shown and options < SUMMARY_OPTIONS:
+                words.append(shown)
+                options += 1
+            else:
+                hidden += 1
+            continue
+        if expect == "code":
+            command = first_command(arg) if slots and kin == "sh" else None
+            if command:
+                words.append(command)
+            hidden += 1
+            slots = 0
+        elif slots and expect in (None, "module"):
+            named = name_of(arg)
+            if named:
+                words.append(named)
+            else:
+                hidden += 1
+            slots = 1 if expect is None and named in verbs else 0
         else:
-            out.append(redact(arg))
-    return " ".join(out)
+            hidden += 1
+            slots = 0
+        expect = None
+    return " ".join(words) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
 
 
 def terminal_from_environ(raw: bytes) -> str:
@@ -388,14 +416,14 @@ class P:
         if self.cmdline:
             names.add(os.path.basename(self.cmdline[0]))
             names.add(self.cmdline[0].split(" ")[0])
-            if len(self.cmdline) > 1 and INTERPRETERS.match(os.path.basename(self.cmdline[0])):
+            if len(self.cmdline) > 1 and family(os.path.basename(self.cmdline[0])) in INTERPRETERS:
                 names.add(os.path.basename(self.cmdline[1]))
         names.discard("")
         return names
 
     def command(self) -> str:
-        """The command line, clipped and redacted. Built only when an event is logged."""
-        return redact_argv(self.cmdline) if self.cmdline else f"[{redact(self.comm or '')}]"
+        """A summary of the command line (see summarize), built only when an event is logged."""
+        return summarize(self.cmdline, self.comm or "") if self.cmdline else f"[{self.comm or ''}]"
 
 
 class Host:
@@ -416,9 +444,9 @@ class ProcFS:
         self.cache: dict[tuple, tuple] = {}
         self._boot: float | None = None
 
-    def _text(self, *parts) -> str:
+    def _text(self, *parts, limit: int = 1 << 20) -> str:
         with open(self.proc.joinpath(*map(str, parts)), "rb") as stream:
-            return stream.read(1 << 20).decode("utf-8", "replace")
+            return stream.read(limit).decode("utf-8", "replace")
 
     def meminfo(self) -> dict[str, int]:
         info = {}
@@ -458,7 +486,7 @@ class ProcFS:
         return data[data.find("(") + 1:right], rest[0], int(rest[1]), int(rest[11]) + int(rest[12]), int(rest[19])
 
     def cmdline(self, pid: int) -> tuple[str, ...]:
-        return tuple(part for part in self._text(pid, "cmdline").split("\0") if part)
+        return tuple(part for part in self._text(pid, "cmdline", limit=CMDLINE_MAX_BYTES).split("\0") if part)
 
     def status(self, pid: int) -> tuple[int, int]:
         """(real uid, RSS + swap in bytes)."""
@@ -715,7 +743,7 @@ class Observer:
         first = os.path.basename(p.cmdline[0])
         if first in self.agent_names or p.comm in self.agent_names:
             return True
-        if INTERPRETERS.match(first) and len(p.cmdline) > 1:
+        if family(first) in INTERPRETERS and len(p.cmdline) > 1:
             script = p.cmdline[1]
             return (os.path.basename(script) in self.agent_names or "/@anthropic-ai/claude-code/" in script
                     or "/@openai/codex/" in script)
@@ -1048,7 +1076,7 @@ class Observer:
         top = sorted(self.units.values(), key=lambda u: u.size, reverse=True)[:rows]
         return [{"size_bytes": u.size, "slope_gb_h": rounded(u.slope * 3600 / GB) if u.growth else None,
                  "owner": u.owner.get("terminal") or None, "pid": u.root.pid, "processes": len(u.members),
-                 "command": clip(u.root.command(), TABLE_COMMAND_CHARS)} for u in top]
+                 "command": u.root.command()} for u in top]
 
     # ------------------------------------------------ disk
 

@@ -191,193 +191,72 @@ class Harness:
 LOWER = "abcdefghijklmnopqrstuvwxyz"
 UPPER = LOWER.upper()
 MIXED = "".join(u + l for u, l in zip(UPPER, LOWER))  # AaBbCc...
-FAKE_BEARER = LOWER[:6] + "1234567890" + LOWER[-3:]
 FAKE_GITHUB = "gh" + "p_" + LOWER + "0123"
-FAKE_AWS_KEY_ID = "AK" + "IA" + UPPER[:16]
-FAKE_OPENAI = "s" + "k-" + "proj-" + LOWER[:22]
-FAKE_SLACK = "xo" + "xb-" + "123456789012-" + LOWER[:10]
-FAKE_BASE64 = base64.b64encode(b"secret-that-is-long-enough-to-matter\xd1").decode()
 FAKE_HEX = hashlib.sha256(b"fixture").hexdigest()
 FAKE_COOKIE = FAKE_HEX[:16]
-FAKE_SESSION = FAKE_HEX[16:24]
 FAKE_API_KEY = "sek" + "rit-value-1"
-FAKE_STRIPE_LIKE = "tok" + "_live_" + "98765"
 FAKE_STRIPE_SECRET = "s" + "k_" + "live_" + LOWER[:12] + "4321"
 FAKE_DIGITLESS = MIXED[:34]
-FAKE_PADDED_B64 = base64.b64encode(b"BaselineSecretValueAbcdef").decode()
 FAKE_JWT = ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
                     for part in (b'{"alg":"HS256"}', b'{"sub":"x"}', b"BaselineSecretValueAbcdef"))
-FAKE_DIGITLESS_SECRET = "/".join([MIXED[:10], MIXED[10:22] + "+" + MIXED[22:32], MIXED[32:37]])  # 40, no digits
-FAKE_SLASHED_32 = MIXED[:15] + "/" + MIXED[15:31]  # 32 characters, no digits
 PW = "hunter" + "2"
 
 
-class RedactionTest(unittest.TestCase):
-    CASES = [
-        (f"curl -H 'Authorization: Bearer {FAKE_BEARER}' https://x", FAKE_BEARER),
-        (f"psql postgres://admin:{PW}@db.internal:5432/app", PW),
-        (f"redis-cli -u redis://:{PW}@cache:6379", PW),
-        (f"node app.js --api-key {FAKE_API_KEY}", FAKE_API_KEY),
-        (f"node app.js --token={FAKE_STRIPE_LIKE}", FAKE_STRIPE_LIKE),
-        (f"GITHUB_TOKEN={FAKE_GITHUB} npm publish", FAKE_GITHUB),
-        (f"export AWS_ACCESS_KEY_ID={FAKE_AWS_KEY_ID}", FAKE_AWS_KEY_ID),
-        (f"key in log {FAKE_AWS_KEY_ID} here", FAKE_AWS_KEY_ID),
-        (f"OPENAI {FAKE_OPENAI} used", FAKE_OPENAI),
-        (f"slack {FAKE_SLACK} posted", FAKE_SLACK),
-        ('{"password": "pa ss word"}', "pa ss word"),
-        (f"session_id: {FAKE_SESSION}", FAKE_SESSION),
-        (f"blob {FAKE_BASE64} end", FAKE_BASE64),
-        (f"hash {FAKE_HEX}", FAKE_HEX[:32]),
-        (f"cookie=SID={FAKE_COOKIE}; Path=/", FAKE_COOKIE),
-    ]
-    KEPT = [
-        "node /home/ubuntu/Software/telegram-control-runaway-watch/node_modules/.bin/jest --runInBand",
-        "blender -b /home/ubuntu/renders/scene-2026-12-02.blend -o /tmp/out_####",
-        "npx tsc --noEmit -p tsconfig.json",
-        "docker run -p 8080:80 nginx",
-        "curl --user-agent probe https://x",
-        "echo done | tee log.txt",
-        "rsync --bypass x y",
-        "ffmpeg -i in.mp4 --passthrough out.mp4",
-        "htpasswd -D /etc/nginx/htpasswd alice",
+class CommandSummaryTest(unittest.TestCase):
+    """A command is logged as a summary: the program, for an interpreter or runner its script, module or
+    subcommand, the names of options, and how many other arguments there were. Never an argument's value."""
+
+    SUMMARIES = [
+        (["node", "/home/ubuntu/w/node_modules/.bin/jest", "--runInBand", "a", "b", "c"], "node jest --runInBand (+3 args)"),
+        (["/usr/bin/python3.11", "-u", "/srv/app/train.py", "--epochs", "3"], "python3.11 -u train.py --epochs (+1 arg)"),
+        (["python3", "-m", "pytest", "-x", "tests/unit"], "python3 -m pytest -x (+1 arg)"),
+        (["python3", "-c", "import os; print(1)"], "python3 -c (+1 arg)"),
+        (["node", "--max-old-space-size=4096", "jest"], "node --max-old-space-size jest"),
+        (["node", "-r", "dotenv/config", "app.js"], "node -r (+2 args)"),
+        (["/bin/bash", "-lc", "PORT=1 npm test"], "bash -lc npm (+1 arg)"),
+        (["sh", "deploy/run.sh", "--fast"], "sh run.sh --fast"),
+        (["npx", "tsc", "--noEmit", "-p", "tsconfig.json"], "npx tsc --noEmit -p (+1 arg)"),
+        (["pnpm", "exec", "vitest", "run"], "pnpm exec vitest (+1 arg)"),
+        (["yarn", "dlx", "create-thing", "app"], "yarn dlx create-thing (+1 arg)"),
+        (["npm", "run", "dev"], "npm run dev"),
+        (["uv", "run", "pytest", "-q"], "uv run pytest -q"),
+        (["deno", "run", "--allow-net", "server.ts"], "deno run --allow-net (+1 arg)"),
+        (["blender", "-b", "/home/ubuntu/renders/scene.blend", "-a"], "blender -b -a (+1 arg)"),
+        (["mysql", "-uroot", "-p" + PW, "app"], "mysql -u -p (+1 arg)"),
+        (["tool", "--client-secret", "--looks-like-a-flag value"], "tool --client-secret (+1 arg)"),
     ]
 
-    def test_secrets_are_redacted(self):
-        for text, secret in self.CASES:
-            with self.subTest(text=text):
-                out = rw.redact(text)
-                self.assertNotIn(secret, out)
-                self.assertIn("[REDACTED]", out)
+    def test_a_summary_names_the_program_script_and_options(self):
+        for argv, expected in self.SUMMARIES:
+            with self.subTest(argv=argv):
+                self.assertEqual(rw.P(comm=argv[0][:15], cmdline=tuple(argv)).command(), expected)
+        title = rw.P(comm="postgres", cmdline=("postgres: app app 127.0.0.1(5555) idle",))
+        self.assertEqual(title.command(), "postgres")
+        self.assertEqual(rw.P(comm="kworker/0:1", cmdline=()).command(), "[kworker/0:1]")
 
-    def test_ordinary_commands_survive(self):
-        for text in self.KEPT:
-            with self.subTest(text=text):
-                self.assertEqual(rw.redact(text), text)
-                self.assertEqual(rw.redact_argv(text.split(" ")), text)
-
-    def test_secrets_given_to_well_known_tools_are_redacted_as_argv_and_inside_shell_strings(self):
-        """S1-6: curl -u, sshpass -p, docker login -p, redis-cli -a, openssl pass:, mysql -p, echo | sudo -S."""
-        commands = [
-            f"curl -u admin:{PW} https://x",
-            f"curl -s -uadmin:{PW} https://x",
-            f"curl --user=admin:{PW} https://x",
-            f"sshpass -p {PW} ssh host",
-            f"sshpass -p{PW} ssh host",
-            f"docker login -u me -p {PW} registry.example",
-            f"docker login --password={PW} registry.example",
-            f"redis-cli -h cache -a {PW} ping",
-            f"openssl enc -aes256 -pass pass:{PW} -in f",
-            f"openssl rsa -passin pass:{PW} -in key.pem",
-            f"mysql -uroot -p{PW} app",
-            f"echo {PW} | sudo -S apt-get update",
-            f"printf '%s\\n' {PW} | sudo --stdin true",
-            f"htpasswd -b /etc/nginx/htpasswd alice {PW}",
-            f"htpasswd -nbB alice {PW}",
-            f"twine upload -u __token__ -p {PW} dist/*",
-            f"twine upload --password={PW} dist/*",
-            f"lftp -u alice,{PW} sftp://files.example",
-            f"smbclient //srv/share -U alice%{PW}",
-            f"smbclient //srv/share --user=alice%{PW}",
-            f"node migrate.js --db-pass {PW}",
-            f"tool --pass={PW} run",
-        ]
-        for command in commands:
-            # A pipe exists only inside a shell string, so `echo x | sudo -S` is checked there alone.
-            forms = [["bash", "-c", f"cd /srv && {command} && echo ok"]] + ([] if "|" in command else [command.split(" ")])
+    def test_no_argument_value_reaches_a_summary(self):
+        secrets = [PW, FAKE_GITHUB, FAKE_API_KEY, FAKE_HEX, FAKE_DIGITLESS, FAKE_JWT, FAKE_STRIPE_SECRET]
+        for secret in secrets:
+            forms = [
+                ["tool", secret], ["tool", "--key", secret], ["tool", "-k", secret], ["tool", "-p" + secret],
+                ["tool", "--opaque=" + secret], ["curl", "-u", "admin:" + secret, "https://x"],
+                ["node", "app.js", secret], ["node", "--inspect", secret, "app.js"],
+                ["python3", "-W", secret, "x.py"], ["python3", "-c", "print('" + secret + "')"],
+                ["bash", "-s", secret], ["bash", "-c", "curl -u admin:" + secret + " https://x"],
+                ["bash", "-c", "TOKEN=" + secret + " node x.js"], ["npm", "--_authToken", secret, "publish"],
+                ["npx", "--registry", secret, "pkg"], ["env", "API_TOKEN=" + secret, "node", "x.js"],
+                ["psql", "postgres://admin:" + secret + "@db/app"], ["redis-cli", "-a", secret, "ping"],
+            ]
             for argv in forms:
                 with self.subTest(argv=argv):
-                    out = rw.redact_argv(argv)
-                    self.assertNotIn(PW, out)
-                    self.assertIn("[REDACTED]", out)
+                    self.assertNotIn(secret[:6], rw.P(comm=argv[0], cmdline=tuple(argv)).command())
 
-    def test_the_user_is_kept_where_a_tool_takes_user_and_password_together(self):
-        self.assertEqual(rw.redact_argv(["lftp", "-u", f"alice,{PW}", "host"]), "lftp -u alice,[REDACTED] host")
-        self.assertEqual(rw.redact_argv(["smbclient", "//s/x", "-U", f"alice%{PW}"]), "smbclient //s/x -U alice%[REDACTED]")
-        self.assertEqual(rw.redact_argv(["htpasswd", "-b", "f", "alice", PW]), "htpasswd -b f alice [REDACTED]")
-
-    def test_curl_user_values_are_hidden_whole_because_the_user_half_is_often_the_token(self):
-        for value in (f"{FAKE_GITHUB}:x-oauth-basic", f"{FAKE_STRIPE_SECRET}:", f"alice:{PW}"):
-            for argv in (["curl", "-u", value, "https://x"], ["curl", f"-u{value}", "https://x"],
-                         ["curl", f"--user={value}", "https://x"], ["bash", "-c", f"curl -s -u {value} https://x | jq ."]):
-                with self.subTest(argv=argv):
-                    out = rw.redact_argv(argv)
-                    self.assertNotIn(value.split(":")[0], out)
-                    self.assertNotIn(value, out)
-                    self.assertIn("[REDACTED]", out)
-
-    def test_a_token_shaped_user_half_is_redacted_too(self):
-        for user in (FAKE_GITHUB, FAKE_AWS_KEY_ID, FAKE_HEX):
-            for argv in (["lftp", "-u", f"{user},{PW}", "sftp://h"], ["smbclient", "//s/x", "-U", f"{user}%{PW}"],
-                         ["smbclient", "//s/x", f"--user={user}%{PW}"],
-                         ["bash", "-c", f"lftp -u {user},{PW} sftp://h"], ["bash", "-c", f"smbclient //s/x -U {user}%{PW}"]):
-                with self.subTest(argv=argv):
-                    out = rw.redact_argv(argv)
-                    self.assertNotIn(user[:12], out)
-                    self.assertNotIn(PW, out)
-
-    def test_argv_values_with_spaces_are_redacted_before_joining(self):
-        for argv, secret in ((["curl", "--password", "two words here"], "words here"),
-                             (["env", "API_TOKEN=a b c", "node", "x.js"], "a b c"),
-                             (["mysql", "-psecret pass"], "secret pass"),
-                             (["tool", "--client-secret", "--looks-like-a-flag value"], "looks-like")):
-            with self.subTest(argv=argv):
-                out = rw.redact_argv(argv)
-                self.assertNotIn(secret, out)
-                self.assertIn("[REDACTED]", out)
-        self.assertEqual(rw.redact_argv(["npx", "jest", "--runInBand"]), "npx jest --runInBand")
-
-    def test_base64_without_digits_is_redacted(self):
-        for token in (FAKE_DIGITLESS, FAKE_PADDED_B64, FAKE_JWT):
-            self.assertNotIn(token[:20], rw.redact(f"x {token} y"), token)
-        for token in (FAKE_DIGITLESS_SECRET, FAKE_SLASHED_32):
-            with self.subTest(length=len(token)):
-                for text in (rw.redact(f"x {token} y"), rw.redact_argv(["tool", token])):
-                    self.assertNotIn(token[10:20], text)
-                    self.assertIn("[REDACTED]", text)
-
-
-class ClipTest(unittest.TestCase):
-    """S1-4: each argument is cut to 256 characters and the command line to 4 KB before any redaction."""
-
-    def test_a_128_kb_argument_costs_no_more_than_a_16_kb_one(self):
-        """Measured against itself on the same machine, not a wall-clock bound, so a slow CI runner cannot fail
-        it. With the input 8 times larger, a cost linear in it is 8 times higher and a quadratic one 64 times."""
-        def fastest(call):
-            best = math.inf
-            for _ in range(3):
-                start = time.perf_counter()
-                call()
-                best = min(best, time.perf_counter() - start)
-            return best
-
-        def calls(arg):
-            many = ["x"] + [arg[:300]] * (len(arg) // 320)
-            return {"one argument": lambda: rw.redact_argv(["node", arg]),
-                    "bash -c": lambda: rw.redact_argv(["bash", "-c", arg]),
-                    "many arguments": lambda: rw.redact_argv(many),
-                    "text": lambda: rw.redact(arg)}
-
-        pieces = {"one long word": "a", "dotted": "a.", "sensitive names": "--token-", "repeated curl": "curl -u ",
-                  "repeated echo": "echo x ", "mixed case": MIXED}
-        rw.redact_argv(["warm", "up"])
-        for name, piece in pieces.items():
-            small = calls(piece * (16 * 1024 // len(piece)))
-            big = calls(piece * (128 * 1024 // len(piece)))
-            for form, call in big.items():
-                with self.subTest(shape=name, form=form):
-                    self.assertLess(len(call()), rw.ARGV_MAX_CHARS + 2048)
-                    self.assertLess(fastest(call), 3 * fastest(small[form]) + 0.002)
-
-    def test_a_cut_never_leaves_the_head_of_a_token(self):
-        arg = "x " * 120 + FAKE_GITHUB + " tail"  # the token straddles the 256-character cut
-        out = rw.redact_argv(["bash", "-c", arg])
-        self.assertNotIn(FAKE_GITHUB[:6], out)
-        self.assertTrue(out.endswith("[...]"))
-        self.assertEqual(rw.clip_argv(["a" * 300]), ["[...]"])
-        self.assertEqual(rw.clip_argv(["ok", "fine"]), ["ok", "fine"])
-        argv = rw.clip_argv(["y" * 200] * 100)
-        self.assertEqual(argv[-1], "[...]")
-        self.assertLessEqual(sum(len(a) + 1 for a in argv), rw.ARGV_MAX_CHARS + 6)
+    def test_only_the_first_4_kb_of_a_command_line_is_read(self):
+        h = Harness(self)
+        h.host.add(700, 500, "node", ["node", "x.js"] + ["a" * 1000] * 100)
+        argv = h.host.fs.cmdline(700)
+        self.assertEqual(argv[:2], ("node", "x.js"))
+        self.assertEqual(len("\0".join(argv)), 4096)
 
     def test_labels_are_built_only_for_logged_events(self):
         h = Harness(self)
@@ -385,9 +264,9 @@ class ClipTest(unittest.TestCase):
         for pid in range(1100, 1160):
             h.host.add(pid, 1000, "node", ["node", "worker.js", "--id", str(pid)], rss=0.01 * GB)
         calls = []
-        real = rw.redact_argv
-        rw.redact_argv = lambda argv: calls.append(argv) or real(argv)
-        self.addCleanup(setattr, rw, "redact_argv", real)
+        real = rw.summarize
+        rw.summarize = lambda argv, comm: calls.append(argv) or real(argv, comm)
+        self.addCleanup(setattr, rw, "summarize", real)
         h.run(T0, T0 + 600)
         self.assertEqual(list(h.wd.events), [])
         self.assertEqual(calls, [])
@@ -647,7 +526,7 @@ class WouldStopTest(unittest.TestCase):
         self.assertEqual(len(stops), 1)  # once per unit per 30 min
         stop = stops[0]
         self.assertEqual(stop["target"]["pid"], 2001)
-        self.assertEqual(stop["target"]["command"], "blender -b scene.blend")
+        self.assertEqual(stop["target"]["command"], "blender -b (+1 arg)")
         self.assertEqual((stop["rank"], stop["of"]), (1, 1))
         self.assertEqual(stop["owner"], "t1")
         self.assertEqual(stop["lease"]["name"], "render")
@@ -993,9 +872,6 @@ class OutputTest(unittest.TestCase):
         longest = max(len(line.encode()) for line in h.lines)
         print(f"\nlongest line {longest} bytes over {len(h.lines)} lines")
         self.assertLess(longest, 16 * 1024)
-        for line in h.lines:
-            for row in json.loads(line).get("units", []):
-                self.assertLessEqual(len(row["command"]), rw.TABLE_COMMAND_CHARS + 5)
 
     def test_any_record_is_cut_to_the_line_limit(self):
         huge = {"t": T0, "event": "warn", "host": "h", "unit": "\u00fc" * 5000,
@@ -1016,16 +892,27 @@ class OutputTest(unittest.TestCase):
         self.assertNotRegex(lines[0], "[\x00-\x1f\x7f-\x9f]")
         self.assertEqual(json.loads(lines[0])["command"], "a\x1b[31mb\nc\u009bd")
 
-    def test_every_logged_event_is_redacted_json(self):
-        h, before = runaway(self, cmd=("blender", "-b", "scene.blend", "--api-key", FAKE_API_KEY))
-        h.run(T0, T0 + 3600, before=before)
-        self.assertTrue(h.lines)
+    def test_every_event_logs_commands_as_summaries(self):
+        """The unit's command, would-stop's target, the host table's rows and the disk writers."""
+        cmd = ("blender", "-b", "/home/ubuntu/renders/scene.blend", "--render-key", FAKE_API_KEY, "-o", FAKE_HEX)
+        h, before = runaway(self, cmd=cmd)
+
+        def writing(t):
+            before(t)
+            h.host.set(2001, wbytes=int((t - T0) * 40 * 2 ** 20))
+            h.host.disk_free = 2 * GB
+        h.run(T0, T0 + 3600, before=writing)
+        summary = "blender -b --render-key -o (+3 args)"
+        events = {e["event"]: e for e in h.events()}
+        self.assertTrue({"notice", "would-stop", "host-critical", "disk-critical"} <= events.keys(), events.keys())
+        self.assertEqual(events["notice"]["command"], summary)
+        self.assertEqual(events["would-stop"]["target"]["command"], summary)
+        self.assertIn(summary, [row["command"] for row in events["host-critical"]["units"]])
+        self.assertEqual(events["disk-critical"]["writers"][0]["command"], summary)
         for line in h.lines:
-            record = json.loads(line)
-            self.assertIn("event", record)
-            self.assertIn("host", record)
-        self.assertNotIn(FAKE_API_KEY, h.output())
-        self.assertIn("--api-key [REDACTED]", h.output())
+            self.assertIn("host", json.loads(line))
+        for value in (FAKE_API_KEY, FAKE_HEX[:12], "scene.blend", "renders"):
+            self.assertNotIn(value, h.output())
 
     def test_off_linux_it_says_so_and_exits(self):
         if rw.LINUX:
