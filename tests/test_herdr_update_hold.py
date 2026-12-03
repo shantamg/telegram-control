@@ -205,6 +205,12 @@ def install_launcher(home, deploy, release="app-first"):
                         'herdr-telegram "$@"\n')
 
 
+def ls_remote(revision):
+    """Fake subprocess.run answering git ls-remote for main with this revision."""
+    return Mock(return_value=subprocess.CompletedProcess(
+        [], 0, f"{revision}\trefs/heads/main\n", ""))
+
+
 class HoldCommandTest(unittest.TestCase):
     def home(self, install=True):
         directory = tempfile.TemporaryDirectory()
@@ -226,7 +232,8 @@ class HoldCommandTest(unittest.TestCase):
                              str(deploy / ".hold-updates"))
             self.assertEqual(herdr_run.hold_reason(deploy), "canary")
             self.assertEqual(herdr_host.hold_status(home)["reason"], "canary")
-            herdr_host.release(home)
+            with patch.object(herdr_host.subprocess, "run", ls_remote(NEW)):
+                herdr_host.release(home, NEW)
             self.assertIsNone(herdr_run.hold_reason(deploy))
         self.assertFalse(other.exists())
 
@@ -304,18 +311,66 @@ class HoldCommandTest(unittest.TestCase):
             self.assertEqual((status["release"], status["revision"], status["held"]),
                              (str(deploy / "app-first"), None, True))
             self.assertEqual(run.call_count, 1)
+            with self.assertRaisesRegex(ValueError, "Could not read main on origin"):
+                herdr_host.release(home, OLD)
+            self.assertEqual(herdr_run.hold_reason(deploy), "canary")
+            (deploy / ".hold-updates").unlink()
             self.assertEqual(herdr_host.release(home), {
                 "held": False, "hold_file": str(deploy / ".hold-updates")})
-            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_count, 2)
 
     def test_release_keeps_the_hold_if_the_check_time_cannot_be_cleared(self):
         home, deploy = self.home()
         herdr_host.hold(home, "canary")
         (deploy / ".last-update-check").mkdir()
         (deploy / ".last-update-check/blocker").touch()
-        with self.assertRaises(OSError):
-            herdr_host.release(home)
+        with self.assertRaises(OSError), patch.object(herdr_host.subprocess, "run", ls_remote(NEW)):
+            herdr_host.release(home, NEW)
         self.assertEqual(herdr_run.hold_reason(deploy), "canary")
+
+    def test_release_of_a_held_host_needs_the_verified_main_revision(self):
+        home, deploy = self.home()
+        herdr_host.hold(home, "canary")
+        checked = deploy / ".last-update-check"
+        checked.touch()
+        run = ls_remote(NEW)
+        with patch.object(herdr_host.subprocess, "run", run):
+            with self.assertRaisesRegex(ValueError, "--verified"):
+                herdr_host.release(home)
+            run.assert_not_called()
+            with self.assertRaises(ValueError) as refused:
+                herdr_host.release(home, OLD)
+            self.assertIn(f"main on origin is {NEW}, not the verified {OLD}", str(refused.exception))
+            self.assertIn("Nothing was changed", str(refused.exception))
+            self.assertEqual(run.call_args.args[0],
+                             ["git", "-C", str(deploy / "app"), "ls-remote", "--exit-code",
+                              "origin", "refs/heads/main"])
+            self.assertEqual((herdr_run.hold_reason(deploy), checked.exists()), ("canary", True))
+            self.assertFalse(herdr_host.release(home, NEW)["held"])
+        self.assertEqual((herdr_run.hold_reason(deploy), checked.exists()), (None, False))
+
+    def test_release_keeps_the_hold_when_main_cannot_be_read(self):
+        home, deploy = self.home()
+        herdr_host.hold(home, "canary")
+        for run in (Mock(return_value=subprocess.CompletedProcess([], 128, "", "offline")),
+                    ls_remote("not-a-revision"),
+                    Mock(side_effect=subprocess.TimeoutExpired("git", 30))):
+            with patch.object(herdr_host.subprocess, "run", run), \
+                    self.assertRaisesRegex(ValueError, "Could not read main on origin.*Nothing was changed"):
+                herdr_host.release(home, NEW)
+            self.assertEqual(herdr_run.hold_reason(deploy), "canary")
+
+    def test_hold_refuses_while_a_receiver_reload_is_pending(self):
+        home, deploy = self.home()
+        (deploy / ".receiver-reload-pending").touch()
+        with self.assertRaises(ValueError) as refused:
+            herdr_host.hold(home, "canary")
+        self.assertIn("receiver reload is pending", str(refused.exception))
+        self.assertIn("Nothing was changed", str(refused.exception))
+        self.assertFalse((deploy / ".hold-updates").exists())
+        self.assertTrue(herdr_host.hold_status(home)["receiver_reload_pending"])
+        (deploy / ".receiver-reload-pending").unlink()
+        self.assertTrue(herdr_host.hold(home, "canary")["held"])
 
     def test_host_reader_matches_the_launcher(self):
         _, deploy = self.home()
@@ -354,8 +409,10 @@ class HoldCommandTest(unittest.TestCase):
             checkout.mkdir(parents=True)
             env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME="", XDG_DATA_HOME="",
                        GIT_CONFIG_GLOBAL=os.devnull)
-            for args in (("init", "-q"), ("-c", "user.name=t", "-c", "user.email=t@example.test",
-                                          "commit", "-q", "--allow-empty", "-m", "first")):
+            for args in (("init", "-q", "-b", "main"),
+                         ("-c", "user.name=t", "-c", "user.email=t@example.test",
+                          "commit", "-q", "--allow-empty", "-m", "first"),
+                         ("remote", "add", "origin", str(checkout))):
                 subprocess.run(["git", "-C", str(checkout), *args], check=True, env=env)
             revision = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"],
                                                text=True).strip()
@@ -380,7 +437,15 @@ class HoldCommandTest(unittest.TestCase):
             self.assertIn("submitted before the hold still runs", status["note"])
 
             (deploy / ".last-update-check").touch()
-            self.assertFalse(json.loads(host("release").stdout)["held"])
+            for args in ((), ("--verified", "c" * 40)):
+                refused = host("release", *args, check=False)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn("Nothing was changed", refused.stderr)
+                self.assertTrue((deploy / ".hold-updates").exists())
+            for bad in ("abc", revision.upper()[:39], "z" * 40):
+                self.assertEqual(host("release", "--verified", bad, check=False).returncode, 2)
+            self.assertEqual(host("hold-status", "--verified", revision, check=False).returncode, 2)
+            self.assertFalse(json.loads(host("release", "--verified", revision).stdout)["held"])
             self.assertFalse((deploy / ".hold-updates").exists())
             self.assertFalse((deploy / ".last-update-check").exists())
             self.assertEqual(host("release").returncode, 0)
@@ -394,6 +459,11 @@ class HoldCommandTest(unittest.TestCase):
             self.assertEqual(herdr_run.hold_reason(deploy), "still held")
 
             (home / ".local/bin/herdr-telegram").unlink()
+            (deploy / ".receiver-reload-pending").touch()
+            refused = host("hold", "another reason", check=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("receiver reload is pending", refused.stderr)
+            self.assertEqual(herdr_run.hold_reason(deploy), "still held")
             refused = host("release", check=False)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("No installed Herdr launcher", refused.stderr)
