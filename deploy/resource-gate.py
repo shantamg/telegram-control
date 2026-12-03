@@ -13,6 +13,7 @@ gate install | gate uninstall   wire or unwire the hooks and the `gate` command 
 from __future__ import annotations
 
 import argparse
+import collections
 import fcntl
 import json
 import math
@@ -316,7 +317,7 @@ def leases() -> list[dict]:
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
                 path.unlink()
-                (STATE / "scopes" / f"{lease['pid']}.json").unlink(missing_ok=True)
+                log_lost_gate(lease)
         except (OSError, ValueError, KeyError):
             pass
     return found
@@ -880,7 +881,10 @@ def run_forwarded(argv: list[str], received: list[dict], on_signal=lambda: None,
         try:
             thread.start()
         except RuntimeError as exc:
-            print(f"gate: {exc}; forwarding signals without naming their senders.", file=sys.stderr)
+            try:
+                print(f"gate: {exc}; forwarding signals without naming their senders.", file=sys.stderr)
+            except Exception:
+                pass
         else:
             thread.join()
         if child.returncode is not None:
@@ -895,7 +899,10 @@ def forward_with_senders(child: subprocess.Popen, received: list[dict], on_signa
     while child.poll() is None:
         info = wait(WAITED, 0.2)
         if info and info.si_signo in FORWARDED:
-            entry = sender(info)
+            try:
+                entry = sender(info)
+            except Exception as exc:
+                entry = {"signal": signal.Signals(info.si_signo).name, "sender_error": f"{type(exc).__name__}: {exc}"}
             error = forward(child, info.si_signo)
             try:
                 received.append({**entry, "forward_error": error} if error else entry)
@@ -1128,27 +1135,68 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
         result, lost = {}, "never_started"
     else:
         lost = None if "peak_bytes" in result else "killed"
-    peak = result.get("peak_bytes")
-    # The wrapper's own entries include the copy of each signal this gate forwarded to it; drop those.
-    senders = [*({"layer": "gate", **sent} for sent in signal_from),
-               *({"layer": "wrapper", **sent} for sent in result.get("signal_from", [])
-                 if sent.get("pid") != record["pid"])]
-    entry = {"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
-             "cwd": record["cwd"], "command": record["command"], "peak_bytes": peak,
-             "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
-             "oom_kill": result.get("oom_kill"), **({"wrapper_lost": lost} if lost else {}),
-             **({"signal_from": senders} if senders else {}), **({"caller_gone": True} if caller_gone else {})}
+    entry = {**run_record(record, result, signal_from), "duration_s": round(time.time() - started, 1),
+             "exit": code, "limit_bytes": limit, **({"wrapper_lost": lost} if lost else {}),
+             **({"caller_gone": True} if caller_gone else {})}
     try:
         log_peak(entry)
     except OSError:
         pass
     if result.get("oom_kill"):
+        peak = entry["peak_bytes"]
         numbers = [*([f"peak {fmt_size(peak)}"] if peak is not None else []),
                    *([f"limit {fmt_size(limit)}"] if limit else [])]
         shown = text.splitlines()[0] + (" ..." if "\n" in text else "")
         detail = f" ({', '.join(numbers)})" if numbers else ""
-        print(f"gate: a process in {shown} was killed for memory{detail}.", file=sys.stderr)
+        try:
+            print(f"gate: a process in {shown} was killed for memory{detail}.", file=sys.stderr)
+        except Exception:
+            pass
     return code
+
+
+def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
+    """The record fields a run's lease, its wrapper's scope file and the gate's own senders give. A scope-file
+    field of the wrong shape counts as missing."""
+    peak = result.get("peak_bytes")
+    listed = result.get("signal_from")
+    senders = [{"layer": "gate", **sent} for sent in signal_from]
+    # The wrapper also names the copy of each signal the gate forwarded to it. Drop one such copy per signal the
+    # gate named; a gate forwarding with handlers names none, and then the copy is the only trace of the signal.
+    unnamed = collections.Counter(sent.get("signal") for sent in signal_from)
+    for sent in listed if isinstance(listed, list) else []:
+        if not isinstance(sent, dict):
+            continue
+        if sent.get("pid") == lease.get("pid") and unnamed[sent.get("signal")]:
+            unnamed[sent.get("signal")] -= 1
+        else:
+            senders.append({"layer": "wrapper", **sent})
+    return {"ts": time.time(), "host": HOST, "pool": lease.get("pool"), "terminal": lease.get("terminal"),
+            "cwd": lease.get("cwd"), "command": lease.get("command"),
+            "peak_bytes": peak if type(peak) is int else None, "oom_kill": result.get("oom_kill"),
+            **({"signal_from": senders} if senders else {})}
+
+
+def log_lost_gate(lease: dict) -> None:
+    """Log the run of a dead gate (one killed before finish_run) from the scope file its wrapper wrote, then
+    remove the file. Renaming it first claims it, so reclaimers racing on the same lease log it once."""
+    scope = STATE / "scopes" / f"{lease['pid']}.json"
+    claimed = scope.with_name(f".{scope.name}.lost-{os.getpid()}")
+    try:
+        scope.rename(claimed)
+    except OSError:
+        return
+    try:
+        result = json.loads(claimed.read_text())
+        if isinstance(result, dict):
+            log_peak({**run_record(lease, result), "duration_s": None, "exit": None, "limit_bytes": None,
+                      "gate_lost": True})
+    except (OSError, ValueError):
+        pass
+    try:
+        claimed.unlink()
+    except OSError:
+        pass
 
 
 def log_peak(entry: dict) -> None:

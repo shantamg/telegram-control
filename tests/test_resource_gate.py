@@ -415,6 +415,13 @@ exec "$@"
 """
 
 
+class DeadStream(io.StringIO):
+    """stderr whose reader is gone: every write fails, as on a closed pipe or a hung-up terminal."""
+
+    def write(self, _text):
+        raise OSError(5, "Input/output error")
+
+
 class MemoryTest(unittest.TestCase):
     """Memory admission, limits and peaks against fake /proc and cgroup files; no real cgroup or systemd is touched."""
 
@@ -790,6 +797,85 @@ class MemoryTest(unittest.TestCase):
                          ([{"layer": "gate", **from_gate}, {"layer": "wrapper", **from_wrapper}], True, GiB))
         self.assertNotIn("wrapper_lost", entry)
 
+    def test_a_scope_file_with_wrong_shaped_fields_still_logs_the_run(self):
+        good = {"signal": "SIGTERM", "pid": 1, "uid": 0, "si_code": 0, "comm": "systemd"}
+        cases = (("signal_from holds a number", {"signal_from": [1, good]}, GiB, [good]),
+                 ("signal_from is a number", {"signal_from": 5}, GiB, []),
+                 ("signal_from is a string", {"signal_from": "ab"}, GiB, []),
+                 ("peak is a string", {"peak_bytes": "8G"}, None, []),
+                 ("peak is a list", {"peak_bytes": [1]}, None, []))
+        for name, fields, peak, senders in cases:
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.sidecar(**{"peak_bytes": GiB, "oom_kill": 1, **fields})
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137,
+                                           time.time(), None)
+                self.assertEqual(code, 137)
+                [entry] = self.log_entries()
+                self.assertEqual((entry["peak_bytes"], entry.get("signal_from", [])),
+                                 (peak, [{"layer": "wrapper", **sent} for sent in senders]))
+                self.assertIn("killed for memory", err.getvalue())
+
+    def test_a_memory_kill_message_to_a_dead_stderr_keeps_the_record_and_exit_code(self):
+        sidecar = self.sidecar(peak_bytes=GiB, oom_kill=1)
+        with contextlib.redirect_stderr(DeadStream()):
+            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137,
+                                   time.time(), None)
+        self.assertEqual(code, 137)
+        self.assertEqual(len(self.log_entries()), 1)
+
+    def test_the_gates_forwarded_copy_is_dropped_only_when_the_gate_named_that_signal(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        copy = {"signal": "SIGTERM", "pid": record["pid"], "uid": 1000, "si_code": 0, "comm": "python3"}
+        named = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "kill"}
+        other = {**named, "signal": "SIGINT"}
+        cases = (("gate named nothing (handler fallback)", [], [copy], [{"layer": "wrapper", **copy}]),
+                 ("gate named another signal", [other], [copy],
+                  [{"layer": "gate", **other}, {"layer": "wrapper", **copy}]),
+                 ("gate named it", [named], [copy], [{"layer": "gate", **named}]),
+                 ("gate named one of two", [named], [copy, copy],
+                  [{"layer": "gate", **named}, {"layer": "wrapper", **copy}]))
+        for name, from_gate, from_wrapper, expected in cases:
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.sidecar(peak_bytes=GiB, oom_kill=0, signal_from=from_wrapper)
+                self.assertEqual(gate.finish_run(record, "npm test", sidecar, 143, time.time(), None, from_gate), 143)
+                [entry] = self.log_entries()
+                self.assertEqual(entry["signal_from"], expected)
+
+    def test_a_killed_gates_scope_file_is_logged_once_when_its_lease_is_reclaimed(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        sent = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "kill"}
+        lease = {**gate.lease_record("heavy", "app", "npm test", slot=1), "pid": dead.pid}
+        cases = (("wrapper finished", {"peak_bytes": 3 * GiB, "oom_kill": 1, "signal_from": [sent]}, 3 * GiB, 1),
+                 ("wrapper started", {"signal_from": [sent]}, None, None))
+        for name, numbers, peak, oom_kill in cases:
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                gate.write_json(self.state / "heavy-1.json", lease)
+                gate.write_json(self.state / f"wait-{dead.pid}.json", {**lease, "pool": "wait:heavy"})
+                self.sidecar(pid=dead.pid, **numbers)
+                barrier = threading.Barrier(8)
+                reclaimers = [threading.Thread(target=lambda: (barrier.wait(), gate.leases())) for _ in range(8)]
+                for reclaimer in reclaimers:
+                    reclaimer.start()
+                for reclaimer in reclaimers:
+                    reclaimer.join()
+                self.assertEqual(gate.leases(), [])
+                [entry] = self.log_entries()
+                self.assertEqual((entry["exit"], entry["gate_lost"], entry["command"], entry["pool"],
+                                  entry["peak_bytes"], entry["oom_kill"], entry["signal_from"]),
+                                 (None, True, "npm test", "heavy", peak, oom_kill, [{"layer": "wrapper", **sent}]))
+                self.assertNotIn("wrapper_lost", entry)
+                self.assertEqual(list((self.state / "scopes").iterdir()), [])
+        (self.state / "memory.jsonl").unlink()
+        gate.write_json(self.state / "heavy-1.json", lease)
+        self.assertEqual(gate.leases(), [])
+        self.assertFalse((self.state / "memory.jsonl").exists())
+
     def test_a_caller_that_died_while_the_run_was_queued_is_recorded(self):
         bindir = self.root / "bin"
         bindir.mkdir()
@@ -1028,7 +1114,8 @@ class MemoryTest(unittest.TestCase):
     def test_wrapper_starts_the_command_with_the_signal_mask_it_found(self):
         self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", "sh", "-c", "kill -HUP $$"), 128 + 1)
         probe = ("import signal, sys; blocked = signal.pthread_sigmask(signal.SIG_BLOCK, []); "
-                 "sys.exit(5 if signal.SIGTERM in blocked and not blocked & {signal.SIGINT, signal.SIGHUP} else 6)")
+                 "sys.exit(5 if signal.SIGTERM in blocked and not blocked & {signal.SIGINT, signal.SIGHUP, "
+                 "signal.SIGCHLD} else 6)")
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
         self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, previous)
         self.assertEqual(self.in_wrapper(self.state / "scopes/1.json", sys.executable, "-c", probe), 5)
@@ -1207,6 +1294,41 @@ class ForwardTest(unittest.TestCase):
                          [("SIGTERM", "PermissionError: [Errno 1] Operation not permitted"), ("SIGINT", None)])
         self.assertEqual(len(saves), 2)
         self.assertIn("gate: could not pass SIGTERM on to pid 4242", err.getvalue())
+
+    def test_a_dead_stderr_does_not_stop_the_fallback_when_the_thread_cannot_start(self):
+        with mock.patch.object(gate.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
+                contextlib.redirect_stderr(DeadStream()):
+            self.assertEqual(self.forwarded([sys.executable, "-c", "import sys; sys.exit(7)"])[0], 7)
+
+    def test_a_sender_that_cannot_be_named_is_still_forwarded_and_noted(self):
+        waits = [types.SimpleNamespace(si_signo=signal.SIGTERM)]
+        sent, received = [], []
+
+        class Child:
+            pid = 4242
+
+            def poll(self):
+                return None if waits else 0
+
+            def send_signal(self, signum):
+                sent.append(signum)
+
+        gate.forward_with_senders(Child(), received, lambda: None, lambda _sigset, _timeout: waits.pop(0))
+        self.assertEqual(sent, [signal.SIGTERM])
+        [entry] = received
+        self.assertEqual(entry["signal"], "SIGTERM")
+        self.assertIn("AttributeError", entry["sender_error"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs sigtimedwait")
+    def test_the_command_ending_wakes_the_thread_at_once(self):
+        previous = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGCHLD, previous)
+        with signals_kept():
+            began = time.monotonic()
+            code = gate.run_forwarded(["true"], [])
+            elapsed = time.monotonic() - began
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 0.15, "the thread waited out its 0.2 s poll instead of waking on SIGCHLD")
 
     def test_a_sigint_before_exec_ends_the_command_as_a_sigint(self):
         for name, wait in (("handlers", None), ("thread", emulated_sigtimedwait)):
