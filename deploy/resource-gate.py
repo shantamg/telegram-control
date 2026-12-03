@@ -1018,6 +1018,7 @@ def install_slices() -> list[str]:
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 OOM_SCORE_ADJ = Path("/proc/self/oom_score_adj")
 PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+PROC = Path("/proc")
 MEM_LOG_MAX = 4 * 2**20
 
 
@@ -1055,6 +1056,35 @@ def oom_kills(cgroup: Path) -> int:
         return 0
     counts = dict(line.split(None, 1) for line in lines if " " in line)
     return int(counts.get("oom_kill", 0))
+
+
+SECRET = re.compile(r"(?i)((?:token|secret|passw(?:or)?d|api[_-]?key|auth)[\w-]*=)\S+")
+
+
+def scope_processes(cgroup: object) -> list[int]:
+    try:
+        return [int(pid) for pid in (Path(cgroup) / "cgroup.procs").read_text().split()]
+    except (OSError, TypeError, ValueError):
+        return []
+
+
+def left_running(cgroup: Path) -> dict | None:
+    """The processes still in this wrapper's scope after its command exited (its children outlive it there):
+    how many, the first five pids and the command lines of those that have one (values that look secret hidden,
+    cut at 100 characters). None when there are none or cgroup.procs cannot be read. They are only named,
+    never waited for or signalled."""
+    pids = [pid for pid in scope_processes(cgroup) if pid != os.getpid()]
+    if not pids:
+        return None
+    commands = []
+    for pid in pids[:5]:
+        try:
+            argv = (PROC / str(pid) / "cmdline").read_bytes().rstrip(b"\0")
+        except OSError:
+            continue
+        if argv:
+            commands.append(SECRET.sub(r"\1***", argv.replace(b"\0", b" ").decode(errors="replace"))[:100])
+    return {"count": len(pids), "pids": pids[:5], "commands": commands[:3]}
 
 
 def write_sidecar(path: Path, data: dict) -> None:
@@ -1102,9 +1132,10 @@ def inscope(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"gate: {exc}", file=sys.stderr)
         code = 126 if isinstance(exc, PermissionError) else 127
+    left = left_running(cgroup) if cgroup else None
     # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
     save(peak_bytes=cgroup_value(cgroup, "memory.peak") if cgroup else None,
-         oom_kill=oom_kills(cgroup) if cgroup else None)
+         oom_kill=oom_kills(cgroup) if cgroup else None, **({"scope_left_running": left} if left else {}))
     return code
 
 
@@ -1152,6 +1183,16 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
             print(f"gate: a process in {shown} was killed for memory{detail}.", file=sys.stderr)
         except Exception:
             pass
+    left = entry.get("scope_left_running")
+    if left:
+        note_leftover(record, result.get("cgroup"))
+        more = left["count"] - len(left["pids"])
+        pids = ", ".join(map(str, left["pids"])) + (f" and {more} more" if more > 0 else "")
+        try:
+            print(f"gate: {left['count']} process(es) from this run are still running in its scope after the "
+                  f"command exited: {pids}; they are not stopped.", file=sys.stderr)
+        except Exception:
+            pass
     return code
 
 
@@ -1159,6 +1200,7 @@ def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
     """The record fields a run's lease, its wrapper's scope file and the gate's own senders give. A scope-file
     field of the wrong shape counts as missing."""
     peak = result.get("peak_bytes")
+    left = result.get("scope_left_running")
     listed = result.get("signal_from")
     senders = [{"layer": "gate", **sent} for sent in signal_from]
     # The wrapper also names the copy of each signal the gate forwarded to it. Drop one such copy per signal the
@@ -1174,7 +1216,9 @@ def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
     return {"ts": time.time(), "host": HOST, "pool": lease.get("pool"), "terminal": lease.get("terminal"),
             "cwd": lease.get("cwd"), "command": lease.get("command"),
             "peak_bytes": peak if type(peak) is int else None, "oom_kill": result.get("oom_kill"),
-            **({"signal_from": senders} if senders else {})}
+            **({"signal_from": senders} if senders else {}),
+            **({"scope_left_running": left} if isinstance(left, dict) and type(left.get("count")) is int
+               and left["count"] > 0 and isinstance(left.get("pids"), list) else {})}
 
 
 def log_lost_gate(lease: dict) -> None:
@@ -1191,12 +1235,53 @@ def log_lost_gate(lease: dict) -> None:
         if isinstance(result, dict):
             log_peak({**run_record(lease, result), "duration_s": None, "exit": None, "limit_bytes": None,
                       "gate_lost": True})
+            if scope_processes(result.get("cgroup")):
+                note_leftover(lease, result.get("cgroup"))
     except (OSError, ValueError):
         pass
     try:
         claimed.unlink()
     except OSError:
         pass
+
+
+def note_leftover(lease: dict, cgroup: object) -> None:
+    """Note a scope that still runs after its gate run ended, for `gate status` to show until it empties."""
+    if not isinstance(cgroup, str):
+        return
+    try:
+        write_json(STATE / "leftovers" / f"{Path(cgroup).name}.json",
+                   {"cgroup": cgroup, "terminal": lease.get("terminal"), "name": lease.get("name"),
+                    "command": lease.get("command"), "started": lease.get("started"), "ended": time.time()})
+    except OSError:
+        pass
+
+
+def leftover_scopes() -> list[dict]:
+    """The noted scopes that still have processes, with their count. A note whose scope is empty, gone or
+    unreadable is removed; concurrent callers may remove the same one."""
+    found = []
+    for path in sorted((STATE / "leftovers").glob("*.json")):
+        try:
+            note = json.loads(path.read_text())
+        except (OSError, ValueError):
+            note = None
+        count = len(scope_processes(note.get("cgroup"))) if isinstance(note, dict) else 0
+        if count:
+            found.append({**note, "processes": count})
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return found
+
+
+def leftover_lines(left: list[dict]) -> list[str]:
+    now = time.time()
+    return [f"  {note.get('terminal') or '?':<6} {str(note.get('name'))[:28]:<28} {age(now - note['ended']):>6} "
+            f"{note['processes']} process{'' if note['processes'] == 1 else 'es'}  {str(note.get('command'))[:70]}"
+            for note in left]
 
 
 def log_peak(entry: dict) -> None:
@@ -1360,11 +1445,12 @@ def status(args: argparse.Namespace) -> int:
     cfg = settings()
     snap = snapshot()
     held = leases()
+    left = leftover_scopes()
     if args.json:
         now = time.time()
         held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg),
                  "mem_bytes": lease_memory(lease)} for lease in held]
-        print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
+        print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held, "leftovers": left,
                           "overloaded": overloads(snap, cfg, "heavy")}, indent=2))
         return 0
     print(describe(snap) + ".")
@@ -1380,6 +1466,10 @@ def status(args: argparse.Namespace) -> int:
         note = long_note(held, cfg)
         if note:
             print(note + "  hc send <terminal> \"<question>\"")
+    if left:
+        print("Still running after their gate run ended (terminal, name, time since, processes, command; "
+              "not counted against slots):")
+        print("\n".join(leftover_lines(left)))
     return 0
 
 

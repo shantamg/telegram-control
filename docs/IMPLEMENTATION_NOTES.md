@@ -2957,3 +2957,55 @@ cases again, a TERM from the test process logged once as
 `{"layer": "gate", ..., "si_code": 0}`, a SIGKILLed wrapper leaving a
 `"wrapper_lost": "killed"` record (exit 137, as before), and a SIGKILLed
 caller shell leaving `caller_gone` while the job finishes with exit 0.
+
+### Processes left running in a scope
+
+Two gated runs on mmc-bot on 2026-12-02 were logged with exit 143 at
+23:13:32 and 23:16:06, but their scopes ended only at 23:15:00 and 23:16:32.
+The `inscope` wrapper waits only for its direct child (a shell running
+node). That child died with 143 and was logged, while its own children kept
+running in the same scope, and nothing said so. The change below only
+reports this. It never waits for, signals, refuses or delays anything, and
+exit codes are unchanged.
+
+- After its command exits, the wrapper reads its scope's `cgroup.procs`
+  (leaving out its own pid). If any processes remain, its last scope-file
+  write adds `"scope_left_running": {"count", "pids", "commands"}`: the
+  count, the first five pids and the command lines (`/proc/<pid>/cmdline`)
+  of those of the five that have one, at most three, each cut at 100
+  characters, with `key=value` values whose key looks like a secret
+  (token, secret, password, api key, auth) replaced by `***`. When
+  `cgroup.procs` cannot be read, or the scope has no memory cgroup (the
+  wrapper finds its cgroup only through `memory.current`), the field is
+  left out.
+- The run record copies the field (one of the wrong shape is dropped), and
+  `gate run` prints `gate: N process(es) from this run are still running in
+  its scope after the command exited: <pids>; they are not stopped.` (a
+  stderr that cannot be written is ignored).
+- The gate then notes the scope in `leftovers/<scope>.json` in the state
+  directory (cgroup path, terminal, name, command, start and end times). A
+  dead gate's lease reclaimed while its scope still has processes gets the
+  same note, so a run whose gate was killed is not hidden either. `gate
+  status` lists each noted scope that still has processes, under "Still
+  running after their gate run ended", with the time since the run ended
+  and the process count (`"leftovers"` in `--json`), and removes the note
+  of a scope that is empty, gone or unreadable. Removal tolerates a note
+  another status call removed first.
+- Leftover scopes are not counted against slots or admission. They are
+  shown, not enforced: admission still sees their CPU and memory through
+  the host's load, pressure and available memory.
+
+Tested in `MemoryTest` against fake `cgroup.procs` and `/proc/<pid>/cmdline`
+files (`CGROUP_ROOT` and `PROC` are patched), so these run on macOS: the
+wrapper names leftovers (pid list cut at five, commands cut and redacted,
+a process without a command line counted but not named) and leaves the
+field out with no other process, an empty or garbled `cgroup.procs`; the
+stderr line, record field and note, also with a dead stderr and with more
+processes than pids shown; wrong-shaped fields dropped; `gate status`
+listing a leftover scope outside the slot counts and dropping it once
+empty; eight concurrent callers removing notes of gone scopes; and a dead
+gate's still-running scope shown after its lease is reclaimed. On Linux
+with a systemd user manager only, `RealScopeTest` runs the wrapper in a
+real scope with `sh -c 'sleep 5 & exit 0'` and checks it names `sleep 5`.
+It skips where `systemd-run --user --scope` does not work or user scopes
+have no memory controller; it has not been run yet (written on macOS).
