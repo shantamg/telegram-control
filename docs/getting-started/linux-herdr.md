@@ -170,9 +170,8 @@ means the installed and published revisions differ.
 A merge to `main` reaches every host on its next use. To roll a change out
 one host at a time, put the other hosts on hold. A host is on hold while the
 file `~/.local/share/telegram-control/.hold-updates` exists. While it is on
-hold, launchers make no network call, install nothing and apply no receiver
-reload, including one that was already queued. They do not wait for an update
-in progress. They run the installed release as usual and print one fixed line
+hold, launchers make no network call, install nothing and submit no receiver
+reload. They do not wait for an update in progress. They run the installed release as usual and print one fixed line
 on each use: `Herdr updates are on hold on this host. See: herdr-host.py
 hold-status`. The first line of the file is the reason that `hold-status`
 shows. An empty file still holds. So does anything at that path that is not a
@@ -182,15 +181,19 @@ releases that include this switch honour the file.
 
 `hold` waits for any update already running on the host, for up to five
 minutes, before it writes the file. Once `hold` returns, no update is in
-progress and none will start. A receiver restart that the launcher already
-submitted to the receiver's queue before the hold still runs when its work
-drains. The hold cannot see or cancel that request.
+progress and none will start. `hold` refuses, and changes nothing, while a
+receiver reload is waiting to be submitted (the file `.receiver-reload-pending`
+exists). A hold then would leave the receiver running its old code under the
+new release for as long as the hold lasts. Run any Herdr command so the
+launcher submits the restart, then run `hold` again. A receiver restart that
+the launcher already submitted to the receiver's queue before the hold still
+runs when its work drains. The hold cannot see or cancel that request.
 
 ```sh
 host=~/.local/share/telegram-control/app/deploy/herdr-host.py
 python3 $host hold "Canary on slam-bot for PR 123"
 python3 $host hold-status
-python3 $host release
+python3 $host release --verified <main revision checked on the canary>
 ```
 
 `hold-status` prints the installed release, its revision, whether the host is
@@ -198,8 +201,17 @@ on hold and why, and whether a receiver reload is waiting to be submitted.
 `hold`, `release` and `hold-status` act on the directory that the installed
 `herdr-telegram` launcher uses, whatever `XDG_DATA_HOME` is set to in the
 current shell. Without an installed launcher, or when the release it points
-to is missing, they change nothing and exit with code 1. `release` deletes the last check time and then the hold, so the
-next launcher use updates at once. If `release` fails, the host stays on hold.
+to is missing, they change nothing and exit with code 1. `release` deletes the
+last check time and then the hold, so the next launcher use updates at once.
+If `release` fails, the host stays on hold.
+
+On a held host, `release` needs `--verified` with the full revision of `main`
+that you checked on the canary. It reads `main` on origin and refuses, changing
+nothing, if `main` is anything else, for example because another change merged
+during the canary. A host without a hold, such as the canary, needs no
+revision. A released host installs whatever `main` is at its next use, so run
+a Herdr command on it right after `release`. A merge between the two would
+reach it unchecked.
 
 To stage a rollout:
 
@@ -207,7 +219,9 @@ To stage a rollout:
    command and has no update pending: run any Herdr command on it, then
    `check --compare-branch main`, which must exit 0. Then run `hold` with a
    reason on every host except the canary, and confirm each with
-   `hold-status`. If `hold` fails with "invalid choice", that host predates
+   `hold-status`, which must show `"held": true` and
+   `"receiver_reload_pending": false`. If `hold` reports a pending receiver
+   reload, run a Herdr command on that host and run `hold` again. If `hold` fails with "invalid choice", that host predates
    the hold. Do not create the file by hand, because its launcher ignores it.
    Use a Herdr command on it once so it updates, then run `hold` again.
 2. Merge the change into `main`.
@@ -218,16 +232,22 @@ To stage a rollout:
    one: the update check failed or has not run, so read the launcher's warning
    and repeat this step. Exit code 1 means a tool is missing, the `ls-remote`
    call failed or the incoming handler path does not match. Read the message
-   and fix that before continuing. Verify the change there.
-4. Run `release` on the held hosts, one at a time if you like, use a Herdr
-   command on each, and check that `hold-status` shows no hold and the new
-   revision.
+   and fix that before continuing. Verify the change there, and note the
+   `revision` that `hold-status` shows on the canary.
+4. On each held host, one at a time if you like, run
+   `release --verified <revision>` with that revision, then a Herdr command
+   at once, and check that `hold-status` shows no hold and that revision. If
+   `release` says `main` on origin is a different revision, another change
+   merged after the one you checked. Repeat step 3 on the canary for the new
+   revision, then release with it.
 
 To abandon a rollout, leave the holds in place and revert the change on
 `main`. On the canary, run `release`, a Herdr command and
 `check --compare-branch main` as in step 3. Exit code 0 means it took the revert.
 Without `release`, the canary takes the revert on its first use five minutes
-or more after its last check. The held hosts never install the change.
+or more after its last check. The held hosts never install the change. Once
+the canary runs the revert, release the held hosts as in step 4 with the
+revert's revision.
 
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming

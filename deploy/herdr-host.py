@@ -292,7 +292,9 @@ def check(host: Path) -> dict:
 
 
 HOLD_FILE = ".hold-updates"
+RELOAD_PENDING = ".receiver-reload-pending"
 LOCK_TIMEOUT = 300
+FULL_REVISION = re.compile(r"[0-9a-f]{40}")
 
 
 def hold_reason(deploy: Path) -> str | None:
@@ -369,7 +371,7 @@ def hold_status(home: Path) -> dict:
         "revision": revision,
         "held": reason is not None,
         "hold_file": str(deploy / HOLD_FILE),
-        "receiver_reload_pending": (deploy / ".receiver-reload-pending").exists(),
+        "receiver_reload_pending": (deploy / RELOAD_PENDING).exists(),
     }
     if reason is not None:
         info["reason"] = reason
@@ -382,18 +384,54 @@ def hold(home: Path, reason: str) -> dict:
     deploy = launcher_deploy(home)
     reason = reason.strip()
     with update_lock(deploy):
+        # A hold now would keep the receiver on its old code under the new release.
+        if (deploy / RELOAD_PENDING).exists():
+            raise ValueError("A receiver reload is pending on this host. Nothing was changed. "
+                             "Run any Herdr command so the launcher submits the restart, "
+                             "check that hold-status shows receiver_reload_pending: false, "
+                             "then run hold again.")
         replace_file(deploy / HOLD_FILE, (reason + "\n").encode(), 0o644)
     return {"held": True, "reason": first_line(reason), "hold_file": str(deploy / HOLD_FILE)}
 
 
-def release(home: Path) -> dict:
+def main_revision(deploy: Path) -> str:
+    """Return the revision of main on origin, as the launcher's next update would read it."""
+    try:
+        result = subprocess.run(["git", "-C", str(deploy / "app"), "ls-remote", "--exit-code",
+                                 "origin", "refs/heads/main"],
+                                capture_output=True, text=True, check=False, timeout=30)
+        fields = result.stdout.split() if result.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        fields = []
+    if len(fields) != 2 or fields[1] != "refs/heads/main" or not FULL_REVISION.fullmatch(fields[0]):
+        raise ValueError("Could not read main on origin. Nothing was changed.")
+    return fields[0]
+
+
+def release(home: Path, verified: str | None = None) -> dict:
     deploy = launcher_deploy(home)
     with update_lock(deploy):
+        if verified is not None or hold_reason(deploy) is not None:
+            if verified is None:
+                raise ValueError("This host is on hold. Nothing was changed. Run release "
+                                 "--verified <sha> with the main revision you checked on the canary.")
+            remote = main_revision(deploy)
+            if remote != verified:
+                raise ValueError(f"main on origin is {remote}, not the verified {verified}. "
+                                 "Nothing was changed. Another change reached main after the one "
+                                 f"you checked. Check {remote} on the canary, then release with "
+                                 f"--verified {remote}.")
         # Clearing the check time makes the next launcher use fetch main right away.
         # The hold goes last, so a failure leaves the host held.
         for name in (".last-update-check", HOLD_FILE):
             (deploy / name).unlink(missing_ok=True)
     return {"held": False, "hold_file": str(deploy / HOLD_FILE)}
+
+
+def full_revision(text: str) -> str:
+    if not FULL_REVISION.fullmatch(text):
+        raise argparse.ArgumentTypeError("expected a full 40-character lowercase commit sha")
+    return text
 
 
 def main() -> int:
@@ -406,9 +444,14 @@ def main() -> int:
                         help="Account directory used for installation and test environments.")
     parser.add_argument("--compare-branch", metavar="BRANCH",
                         help="With check, compare the installed revision to this branch on origin.")
+    parser.add_argument("--verified", metavar="SHA", type=full_revision,
+                        help="With release, the main revision checked on the canary. A held host "
+                             "needs it, and release refuses if main on origin is anything else.")
     args = parser.parse_args()
     if args.compare_branch and args.command != "check":
         parser.error("--compare-branch requires check")
+    if args.verified and args.command != "release":
+        parser.error("--verified requires release")
     if args.command == "hold" and not (args.reason and args.reason.strip()):
         parser.error("hold requires a reason")
     if args.command != "hold" and args.reason is not None:
@@ -416,9 +459,11 @@ def main() -> int:
     try:
         if args.command == "hold":
             result = hold(args.home, args.reason)
+        elif args.command == "release":
+            result = release(args.home, args.verified)
         else:
             action = {"install": install, "check": check, "enable-history": enable_history,
-                      "release": release, "hold-status": hold_status}
+                      "hold-status": hold_status}
             result = action[args.command](args.home)
         if args.compare_branch:
             branch = "refs/heads/" + args.compare_branch
