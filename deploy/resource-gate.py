@@ -403,6 +403,8 @@ def leases() -> list[dict]:
             lease = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
+        if not (isinstance(lease, dict) and type(lease.get("pid")) is int):
+            continue
         if alive(lease["pid"]):
             found.append({**{key: value for key, value in lease.items() if key not in ("command", "command_file")},
                           "terminal": terminal_id(lease.get("terminal")), "summary": summary_of(lease)})
@@ -411,7 +413,7 @@ def leases() -> list[dict]:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
                 path.unlink()
                 (STATE / "scopes" / f"{lease['pid']}.json").unlink(missing_ok=True)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
     sweep_command_files()
     return found
@@ -1351,7 +1353,7 @@ def mem_report(args: argparse.Namespace) -> int:
             entry = json.loads(line)
         except ValueError:
             continue
-        if isinstance(entry.get("peak_bytes"), int):
+        if isinstance(entry, dict) and isinstance(entry.get("peak_bytes"), int):
             groups.setdefault((entry.get("cwd", ""), summary_of(entry)), []).append(entry)
     if not groups:
         print(f"No memory peaks logged on {HOST} yet. Gated runs record one each on Linux, in {STATE}/memory.jsonl.")
@@ -1454,7 +1456,10 @@ def job(args: argparse.Namespace) -> int:
         sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
     if held_by_ancestor():
         argv = command_argv(command)
-        os.execvp(argv[0], argv)
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as error:
+            return not_started(error)
     cfg = settings()
     impossible = None if OFF.exists() else never_fits(cfg, "job", args.mem)
     if impossible:

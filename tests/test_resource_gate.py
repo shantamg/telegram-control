@@ -1174,6 +1174,35 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(tsc.split()[:4], ["2", "1G", "3G", "3G"])
         self.assertLess(lines.index(npm), lines.index(tsc))
 
+    def test_mem_report_skips_a_line_that_is_not_an_object(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "memory.jsonl").write_text('[1, 2]\n"text"\n7\nnull\n')
+        gate.log_peak({"cwd": "/w/app", "summary": "npm test", "pool": "heavy", "peak_bytes": GiB})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gate.mem_report(argparse.Namespace(top=20)), 0)
+        self.assertIn("npm test", out.getvalue())
+
+    def test_leases_skip_a_file_that_is_not_an_object_or_has_no_int_pid(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name, text in (("heavy-1", "[1]"), ("heavy-2", '"x"'), ("heavy-3", "{}"), ("heavy-4", '{"pid": "1"}'),
+                           ("heavy-5", '{"pid": true}')):
+            (self.state / f"{name}.json").write_text(text)
+        gate.write_json(self.state / "heavy-6.json", {**gate.lease_record("heavy", "app", "npm test"), "slot": 6})
+        self.assertEqual([lease["slot"] for lease in gate.leases()], [6])
+
+    def test_a_job_under_a_held_lease_reports_a_program_it_cannot_start(self):
+        unrunnable = self.root / "acme-tool"
+        unrunnable.write_text("#!/bin/sh\n")
+        unrunnable.chmod(0o644)
+        for program, code, message in (("/x/acme-missing/tool", 127, "gate: program not found"),
+                                       (str(unrunnable), 126, "gate: program cannot be run")):
+            err = io.StringIO()
+            with self.subTest(program=program), contextlib.redirect_stderr(err), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=True):
+                self.assertEqual(gate.job(argparse.Namespace(name="x", command=["--", program], mem=None)), code)
+            self.assertEqual(err.getvalue().strip(), message)
+
     def test_status_shows_each_leases_current_memory(self):
         self.cgroup_files(current=3 * GiB // 2)
         lease = {**gate.lease_record("heavy", "app", "npm test"), "slot": 1}
