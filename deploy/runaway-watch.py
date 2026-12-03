@@ -49,6 +49,7 @@ LINE_MAX_BYTES = 15 * 1024  # one log line, well under journald's LineMax (48K)
 # The events an operator most needs: capped by max_urgent_events_per_hour instead of max_events_per_hour.
 URGENT = {"would-stop", "host-critical"}
 WOULD_STOP_PER_TICK = 5
+HELD_NAMED = 20  # held would-stops named by unit and pid in the next logged event
 
 # ---------------------------------------------------------------- config
 
@@ -154,7 +155,7 @@ def load_config(path: Path) -> tuple[dict, list[str]]:
             else:
                 try:
                     raw = json.loads(data)
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:  # RecursionError: nesting deeper than the parser allows
                     problems.append(f"cannot parse {path}: {exc}")
                 else:
                     problems = validate(raw)
@@ -224,6 +225,9 @@ LAUNCHERS = {
 FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "pnpx": "npx", "uvx": "npx",
           "pnpm": "npm", "yarn": "npm", "poetry": "uv", "pipx": "uv"}
 LONG_CODE = {"--eval", "--print", "--call", "--command"}
+CLUSTER_LETTERS = 4  # of a short-option cluster that may be shown
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")  # a plain, unquoted shell assignment
+SHELL_QUOTING = re.compile(r"['\"$`\\]")
 
 
 def family(program: str) -> str:
@@ -251,16 +255,23 @@ def gate_scope(cgroup: str) -> bool:
 
 
 def first_command(code: str) -> str | None:
-    """The program a shell string runs: its first word after any VAR=value assignments."""
+    """The program a shell string runs: its first word after plain VAR=value assignments. None at the first word
+    that quotes, expands or escapes anything: a quoted value can hold spaces, so the next word is still the value."""
     for word in code.split(None, 8)[:8]:
-        if "=" not in word:
+        if SHELL_QUOTING.search(word):
+            return None
+        if not ASSIGNMENT.fullmatch(word):
             return name_of(word)
     return None
 
 
 def summarize(argv, comm: str) -> str:
     """`program [script, module or subcommand] [option names] (+N args)`, never an argument's value: `--foo=bar`
-    is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv."""
+    is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv.
+
+    A launcher's flag, code and module letters apply only until its first non-option argument; after that a short
+    option shows only its first letter. A cluster that contains a code or module letter anywhere is that option,
+    and a cluster of flags alone leaves a pending code or module argument pending."""
     program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
     kin = family(program)
     spec = LAUNCHERS.get(kin)
@@ -268,7 +279,7 @@ def summarize(argv, comm: str) -> str:
     words, hidden, options = [program], 0, 0
     slots = 1 if spec else 0  # arguments that may still be named
     expect = None  # what the next non-option argument is: "code", "module" or an option's "value"
-    dashdash = False
+    dashdash = started = False
     for arg in argv[1:]:
         if arg.startswith("-") and len(arg) > 1 and not dashdash:
             if arg == "--":
@@ -279,19 +290,26 @@ def summarize(argv, comm: str) -> str:
                 shown = name if LONG_OPTION.fullmatch(name) else None
                 expect = None if eq else "code" if name in LONG_CODE else "value"
                 if eq and name in LONG_CODE:
-                    slots = 0
+                    slots, started = 0, True
             else:
                 letters = arg[1:]
-                i = 0
-                while i < len(letters) and letters[i] in flags:
-                    i += 1
-                last = letters[i:i + 1]
-                shown = "-" + letters[:i + 1] if not last or (last.isascii() and last.isalnum()) else None
-                kind = ("code" if last in code else "module" if last in module else "value") if last else None
-                attached = i + 1 < len(letters)
-                expect = None if attached else kind
-                if attached and kind in ("code", "module"):
-                    slots = 0
+                i, at = 0, None
+                if not started:
+                    while i < len(letters) and letters[i] in flags:
+                        i += 1
+                    at = next((k for k, ch in enumerate(letters) if ch in code or ch in module), None)
+                head = letters[:min(i + 1, CLUSTER_LETTERS)]
+                shown = "-" + head if head[-1].isascii() and head[-1].isalnum() else None
+                if at is not None:
+                    kind = "code" if letters[at] in code else "module"
+                    if at + 1 < len(letters):
+                        expect, slots, started = None, 0, True
+                    else:
+                        expect = kind
+                elif i < len(letters):
+                    expect = None if i + 1 < len(letters) else "value"
+                elif expect not in ("code", "module"):
+                    expect = None
             if shown and options < SUMMARY_OPTIONS:
                 words.append(shown)
                 options += 1
@@ -314,7 +332,7 @@ def summarize(argv, comm: str) -> str:
         else:
             hidden += 1
             slots = 0
-        expect = None
+        expect, started = None, True
     return " ".join(words) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
 
 
@@ -350,7 +368,9 @@ class P:
 
     def command(self) -> str:
         """A summary of the command line (see summarize), built only when an event is logged."""
-        return summarize(self.cmdline, self.comm or "") if self.cmdline else f"[{self.comm or ''}]"
+        if self.cmdline:
+            return summarize(self.cmdline, self.comm or "")
+        return f"[{self.comm if NAME.fullmatch(self.comm or '') else '?'}]"
 
 
 class Host:
@@ -593,16 +613,18 @@ class Observer:
         self.recent: collections.deque = collections.deque()
         self.urgent: collections.deque = collections.deque()
         self.suppressed: dict[str, set] = {}  # event kind -> scopes held back by a cap
+        self.held_names: dict[str, dict] = {}  # scope -> {unit, pid} of a held would-stop, until the next event
         self.disk_logged: set[str] = set()  # disk levels already logged in the current low-disk episode
         self.events: collections.deque = collections.deque(maxlen=history)  # tests only; 0 keeps nothing
 
     # ------------------------------------------------ logging (the only output)
 
-    def report(self, now: float, event: str, scope: str, build, held: bool = False) -> bool:
+    def report(self, now: float, event: str, scope: str, build, held: bool = False, name: dict | None = None) -> bool:
         """Log one event: the same event for the same scope (a unit, the host or the disk) at most once every
         event_repeat_min, and at most max_events_per_hour events in all. would-stop and host-critical count
         against max_urgent_events_per_hour instead, except that the first of each in an hour is always logged.
-        An event over a cap, or `held` by its caller, is counted in the next logged event's suppressed_events.
+        An event over a cap, or `held` by its caller, is counted in the next logged event's suppressed_events, and
+        its `name` (a would-stop's unit and pid, never a command) listed in suppressed_would_stops.
         `build` makes the fields only when the event is actually logged, so nothing is read or summarized for an
         event that is not; if it fails, nothing is recorded as sent."""
         key = (scope, event)
@@ -616,6 +638,8 @@ class Observer:
         full = len(window) >= self.cfg["max_urgent_events_per_hour" if urgent else "max_events_per_hour"]
         if held or full and not (urgent and all(kind != event for _, kind in window)):
             self.suppressed.setdefault(event, set()).add(scope)
+            if name is not None and len(self.held_names) < HELD_NAMED:
+                self.held_names.setdefault(scope, name)
             return False
         record = {"t": round(now, 1), "event": event, "host": HOST, **build()}
         self.sent[key] = now
@@ -623,6 +647,10 @@ class Observer:
         if self.suppressed:  # distinct events held back since the last logged event, by kind
             record["suppressed_events"] = {kind: len(scopes) for kind, scopes in sorted(self.suppressed.items())}
             self.suppressed.clear()
+            self.held_names.pop(scope, None)
+            if self.held_names:
+                record["suppressed_would_stops"] = list(self.held_names.values())
+            self.held_names.clear()
         self.events.append(record)
         self.emit(record)
         return True
@@ -635,11 +663,11 @@ class Observer:
         self.report(now, "tick-failed", "host:" + error,
                     lambda: {"error": error, "during": during, "where": raised_at(exc)})
 
-    def report_safely(self, now: float, event: str, scope: str, build, held: bool = False) -> bool:
+    def report_safely(self, now: float, event: str, scope: str, build, held: bool = False, name: dict | None = None) -> bool:
         """report(), with a failure to build one event logged as tick-failed instead of ending the tick, so the
         remaining units, the host, disk and would-stop events are still evaluated."""
         try:
-            return self.report(now, event, scope, build, held)
+            return self.report(now, event, scope, build, held, name)
         except Exception as exc:
             self.failed(now, exc, event)
             return False
@@ -941,12 +969,13 @@ class Observer:
 
     def would_stop(self, now: float) -> None:
         """The WOULD_STOP_PER_TICK highest STOP-level runaways get a would-stop event each, ranked by evidence: an
-        hour-long steady leak first, then 10-minute growth, then the fast path, then slope. The rest are counted
-        as suppressed. Nothing is ever stopped."""
+        hour-long steady leak first, then 10-minute growth, then the fast path, then slope. The rest are held
+        first, so the tick's first logged would-stop counts them and names their units. Nothing is ever stopped."""
         evidence = {"steady leak": 3, "sustained growth": 2, "fast growth": 1}
         runaways = sorted((u for u in self.units.values() if u.stage == STOP),
                           key=lambda u: (u.leak, evidence.get(u.growth, 0), u.slope), reverse=True)
-        for rank, unit in enumerate(runaways, 1):
+        ranked = list(enumerate(runaways, 1))
+        for rank, unit in ranked[WOULD_STOP_PER_TICK:] + ranked[:WOULD_STOP_PER_TICK]:
             def build(unit=unit, rank=rank):
                 target, why_not = self.stop_target(unit)
                 fields = {"rank": rank, "of": len(runaways), "reasons": self.host_reasons, **self.unit_fields(unit, now)}
@@ -955,7 +984,8 @@ class Observer:
                 else:
                     fields["no_target"] = why_not
                 return fields
-            self.report_safely(now, "would-stop", unit.key, build, held=rank > WOULD_STOP_PER_TICK)
+            self.report_safely(now, "would-stop", unit.key, build, held=rank > WOULD_STOP_PER_TICK,
+                               name={"unit": unit_name(unit), "pid": unit.root.pid})
 
     def stop_target(self, unit: Unit) -> tuple[P | None, str]:
         """One process whose own growth over the qualifying window explains at least half the unit's, or a reason
@@ -984,8 +1014,10 @@ class Observer:
 
     def unit_fields(self, unit: Unit, now: float, proj: float | None = None) -> dict:
         root, owner = unit.root, unit.owner
+        top = max((self.procs[pid] for pid in unit.members if pid in self.procs), key=lambda p: p.rss or 0, default=root)
         fields = {
             "unit": unit_name(unit), "unit_kind": unit.kind, "pid": root.pid, "command": root.command(),
+            "top_process": {"pid": top.pid, "command": top.command()},
             "cwd": last_part(self.fs.cwd(root.pid)), "owner": owner.get("terminal") or None, "owner_via": owner["via"],
             "size_bytes": unit.size, "peak_bytes": unit.peak, "pct_ram": rounded(100 * unit.size / self.host.total, 1),
             "size_basis": ("cgroup memory.current minus page cache, plus shmem and swap" if unit.kind == "scope" else

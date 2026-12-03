@@ -232,7 +232,65 @@ class CommandSummaryTest(unittest.TestCase):
                 self.assertEqual(rw.P(comm=argv[0][:15], cmdline=tuple(argv)).command(), expected)
         title = rw.P(comm="postgres", cmdline=("postgres: app app 127.0.0.1(5555) idle",))
         self.assertEqual(title.command(), "postgres")
-        self.assertEqual(rw.P(comm="kworker/0:1", cmdline=()).command(), "[kworker/0:1]")
+        self.assertEqual(rw.P(comm="kthreadd", cmdline=()).command(), "[kthreadd]")
+
+    def test_a_process_without_a_command_line_shows_its_name_only_if_plain(self):
+        """comm is settable by the process itself (prctl), so it passes the same name check as a program."""
+        for comm in ("kworker/0:1", "x " + PW, "a=" + PW, "~/.ssh"):
+            with self.subTest(comm=comm):
+                self.assertEqual(rw.P(comm=comm, cmdline=()).command(), "[?]")
+
+    def test_a_shell_string_names_its_command_only_after_plain_assignments(self):
+        phrase = "correct horse battery staple"
+        hidden = [
+            f"PASSPHRASE='{phrase}' gpg -d f",
+            'MSG="deploy token abc123 expires" ./run',
+            "A='a b c' cmd",
+            "KEY=$SECRET_FROM_ENV tool",
+            "KEY=`cat key` tool",
+            "KEY=a\\ b tool",
+            "'gpg' -d f",
+            'KEY="" tool',
+        ]
+        for code in hidden:
+            with self.subTest(code=code):
+                self.assertEqual(rw.P(comm="bash", cmdline=("bash", "-c", code)).command(), "bash -c (+1 arg)")
+        named = {"PORT=1 HOST=db.local:5432 URL=https://a/b@c,%+- npm test": "npm", "EMPTY= make": "make",
+                 "cd /srv/app && make": "cd"}
+        for code, command in named.items():
+            with self.subTest(code=code):
+                self.assertEqual(rw.P(comm="bash", cmdline=("bash", "-c", code)).command(), f"bash -c {command} (+1 arg)")
+
+    def test_a_flag_between_the_code_option_and_the_code_does_not_unhide_it(self):
+        cases = [
+            (["bash", "-c", "-l", "curl https://user:pass@host/api/TOKEN123"], "bash -c -l curl (+1 arg)"),
+            (["bash", "-c", "-e", "-x", "curl -u admin:SECRET https://x"], "bash -c -e -x curl (+1 arg)"),
+            (["perl", "-pe", "SECRETCODE", "file"], "perl -p (+2 args)"),
+            (["perl", "-ne", "print if m/x/SECRET"], "perl -n (+1 arg)"),
+            (["ruby", "-ne", "SECRET"], "ruby -n (+1 arg)"),
+            (["python3", "-c", "-u", "x/SECRET"], "python3 -c -u (+1 arg)"),
+            (["python3", "-m", "-u", "pytest"], "python3 -m -u pytest"),
+            (["python3", "-uc", "x/SECRET"], "python3 -uc (+1 arg)"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
+                self.assertEqual(summary, expected)
+                self.assertNotIn("SECRET", summary)
+                self.assertNotIn("TOKEN", summary)
+
+    def test_after_the_script_a_short_option_shows_only_its_first_letter(self):
+        cases = [
+            (["bash", "deploy.sh", "-p" + PW], "bash deploy.sh -p"),
+            (["bash", "sign.sh", "-kbeef1234cafe"], "bash sign.sh -k"),
+            (["python3", "tool.py", "-sSECRET"], "python3 tool.py -s"),
+            (["python3", "-c", "pass", "-sSECRET"], "python3 -c -s (+1 arg)"),
+            (["bash", "-" + "e" * 3000], "bash -eeee"),
+            (["bash", "-euxo", "pipefail", "x.sh"], "bash -euxo (+2 args)"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=" ".join(argv)[:40]):
+                self.assertEqual(rw.P(comm=argv[0], cmdline=tuple(argv)).command(), expected)
 
     def test_no_argument_value_reaches_a_summary(self):
         secrets = [PW, FAKE_GITHUB, FAKE_API_KEY, FAKE_HEX, FAKE_DIGITLESS, FAKE_JWT, FAKE_STRIPE_SECRET]
@@ -856,9 +914,31 @@ class RateLimitTest(unittest.TestCase):
         stops = h.events("would-stop")
         first = [e for e in stops if e["t"] == stops[0]["t"]]
         self.assertEqual([(e["rank"], e["of"], e["pid"]) for e in first], [(i + 1, 7, 3006 - i) for i in range(5)])
-        later = [e for e in h.events() if e["t"] > stops[0]["t"]]
-        self.assertEqual(later[0]["event"], "host-critical")
-        self.assertEqual(later[0]["suppressed_events"], {"would-stop": 2})
+        # ranks 6 and 7 are named in the same tick, by unit and pid only
+        self.assertEqual(first[0]["suppressed_events"], {"would-stop": 2})
+        self.assertEqual(first[0]["suppressed_would_stops"],
+                         [{"unit": f"tree:{pid}:{pid * 10}", "pid": pid} for pid in (3001, 3000)])
+        self.assertTrue(all("suppressed_would_stops" not in e for e in first[1:]))
+        self.assertNotIn("s0.blend", h.output())
+
+    def test_a_would_stop_held_by_the_urgent_cap_is_named_in_the_next_logged_event(self):
+        h = Harness(self, {"max_urgent_events_per_hour": 2})
+        growers = [leaky(h, 3000 + i, f"t{i}", 6.0 + i / 10, 1.0, T0) for i in range(3)]
+
+        def before(t):
+            for grow in growers:
+                grow(t)
+            h.host.memory(0.03 * h.host.total)
+        h.run(T0, T0 + 2 * 3600, before=before)
+        stops = h.events("would-stop")
+        first = stops[0]
+        self.assertEqual((first["rank"], first["pid"]), (1, 3002))
+        self.assertFalse([e for e in stops if e["t"] == first["t"] and e is not first])  # ranks 2 and 3 held by the cap
+        after = [e for e in h.events() if e["t"] > first["t"]]
+        self.assertTrue(after)
+        named = {row["pid"] for row in after[0]["suppressed_would_stops"]}
+        self.assertTrue({3001, 3000} <= named, after[0])
+        self.assertTrue(all(set(row) == {"unit", "pid"} for e in after for row in e.get("suppressed_would_stops", [])))
 
     def test_one_events_failure_does_not_stop_the_others(self):
         h, before = runaway(self)
@@ -1016,6 +1096,22 @@ class OutputTest(unittest.TestCase):
         for value in (FAKE_API_KEY, FAKE_HEX[:12], "scene.blend", "renders"):
             self.assertNotIn(value, h.output())
 
+    def test_a_unit_event_names_its_largest_process(self):
+        """An agent's Bash tool runs `zsh -c 'source <snapshot> && eval ...'`; the worker below it is what grows."""
+        h = Harness(self)
+        h.agent(1000, "t1")
+        code = "source /home/ubuntu/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'python3 train.py' < /dev/null"
+        h.host.add(1005, 1000, "zsh", ["/bin/zsh", "-c", code], rss=0.01 * GB)
+        h.host.add(1006, 1005, "python3", ["python3", "train.py", "--lr", "3"], rss=1 * GB)
+
+        def before(t):
+            h.host.set(1006, rss=(1 + 6 * (t - T0) / 3600) * GB)
+            h.host.memory(h.host.total - 22 * GB - h.host.state[1006]["rss"])
+        h.run(T0, T0 + 3600, before=before)
+        notice = h.events("notice")[0]
+        self.assertEqual((notice["pid"], notice["command"]), (1005, "zsh -c source (+1 arg)"))
+        self.assertEqual(notice["top_process"], {"pid": 1006, "command": "python3 train.py --lr (+1 arg)"})
+
     def test_off_linux_it_says_so_and_exits(self):
         if rw.LINUX:
             self.skipTest("Linux")
@@ -1046,6 +1142,7 @@ class ConfigTest(unittest.TestCase):
             "nan": '{"leak_r2": NaN}',
             "not json": "{leak_r2: 1",
             "not an object": "[1, 2]",
+            "deeply nested": "[" * 60000,
         }
         for name, data in cases.items():
             with self.subTest(name):
@@ -1258,6 +1355,18 @@ class ObserveOnlyTest(unittest.TestCase):
         self.assertNotIn("XDG_RUNTIME_DIR", text)
         self.assertIn("OOMScoreAdjust", settings)  # it starts no child that could inherit these
         self.assertIn("Nice", settings)
+
+    def test_a_crash_loop_is_bounded_by_the_unit_file(self):
+        """Every start resets the caps, so the restart delay and journald's per-unit rate limit bound a crash loop.
+        The limit must still pass a normal hour: at most every ordinary and urgent event plus a started line."""
+        settings = dict(line.split("=", 1) for line in UNIT_FILE.read_text().splitlines()
+                        if "=" in line and not line.startswith("#"))
+        self.assertEqual(settings["Restart"], "always")
+        self.assertGreaterEqual(int(settings["RestartSec"]), 30)
+        self.assertEqual(settings["LogRateLimitIntervalSec"], "1h")
+        normal_hour = rw.DEFAULTS["max_events_per_hour"] + rw.DEFAULTS["max_urgent_events_per_hour"] + 2
+        self.assertGreater(int(settings["LogRateLimitBurst"]), normal_hour)
+        self.assertLessEqual(int(settings["LogRateLimitBurst"]), 100)
 
 
 class TokenShapeTest(unittest.TestCase):
