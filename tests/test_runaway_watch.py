@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import tempfile
 import threading
 import time
@@ -202,182 +203,90 @@ FAKE_JWT = ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
 PW = "hunter" + "2"
 
 
-class CommandSummaryTest(unittest.TestCase):
-    """A command is logged as a summary: the program, for an interpreter or runner its script, module or
-    subcommand, the names of options, and how many other arguments there were. Never an argument's value."""
+SECRETS = [PW, FAKE_GITHUB, FAKE_API_KEY, FAKE_HEX, FAKE_DIGITLESS, FAKE_JWT, FAKE_STRIPE_SECRET, "ACMECORP"]
+# Shapes that named a value under the old parsing summary: redirections, assignments, -c strings, odd spaces.
+ADVERSARIAL = [
+    ["2>/tmp/ACMECORP sleep 2"], ["X=$(echo ACMECORP x) sleep 2"], ["K+=/x/ACMECORP sleep 2"], [">/x/ACMECORP prog"],
+    [">>/x/ACMECORP prog"], ["</x/ACMECORP prog"], ["&>/x/ACMECORP prog"], ["arr[0]=/x/ACMECORP prog"],
+    ["X=`echo ACMECORP` prog"], ["sh", "-c", "PASSPHRASE=correct\u00a0ACMECORP env"],
+    ["sh", "-c", "A=1\x0bACMECORP x"], ["bash", "-s", "--", "ACMECORP"], ["npm", "run", "task", "ACMECORP"],
+    ["/x/ACMECORP", "run"], ["ACMECORP"], ["/x/ACMECORP\u2003npm"], ["npm\x0cACMECORP"], ["\x1cACMECORP"],
+]
 
-    SUMMARIES = [
-        (["node", "/home/ubuntu/w/node_modules/.bin/jest", "--runInBand", "a", "b", "c"], "node jest --runInBand (+3 args)"),
-        (["/usr/bin/python3.11", "-u", "/srv/app/train.py", "--epochs", "3"], "python3.11 -u train.py --epochs (+1 arg)"),
-        (["python3", "-m", "pytest", "-x", "tests/unit"], "python3 -m pytest -x (+1 arg)"),
-        (["python3", "-c", "import os; print(1)"], "python3 -c (+1 arg)"),
-        (["node", "--max-old-space-size=4096", "jest"], "node --max-old-space-size jest"),
-        (["node", "-r", "dotenv/config", "app.js"], "node -r (+2 args)"),
-        (["/bin/bash", "-lc", "PORT=1 npm test"], "bash -lc npm (+1 arg)"),
-        (["sh", "deploy/run.sh", "--fast"], "sh run.sh --fast"),
-        (["npx", "tsc", "--noEmit", "-p", "tsconfig.json"], "npx tsc --noEmit -p (+1 arg)"),
-        (["pnpm", "exec", "vitest", "run"], "pnpm exec vitest (+1 arg)"),
-        (["yarn", "dlx", "create-thing", "app"], "yarn dlx create-thing (+1 arg)"),
-        (["npm", "run", "dev"], "npm run dev"),
-        (["uv", "run", "pytest", "-q"], "uv run pytest -q"),
-        (["deno", "run", "--allow-net", "server.ts"], "deno run --allow-net (+1 arg)"),
-        (["blender", "-b", "/home/ubuntu/renders/scene.blend", "-a"], "blender -b -a (+1 arg)"),
-        (["mysql", "-uroot", "-p" + PW, "app"], "mysql -u -p (+1 arg)"),
-        (["tool", "--client-secret", "--looks-like-a-flag value"], "tool --client-secret (+1 arg)"),
+
+def secret_forms(secret):
+    """Command shapes that leaked through pattern redaction, each carrying `secret`."""
+    return [
+        ["tool", secret], ["tool", "--key", secret], ["tool", "-k", secret], ["tool", "-p" + secret],
+        ["tool", "--opaque=" + secret], ["curl", "-u", "admin:" + secret, "https://x"], ["node", "app.js", secret],
+        ["node", "--inspect", secret, "app.js"], ["python3", "-W", secret, "x.py"],
+        ["python3", "-c", "print('" + secret + "')"], ["bash", "-s", secret],
+        ["bash", "-c", "curl -u admin:" + secret + " https://x"], ["bash", "-c", "TOKEN=" + secret + " node x.js"],
+        ["npm", "--_authToken", secret, "publish"], ["npx", "--registry", secret, "pkg"],
+        ["env", "API_TOKEN=" + secret, "node", "x.js"], ["psql", "postgres://admin:" + secret + "@db/app"],
+        ["redis-cli", "-a", secret, "ping"], ["/srv/" + secret + "/bin/tool", "run"], [secret + " run x"],
+        ["sh -c " + shlex.quote("curl -u admin:" + secret + " https://x")], ["STRIPE_KEY=" + secret + " node pay.js"],
     ]
 
-    def test_a_summary_names_the_program_script_and_options(self):
+
+def only_listed_words(summary, programs, verbs):
+    """Whether a summary is `[program]`, `[other]` or `program [verb] [(+N args)]` with listed words only."""
+    bracket = re.fullmatch(r"\[(.*)\]", summary)
+    if bracket:
+        return bracket.group(1) in programs or bracket.group(1) == "other"
+    match = re.fullmatch(r"(\S+)(?: (\S+))?(?: \(\+([1-9][0-9]*) args?\))?", summary)
+    return bool(match) and (match.group(1) in programs or match.group(1) == "other") and (
+        match.group(2) is None or match.group(2) in verbs) and (
+        match.group(3) is None or summary.endswith("arg)" if match.group(3) == "1" else "args)"))
+
+
+class CommandSummaryTest(unittest.TestCase):
+    """A command is logged as `program [verb] (+N args)`, built only from the fixed PROGRAMS and VERBS lists."""
+
+    SUMMARIES = [
+        (["npm", "run", "dev"], "npm run (+1 arg)"),
+        (["/usr/bin/python3", "-m", "pytest", "-x", "tests/unit"], "python3 (+4 args)"),
+        (["node", "/home/ubuntu/w/node_modules/.bin/jest", "--runInBand"], "node (+2 args)"),
+        (["pnpm", "test"], "pnpm test"),
+        (["cargo", "build", "--release"], "cargo build (+1 arg)"),
+        (["/opt/acme/bin/deploy-tool", "build", "x"], "other build (+1 arg)"),
+        (["npm run build /Users/x/clients/ACMECORP"], "npm run (+2 args)"),
+        (["/bin/bash", "-lc", "PORT=1 npm test"], "bash (+2 args)"),
+        (["postgres: app app 127.0.0.1(5555) idle"], "other (+4 args)"),
+    ]
+
+    def test_a_summary_names_a_listed_program_and_verb_and_counts_the_rest(self):
         for argv, expected in self.SUMMARIES:
             with self.subTest(argv=argv):
                 self.assertEqual(rw.P(comm=argv[0][:15], cmdline=tuple(argv)).command(), expected)
-        title = rw.P(comm="postgres", cmdline=("postgres: app app 127.0.0.1(5555) idle",))
-        self.assertEqual(title.command(), "postgres")
-        self.assertEqual(rw.P(comm="kthreadd", cmdline=()).command(), "[kthreadd]")
 
-    def test_a_process_without_a_command_line_shows_its_name_only_if_plain(self):
-        """comm is settable by the process itself (prctl), so it passes the same name check as a program."""
-        for comm in ("kworker/0:1", "x " + PW, "a=" + PW, "~/.ssh"):
+    def test_a_process_without_a_command_line_shows_its_name_only_if_listed(self):
+        self.assertEqual(rw.P(comm="node", cmdline=()).command(), "[node]")
+        for comm in ("kthreadd", "kworker/0:1", "x " + PW, "a=" + PW, "~/.ssh", PW):
             with self.subTest(comm=comm):
-                self.assertEqual(rw.P(comm=comm, cmdline=()).command(), "[?]")
+                self.assertEqual(rw.P(comm=comm, cmdline=()).command(), "[other]")
 
-    def test_a_shell_string_names_its_command_only_after_plain_assignments(self):
-        phrase = "correct horse battery staple"
-        hidden = [
-            f"PASSPHRASE='{phrase}' gpg -d f",
-            'MSG="deploy token abc123 expires" ./run',
-            "A='a b c' cmd",
-            "KEY=$SECRET_FROM_ENV tool",
-            "KEY=`cat key` tool",
-            "KEY=a\\ b tool",
-            "'gpg' -d f",
-            'KEY="" tool',
-        ]
-        for code in hidden:
-            with self.subTest(code=code):
-                self.assertEqual(rw.P(comm="bash", cmdline=("bash", "-c", code)).command(), "bash -c (+1 arg)")
-        named = {"PORT=1 HOST=db.local:5432 URL=https://a/b@c,%+- npm test": "npm", "EMPTY= make": "make",
-                 "cd /srv/app && make": "cd"}
-        for code, command in named.items():
-            with self.subTest(code=code):
-                self.assertEqual(rw.P(comm="bash", cmdline=("bash", "-c", code)).command(), f"bash -c {command} (+1 arg)")
+    def test_every_summary_is_made_of_listed_words_and_a_count(self):
+        corpus = [argv for secret in SECRETS for argv in secret_forms(secret)] + ADVERSARIAL
+        pick = random.Random(35)
+        alphabet = [*SECRETS, *sorted(rw.PROGRAMS)[:12], *sorted(rw.VERBS)[:12], "-", "--", "-c", "a b", "K=v",
+                    "x/y.py", "/a/npm", "npm\u00a0" + PW, "", "\u00e9", "\t", "\n", "\u2003"]
+        corpus += [[pick.choice(alphabet) for _ in range(pick.randint(1, 12))] for _ in range(3000)]
+        corpus += [["".join(pick.choice(alphabet) for _ in range(pick.randint(1, 6)))] for _ in range(1000)]
+        for argv in corpus:
+            for comm in (argv[0][:15], ""):
+                summary = rw.P(comm=comm, cmdline=tuple(argv)).command()
+                with self.subTest(argv=argv, summary=summary):
+                    self.assertTrue(only_listed_words(summary, rw.PROGRAMS, rw.VERBS))
+                    for secret in SECRETS:
+                        self.assertNotIn(secret[:6], summary)
+                summary = rw.P(comm=argv[0], cmdline=()).command()
+                self.assertTrue(only_listed_words(summary, rw.PROGRAMS, rw.VERBS), summary)
 
-    def test_a_flag_between_the_code_option_and_the_code_does_not_unhide_it(self):
-        cases = [
-            (["bash", "-c", "-l", "curl https://user:pass@host/api/TOKEN123"], "bash -c -l curl (+1 arg)"),
-            (["bash", "-c", "-e", "-x", "curl -u admin:SECRET https://x"], "bash -c -e -x curl (+1 arg)"),
-            (["perl", "-pe", "SECRETCODE", "file"], "perl -p (+2 args)"),
-            (["perl", "-ne", "print if m/x/SECRET"], "perl -n (+1 arg)"),
-            (["ruby", "-ne", "SECRET"], "ruby -n (+1 arg)"),
-            (["python3", "-c", "-u", "x/SECRET"], "python3 -c (+2 args)"),  # python's code is "-u"
-            (["python3", "-m", "-u", "pytest"], "python3 -m -u pytest"),
-            (["python3", "-uc", "x/SECRET"], "python3 -uc (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
-                self.assertEqual(summary, expected)
-                self.assertNotIn("SECRET", summary)
-                self.assertNotIn("TOKEN", summary)
-
-    def test_a_long_option_or_double_dash_before_the_code_does_not_unhide_it(self):
-        cases = [
-            (["bash", "-c", "--norc=1", "curl https://h/api/TOKEN123"], "bash -c --norc (+1 arg)"),
-            (["bash", "-c", "--", "x/SECRETZ"], "bash -c (+1 arg)"),
-            (["bash", "-c", "-Z", "v", "curl https://h/api/TOKEN123"], "bash -c -Z (+2 args)"),
-            (["perl", "-e", "--x=y", "SECRETX"], "perl -e (+2 args)"),
-            (["python3", "-c", "--x=1", "a/SECRETY"], "python3 -c (+2 args)"),
-            (["node", "-e", "--", "a/SECRETN"], "node -e (+2 args)"),
-            (["ruby", "-e", "-x", "a/SECRETR"], "ruby -e (+2 args)"),
-            (["node", "--eval", "--x", "a/SECRETE"], "node --eval (+2 args)"),
-            (["python3", "-m", "--", "a/SECRETM"], "python3 -m (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
-                self.assertNotIn("SECRET", summary)
-                self.assertNotIn("TOKEN", summary)
-                self.assertEqual(summary, expected)
-
-    def test_a_shell_reading_its_script_from_stdin_names_no_argument(self):
-        """`sh -s` takes its script from stdin, so every argument after it, even past `--`, is the script's."""
-        cases = [
-            (["bash", "-s", "--", "SECRETARG"], "bash -s (+1 arg)"),
-            (["zsh", "-s", "--", "SECRETARG"], "zsh -s (+1 arg)"),
-            (["sh", "-s", "--", "--token", "SECRETX"], "sh -s (+2 args)"),
-            (["bash", "-xs", "SECRETARG"], "bash -xs (+1 arg)"),
-            (["dash", "-s", "SECRETARG"], "dash -s (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
-                self.assertNotIn("SECRET", summary)
-                self.assertNotIn("token", summary)
-                self.assertEqual(summary, expected)
-
-    def test_a_shell_string_names_nothing_unless_its_first_word_is_plain(self):
-        hidden = [
-            "DIR=~/clients/ACMECORP make",
-            "API=https://h/v1?next=/SECRETPATH run",
-            "A=1;B=tok/SECRETTAIL cmd",
-            ">/var/tmp/SECRETFILE prog",
-            "2>/x/SECRETLOG prog",
-            "K+=/x/SECRETV prog",
-            "arr[0]=/x/SECRETV prog",
-            "~/ACMECORP/bin/tool",
-            "a?b/SECRETQ x",
-        ]
-        for code in hidden:
-            for argv in (["sh", "-c", code], ["bash", "-lc", code]):
-                with self.subTest(argv=argv):
-                    summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
-                    self.assertNotIn("SECRET", summary)
-                    self.assertNotIn("ACMECORP", summary)
-                    self.assertEqual(summary, f"{argv[0]} {argv[1]} (+1 arg)")
-        self.assertEqual(rw.P(comm="sh", cmdline=("sh", "-c", "A=/x/y ./bin/make-it all")).command(), "sh -c make-it (+1 arg)")
-
-    def test_a_runner_names_at_most_one_verb_and_its_target(self):
-        cases = [
-            (["npm", "run", "task", "SECRETARG"], "npm run task (+1 arg)"),
-            (["pnpm", "exec", "task", "SECRETX"], "pnpm exec task (+1 arg)"),
-            (["uv", "run", "run", "SECRETX"], "uv run run (+1 arg)"),
-            (["yarn", "run", "exec", "x", "SECRETX"], "yarn run exec (+2 args)"),
-            (["bun", "x", "run", "SECRETX"], "bun x run (+1 arg)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=argv):
-                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
-                self.assertNotIn("SECRET", summary)
-                self.assertEqual(summary, expected)
-
-    def test_after_the_script_a_short_option_shows_only_its_first_letter(self):
-        cases = [
-            (["bash", "deploy.sh", "-p" + PW], "bash deploy.sh -p"),
-            (["bash", "sign.sh", "-kbeef1234cafe"], "bash sign.sh -k"),
-            (["python3", "tool.py", "-sSECRET"], "python3 tool.py -s"),
-            (["python3", "-c", "pass", "-sSECRET"], "python3 -c -s (+1 arg)"),
-            (["bash", "-" + "e" * 3000], "bash -eeee"),
-            (["bash", "-euxo", "pipefail", "x.sh"], "bash -euxo (+2 args)"),
-        ]
-        for argv, expected in cases:
-            with self.subTest(argv=" ".join(argv)[:40]):
-                self.assertEqual(rw.P(comm=argv[0], cmdline=tuple(argv)).command(), expected)
-
-    def test_no_argument_value_reaches_a_summary(self):
-        secrets = [PW, FAKE_GITHUB, FAKE_API_KEY, FAKE_HEX, FAKE_DIGITLESS, FAKE_JWT, FAKE_STRIPE_SECRET]
-        for secret in secrets:
-            forms = [
-                ["tool", secret], ["tool", "--key", secret], ["tool", "-k", secret], ["tool", "-p" + secret],
-                ["tool", "--opaque=" + secret], ["curl", "-u", "admin:" + secret, "https://x"],
-                ["node", "app.js", secret], ["node", "--inspect", secret, "app.js"],
-                ["python3", "-W", secret, "x.py"], ["python3", "-c", "print('" + secret + "')"],
-                ["bash", "-s", secret], ["bash", "-c", "curl -u admin:" + secret + " https://x"],
-                ["bash", "-c", "TOKEN=" + secret + " node x.js"], ["npm", "--_authToken", secret, "publish"],
-                ["npx", "--registry", secret, "pkg"], ["env", "API_TOKEN=" + secret, "node", "x.js"],
-                ["psql", "postgres://admin:" + secret + "@db/app"], ["redis-cli", "-a", secret, "ping"],
-            ]
-            for argv in forms:
-                with self.subTest(argv=argv):
-                    self.assertNotIn(secret[:6], rw.P(comm=argv[0], cmdline=tuple(argv)).command())
+    def test_the_lists_hold_only_plain_words(self):
+        for word in rw.PROGRAMS | rw.VERBS:
+            with self.subTest(word=word):
+                self.assertRegex(word, r"\A[a-z0-9][a-z0-9+.-]{0,23}\Z")
 
     def test_only_the_first_4_kb_of_a_command_line_is_read(self):
         h = Harness(self)
@@ -716,7 +625,7 @@ class HostPressureTest(unittest.TestCase):
         critical = h.events("host-critical")
         self.assertEqual(len(critical), 1)  # once per 30 min, not every 5 s
         self.assertTrue(any("under 5% of RAM" in reason for reason in critical[0]["reasons"]))
-        self.assertEqual(sorted(row["pid"] for row in critical[0]["units"] if row["command"] == "node jest"),
+        self.assertEqual(sorted(row["pid"] for row in critical[0]["units"] if row["command"] == "node (+1 arg)"),
                          [1011, 1111, 1211])
 
 
@@ -732,7 +641,7 @@ class WouldStopTest(unittest.TestCase):
         self.assertEqual(len(stops), 1)  # once per unit per 30 min
         stop = stops[0]
         self.assertEqual(stop["target"]["pid"], 2001)
-        self.assertEqual(stop["target"]["command"], "blender -b (+1 arg)")
+        self.assertEqual(stop["target"]["command"], "blender (+2 args)")
         self.assertEqual((stop["rank"], stop["of"]), (1, 1))
         self.assertEqual(stop["owner"], "t1")
         self.assertEqual(stop["lease"]["name"], "render")
@@ -1220,7 +1129,7 @@ class OutputTest(unittest.TestCase):
             h.host.set(2001, wbytes=int((t - T0) * 40 * 2 ** 20))
             h.host.disk_free = 2 * GB
         h.run(T0, T0 + 3600, before=writing)
-        summary = "blender -b --render-key -o (+3 args)"
+        summary = "blender (+6 args)"
         events = {e["event"]: e for e in h.events()}
         self.assertTrue({"notice", "would-stop", "host-critical", "disk-critical"} <= events.keys(), events.keys())
         self.assertEqual(events["notice"]["command"], summary)
@@ -1245,8 +1154,8 @@ class OutputTest(unittest.TestCase):
             h.host.memory(h.host.total - 22 * GB - h.host.state[1006]["rss"])
         h.run(T0, T0 + 3600, before=before)
         notice = h.events("notice")[0]
-        self.assertEqual((notice["pid"], notice["command"]), (1005, "zsh -c source (+1 arg)"))
-        self.assertEqual(notice["top_process"], {"pid": 1006, "command": "python3 train.py --lr (+1 arg)"})
+        self.assertEqual((notice["pid"], notice["command"]), (1005, "zsh (+2 args)"))
+        self.assertEqual(notice["top_process"], {"pid": 1006, "command": "python3 (+3 args)"})
 
     def test_off_linux_it_says_so_and_exits(self):
         if rw.LINUX:
@@ -1493,19 +1402,19 @@ class ObserveOnlyTest(unittest.TestCase):
         self.assertIn("Nice", settings)
 
     def test_a_crash_loop_is_bounded_by_the_unit_file(self):
-        """Every start resets the caps, so the restart delay and journald's per-unit rate limit bound a crash loop.
-        journald multiplies the burst by a free-space factor of at most 4, so 4 bursts are at most 100 lines an
-        hour; at that factor they also pass a normal hour: every ordinary and urgent event plus a started line."""
+        """Every start resets the caps, so the restart delay bounds a crash loop at 120 starts an hour. journald's
+        per-unit limit keeps the burst times a factor of 1 to 4, so the burst alone must pass a normal hour: every
+        ordinary, urgent and would-stop-held event plus a started line."""
         settings = dict(line.split("=", 1) for line in UNIT_FILE.read_text().splitlines()
                         if "=" in line and not line.startswith("#"))
         self.assertEqual(settings["Restart"], "always")
-        self.assertGreaterEqual(int(settings["RestartSec"]), 30)
+        self.assertLessEqual(3600 // int(settings["RestartSec"]), 120)
         self.assertEqual(settings["LogRateLimitIntervalSec"], "1h")
         normal_hour = (rw.DEFAULTS["max_events_per_hour"] + rw.DEFAULTS["max_urgent_events_per_hour"]
-                       + rw.DEFAULTS["max_would_stop_held_per_hour"] + 2)
-        self.assertGreater(4 * int(settings["LogRateLimitBurst"]), normal_hour)
-        self.assertLessEqual(4 * int(settings["LogRateLimitBurst"]), 100)
-
+                       + rw.DEFAULTS["max_would_stop_held_per_hour"] + 2)  # the always-logged first urgent, started
+        self.assertEqual(normal_hour, 78)
+        self.assertGreaterEqual(int(settings["LogRateLimitBurst"]), normal_hour)
+        self.assertLessEqual(int(settings["LogRateLimitBurst"]), 100)
 
 class TokenShapeTest(unittest.TestCase):
     def test_no_literal_in_this_file_has_a_token_shape(self):

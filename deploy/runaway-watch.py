@@ -205,41 +205,13 @@ def epoch(value) -> float | None:
 
 # ---------------------------------------------------------------- privacy
 
-NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}")  # a program, script, module or subcommand that may be logged
-LONG_OPTION = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_.-]{0,30}")
-SUMMARY_OPTIONS = 8
-INTERPRETERS = {"python", "node", "bun", "deno", "ruby", "perl"}
-DASH_CODE = {"python", "node", "ruby", "perl"}  # take the argument after a code option as the code, even "-x"
-RUN_VERBS = ("run", "run-script", "exec", "dlx", "x", "task")
-# Programs whose script, module or subcommand is named in a summary, by family: single-letter options known to take
-# no value, letters whose option is followed by inline code, letters followed by a module name, and the verbs
-# after which the next argument is named too. Any other option may take the next argument as its value, so
-# after one nothing more is named.
-LAUNCHERS = {
-    "python": ("bBdEhiIOPqsSuvVx", "c", "m", ()),
-    "node": ("", "ep", "", ()),
-    "bun": ("", "e", "", RUN_VERBS),
-    "deno": ("", "", "", RUN_VERBS),
-    "ruby": ("", "e", "", ()),
-    "perl": ("", "eE", "", ()),
-    "sh": ("abefhiklmnprtuvxBCDEHPT", "c", "", ()),
-    "npx": ("", "c", "", ()),
-    "npm": ("", "c", "", RUN_VERBS),
-    "uv": ("", "", "", ("run",)),
-}
-FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "pnpx": "npx", "uvx": "npx",
-          "pnpm": "npm", "yarn": "npm", "poetry": "uv", "pipx": "uv"}
-LONG_CODE = {"--eval", "--print", "--call", "--command"}
-CLUSTER_LETTERS = 4  # of a short-option cluster that may be shown
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")  # a plain, unquoted shell assignment
-COMMAND_WORD = re.compile(r"[A-Za-z0-9_.+/-]+")  # a shell word that can only be a program's name or path
-STDIN_SCRIPT = {"sh": "s"}  # a letter after which the script comes from stdin and every argument is the script's
+NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}")  # a plain name, such as a gate pool
+INTERPRETERS = {"python", "node", "bun", "deno", "ruby", "perl"}  # whose script decides whether it is an agent
 
 
 def family(program: str) -> str:
-    """python3.11 -> python, bash -> sh."""
-    stem = program.rstrip("0123456789.")
-    return FAMILY.get(stem, stem)
+    """python3.11 -> python."""
+    return program.rstrip("0123456789.")
 
 
 def name_of(path: str) -> str | None:
@@ -260,106 +232,40 @@ def gate_scope(cgroup: str) -> bool:
     return parent.endswith(("/gate.slice", "/gate-background.slice")) and bool(stem) and kind in ("scope", "service")
 
 
-def first_command(code: str) -> str | None:
-    """The program a shell string runs: its first word after plain VAR=value assignments, if that word is only a
-    name or path. None at any other word: a quote, expansion or escape can hide a space, so the next word may
-    still be a value, and a redirection, `;`, `~`, `?` or `=` makes the word's last part a value."""
-    for word in code.split(None, 8)[:8]:
-        if not ASSIGNMENT.fullmatch(word):
-            return name_of(word) if COMMAND_WORD.fullmatch(word) else None
-    return None
+# Command summaries: deploy/resource-gate.py holds a byte-identical copy of this block (its tests compare them).
+PROGRAMS = frozenset((
+    "npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "node", "deno", "tsx", "ts-node",
+    "python", "python3", "pip", "pip3", "uv", "uvx", "poetry", "pipx", "pytest", "ruby", "perl", "bundle", "rake",
+    "playwright", "jest", "vitest", "mocha", "tsc", "eslint", "prettier", "biome", "vite", "webpack", "esbuild",
+    "next", "turbo", "nx", "cargo", "rustc", "go", "make", "cmake", "ninja", "gcc", "g++", "cc", "clang", "java",
+    "gradle", "mvn", "dotnet", "swift", "xcodebuild", "git", "docker", "podman", "bash", "sh", "zsh", "dash", "fish",
+    "env", "nice", "timeout", "nohup", "xargs", "sudo", "gate", "herdr", "claude", "codex", "sleep", "blender",
+    "ffmpeg", "rg", "grep", "find", "tar", "rsync", "curl", "wget", "ssh", "psql", "postgres", "redis-server",
+))
+VERBS = frozenset((
+    "run", "run-script", "test", "build", "install", "i", "ci", "add", "remove", "update", "upgrade", "sync", "check",
+    "lint", "exec", "x", "dlx", "start", "dev", "serve", "watch", "format", "fmt", "typecheck", "compile", "bench",
+    "clippy", "vet", "generate", "preview", "deploy", "clean", "job", "status", "compose", "up", "down", "pull",
+    "push", "fetch", "clone", "render", "train",
+))
+SHELL_SPACE = re.compile(r"[ \t\n]+")  # only these split a one-string command; nothing else is parsed
 
 
-def summarize(argv, comm: str) -> str:
-    """`program [script, module or subcommand] [option names] (+N args)`, never an argument's value: `--foo=bar`
-    is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv.
-
-    A launcher's flag, code and module letters apply only until its first non-option argument; after that a short
-    option shows only its first letter. A cluster that contains a code or module letter anywhere is that option.
-    A pending code or module argument stays pending past flags, `--`, long options and unknown options, and after
-    anything but known flags it is hidden even from a shell's first-command naming. For DASH_CODE interpreters
-    the argument after a code option is the code whatever it starts with. A shell's `-s` (in any cluster) names
-    nothing more. A runner names at most one verb and the argument after it."""
-    program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
-    kin = family(program)
-    spec = LAUNCHERS.get(kin)
-    flags, code, module, verbs = spec or ("", "", "", ())
-    words, hidden, options = [program], 0, 0
-    slots = 1 if spec else 0  # arguments that may still be named
-    expect = None  # what the next non-option argument is: "code", "module" or an option's "value"
-    dashdash = started = False
-    for arg in argv[1:]:
-        pending = expect in ("code", "module")
-        if expect == "code" and kin in DASH_CODE:
-            hidden += 1
-            expect, slots, started = None, 0, True
-            continue
-        if arg.startswith("-") and len(arg) > 1 and not dashdash:
-            if arg == "--":
-                dashdash = True
-                if pending:
-                    slots = 0
-                else:
-                    expect = None
-                continue
-            if arg.startswith("--"):
-                name, eq, _ = arg.partition("=")
-                shown = name if LONG_OPTION.fullmatch(name) else None
-                if pending:
-                    slots = 0
-                else:
-                    expect = None if eq else "code" if name in LONG_CODE else "value"
-                    if eq and name in LONG_CODE:
-                        slots, started = 0, True
-            else:
-                letters = arg[1:]
-                if any(ch in letters for ch in STDIN_SCRIPT.get(kin, "")):
-                    slots = 0
-                i, at = 0, None
-                if not started:
-                    while i < len(letters) and letters[i] in flags:
-                        i += 1
-                    at = next((k for k, ch in enumerate(letters) if ch in code or ch in module), None)
-                head = letters[:min(i + 1, CLUSTER_LETTERS)]
-                shown = "-" + head if head[-1].isascii() and head[-1].isalnum() else None
-                if at is not None:
-                    kind = "code" if letters[at] in code else "module"
-                    if at + 1 < len(letters):
-                        expect, slots, started = None, 0, True
-                    else:
-                        expect = kind
-                elif pending:
-                    if i < len(letters):
-                        slots = 0
-                elif i < len(letters):
-                    expect = None if i + 1 < len(letters) else "value"
-                else:
-                    expect = None
-            if shown and options < SUMMARY_OPTIONS:
-                words.append(shown)
-                options += 1
-            else:
-                hidden += 1
-            continue
-        if expect == "code":
-            command = first_command(arg) if slots and kin == "sh" else None
-            if command:
-                words.append(command)
-            hidden += 1
-            slots = 0
-        elif slots and expect in (None, "module"):
-            named = name_of(arg)
-            if named:
-                words.append(named)
-            else:
-                hidden += 1
-            slots = 1 if expect is None and named in verbs else 0
-            verbs = ()
-        else:
-            hidden += 1
-            slots = 0
-        expect, started = None, True
-    return " ".join(words) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
+def summarize(argv, comm: str = "") -> str:
+    """`program [verb] (+N args)` built only from the fixed lists above, so no argument, path, option or other free
+    text can ever appear: the program is argv[0]'s last path part if it is in PROGRAMS, else "other"; the next
+    argument is shown if it is in VERBS; the rest are only counted. argv[0] is split at spaces, tabs and newlines
+    first, so a one-string command or a process title counts its words. Without a command line, `[comm]` if comm
+    is in PROGRAMS, else `[other]`."""
+    words = [word for word in SHELL_SPACE.split(argv[0]) if word] + list(argv[1:]) if argv else []
+    if not words:
+        return f"[{comm if comm in PROGRAMS else 'other'}]"
+    program = words[0].rpartition("/")[2]
+    shown = [program if program in PROGRAMS else "other"]
+    if len(words) > 1 and words[1] in VERBS:
+        shown.append(words[1])
+    hidden = len(words) - len(shown)
+    return " ".join(shown) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
 
 
 def terminal_from_environ(raw: bytes) -> str:
@@ -394,9 +300,7 @@ class P:
 
     def command(self) -> str:
         """A summary of the command line (see summarize), built only when an event is logged."""
-        if self.cmdline:
-            return summarize(self.cmdline, self.comm or "")
-        return f"[{self.comm if NAME.fullmatch(self.comm or '') else '?'}]"
+        return summarize(self.cmdline or (), self.comm or "")
 
 
 class Host:

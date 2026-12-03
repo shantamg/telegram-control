@@ -2763,17 +2763,22 @@ not left unnamed until the cap frees. Low disk is one host episode, logged
 once per level with the writers from every unit inside. Every line is at
 most 4096 bytes and valid JSON: a longer record keeps its identifying fields
 exact and has its other strings cut, then its lists, before anything is
-dropped. That bounds a normal day at 1848 lines and 7.6 MB, and a crash loop
-(restarts 30 s apart, journald keeping at most 100 lines an hour times its
-free-space factor of up to 4) at 9600 lines and 39.3 MB.
+dropped. That bounds a normal day at 1848 lines and 7.6 MB. A crash loop is
+bounded by `RestartSec=30`, at most 120 starts an hour each logging at most
+its caps; its likely shape (a `started` and a `host-critical` per start) is
+240 lines an hour. journald's per-unit limit (`LogRateLimitBurst=100` times
+a factor of 1 to 4 from the journal's remaining space) trims that to 100 to
+400 lines an hour and never drops a normal hour's 78.
 
 The journal keeps these lines for weeks, so no argument value, environment
 value or full path is logged. Pattern redaction was tried first and dropped:
 it missed values it had no pattern for (a positional argument, an unknown
 option's value) and some of its patterns were quadratic on dense 4 KB input.
-A command is now a summary (program, an interpreter's script or a runner's
-subcommand, option names without values, a count of the other arguments),
-a path is its last component, and a lease's names are logged only when
+A command is now a summary built only from fixed lists in the code: the
+program if it is in `PROGRAMS` (else `other`), the next argument if it is
+in `VERBS`, and a count of the rest. An earlier parser that named scripts,
+modules and option names kept finding shapes that named a value, so it was
+replaced by the allowlist. A path is its last component, and a lease's names are logged only when
 shaped like the gate's. Only the first 4 KB of a command line is read. Tree units are sized by summed RSS, with the shared-page caveat in
 each event, because reading PSS from `smaps_rollup` every 30 s is not cheap on
 a thrashing host.
@@ -2786,8 +2791,7 @@ stay because it starts no children. How to read the log, install and undo:
 Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
 3.9: fake `/proc` and cgroup trees through the real parsers, the outage
 replay (notice 02:17:30, warn 06:59:40, would-stop 07:00:00, 14 log lines in
-seven hours), the caps, command summaries that never carry an argument's
-value, linear cost on 4 KB pathological input, the worst-case line length, and an
+seven hours), the caps, command summaries made only of listed words, linear cost on 4 KB pathological input, the worst-case line length, and an
 allow-list over the module's syntax tree (imports, how `os`, `socket`,
 `signal` and `sys` may be used, read-only opens, the notify socket), with a
 test that each of 25 hostile constructs appended to the source fails it. Not yet run on a bot.

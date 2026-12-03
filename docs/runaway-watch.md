@@ -177,23 +177,19 @@ below produces 14 lines in seven hours.
 the first tick after a restart can log `host-critical` again. Until a
 restarted observer has about four minutes of samples no unit can show
 growth, so it can log only `started`, the host levels, `scan-skipped`,
-`tick-failed` and the disk levels. The unit bounds the loop two ways. `RestartSec=30` allows at most 2880 starts a day.
-`LogRateLimitIntervalSec=1h` with `LogRateLimitBurst=25` makes journald
-drop this unit's lines past 25 an hour times a factor (it logs how many it
-dropped). journald multiplies the burst by a factor that grows with the
-log2 of its free space, at most 4 with its default size limits (stated
-from systemd's source, not yet checked on a bot). So the hard bound is 100
-lines an hour, 2400 lines a day, 9.8 MB at the 4096-byte clip. A normal
-hour logs at most 78, which fits at factor 4; at a lower factor journald
-drops the lines past the limit, so a busy hour can lose events. The likely
-shape, a crash on every first tick during an emergency, is a `started`
-line (about 140 bytes) and a `host-critical` every 30 s: 240 lines an
-hour, of which journald keeps at most 100. With the tests' longest
-commands that `host-critical` is logged at 2469 bytes, so at most 5.9 MB a
-day; if journald's factor is 1, it keeps 25 lines an hour, at most 2.5 MB a
-day at the clip. No `would-stop` or `would-stop-held` can appear in that
-loop, because a unit needs minutes of samples to show growth. With the earlier
-`RestartSec=5` and no journald limit that shape was 88 MB a day.
+`tick-failed` and the disk levels. The bound is `RestartSec=30`: at most
+120 starts an hour, each logging at most what one start can (its caps, 78
+lines). The likely shape, a crash on every first tick during an emergency,
+is a `started` line (about 140 bytes) and a `host-critical` per start: 240
+lines an hour, at most 2469 bytes each with the tests' longest commands, so
+at most 14 MB a day. No `would-stop` or `would-stop-held` can appear in
+that loop, because a unit needs minutes of samples to show growth.
+`LogRateLimitIntervalSec=1h` with `LogRateLimitBurst=100` trims it further:
+journald keeps this unit's lines up to the burst times a factor of 1 to 4
+that it derives from the journal's remaining space (it logs how many it
+dropped), so 100 to 400 lines an hour. A normal hour logs at most 78 lines,
+under the burst even at factor 1, so journald never drops one. With the
+earlier `RestartSec=5` and no journald limit that shape was 88 MB a day.
 
 ## Event fields and privacy
 
@@ -209,63 +205,40 @@ root, `cwd`, `owner` and `owner_via`, `size_bytes`, `peak_bytes`, `pct_ram`,
 `size_basis`, `growth`, `slope_gb_h`, `window_min`, `r2`,
 `projected_exhaustion_min`, and the host's memory and PSI. `top_process` is
 the unit's largest process (by RSS + swap) as `pid` and `command`, so a unit
-whose root is an agent's tool shell (`zsh -c source (+1 arg)`) still names
+whose root is an agent's tool shell (`zsh (+2 args)`) still names
 the worker that grows. A gate-scope unit
 adds `lease` (pool, slot, job name, age) and, for a `gate job`, the name of
 its log file and its `journalctl` command.
 
 - **Commands** (a unit's `command`, `units[].command` in host events,
   `target.command` in `would-stop`, `writers[].command` in disk events) are
-  summaries: the program's name; for an interpreter or runner (`python*`,
-  `node`, `bun`, `deno`, `ruby`, `perl`, `bash`/`sh`/`zsh`/`dash`/`ksh`,
-  `npx`/`bunx`/`pnpx`/`uvx`, `npm`/`pnpm`/`yarn`, `uv`, `poetry`, `pipx`)
-  the name of its script, `-m` module or subcommand (`npm run dev`,
-  `uv run pytest`) and, for `bash -c`, the first command in the string; the
-  names of up to eight options without values (`--foo=bar` is `--foo`,
-  `-pSECRET` is `-p`); and a count of every other argument:
-  `node jest --runInBand (+3 args)`. A name is logged only if it is at most
-  64 characters of letters, digits, `_`, `.`, `+` and `-`, and only its
-  last path component. A process with no command line (a kernel thread) is
-  `[comm]` under the same rule, else `[?]`.
-  - After an option that may take a value (any option not known to be a
-    flag), nothing more is named, so an option's value is never taken for
-    the script.
-  - A `bash -c` string names its first word only after plain assignments
-    (`NAME=` followed by letters, digits and `_.,:/@%+-`), and only if that
-    word is made of letters, digits and `_.+/-` alone. Any other first word
-    names nothing: a quote, `$`, a backtick or a backslash can hide a space,
-    so a quoted value can still be running (`PASSPHRASE='a b c' gpg` is
-    `bash -c (+1 arg)`), and a redirection (`>/tmp/f prog`), `;`, `~`, `?`,
-    or an `=` outside a plain assignment (`K+=v`, `arr[0]=v`,
-    `DIR=~/x make`) would make a value the word's last part.
-  - A shell option cluster with `s` anywhere (`bash -s`, `sh -xs`) reads
-    the script from stdin, so no argument after it is named, even past
-    `--`: `bash -s -- ARG` is `bash -s (+1 arg)`.
-  - A runner names one verb and the argument after it, never a second
-    verb's: `npm run dev` is named, `npm run task ARG` is
-    `npm run task (+1 arg)`.
-  - An option cluster that contains a code letter anywhere (`c` for shells,
-    `e`/`E` for perl and ruby, `c`/`m` for python) is that option:
-    `perl -pe CODE` is `perl -p (+1 arg)`. A cluster of known flags between
-    `-c` and the code (`bash -c -l CODE`) leaves the code expected, so the
-    code is never named as a script.
-  - The interpreter's flag letters count only until its first non-option
-    argument. After that a short option shows only `-` and its first
-    letter: `bash deploy.sh -pSECRET` is `bash deploy.sh -p`. Before it a
-    cluster shows at most four letters (`bash -euxo`).
-  - A code or module argument still expected after `-c`, `-e` or `-m`
-    stays expected past `--`, a long option (`--norc=1`) or an unknown
-    option, and is then hidden whole, so `bash -c -- 'x/SECRET'` is
-    `bash -c (+1 arg)`. For `python*`, `perl`, `ruby` and `node`, the
-    argument after a code option is the code even when it starts with a
-    dash: `python3 -c --x=1 a/SECRET` is `python3 -c (+2 args)`.
-  - The resource gate (`deploy/resource-gate.py`) holds a byte-identical
-    copy of this summarize block, less the watcher-only `INTERPRETERS`,
-    `last_part` and `gate_scope`. The gate's cross-copy test compares the
-    source text and the output, so both must change together.
-  - The one value that can appear is one that starts with `--` and is
-    itself shaped like an option name (up to 33 characters of letters,
-    digits, `.`, `_` and `-`), which it then shows as.
+  summaries built only from two fixed lists in the code, `PROGRAMS` (such as
+  `npm`, `node`, `python3`, `pytest`, `cargo`, `make`, `git`, `bash`,
+  `sleep`) and `VERBS` (such as `run`, `test`, `build`, `install`, `exec`),
+  plus a count, so no argument, path, option or other text from a command
+  line can appear:
+  - the program is the last path part of the command line's first word if
+    it is in `PROGRAMS`, else `other`;
+  - the next argument is shown if it is in `VERBS` (one verb at most);
+  - every other argument is only counted: `npm run dev` is
+    `npm run (+1 arg)`, `/usr/bin/python3 -m pytest -x` is
+    `python3 (+3 args)`, `/opt/acme/bin/deploy-tool build x` is
+    `other build (+1 arg)`;
+  - the first argument is split at spaces, tabs and newlines only, so a
+    process title (`npm run build /x/y`) counts its words; nothing else
+    is parsed, so `bash -c 'PORT=1 npm test'` is `bash (+2 args)`;
+  - a process with no command line (a kernel thread) is `[comm]` if its
+    name is in `PROGRAMS`, else `[other]`;
+  - the resource gate (`deploy/resource-gate.py`) holds a byte-identical
+    copy of this block (`PROGRAMS`, `VERBS`, `SHELL_SPACE` and
+    `summarize`). The gate's cross-copy test compares the source text and
+    the output, so both must change together.
+
+  This replaced a parser that named a launcher's script, module or
+  subcommand and option names. Each fix to it left another shape that named
+  a value (a redirection or `K+=` before a `-c` command, a non-ASCII space
+  inside an assignment), so the summary now cannot contain a word that is
+  not in the code.
 - **Paths** are their last component, at most 64 characters: `cwd` is
   `render` for `/home/ubuntu/work/render`; `unit` is the gate scope's
   systemd name (`run-r2001.scope`) or `tree:<pid>:<start>`;
@@ -303,9 +276,10 @@ entries; other users' processes are visible but never named as targets.
   watchdog over the notify socket (stdlib `socket`), so a hung tick restarts
   it.
 - `Restart=always` with `RestartSec=30`, and `LogRateLimitIntervalSec=1h`
-  with `LogRateLimitBurst=25`: a crash loop restarts at most every 30 s
-  and journald keeps at most 25 of its lines an hour times its free-space
-  factor (at most 4), so at most 100; see **Crash loop** above. The two `LogRateLimit`
+  with `LogRateLimitBurst=100`: a crash loop restarts at most 120 times an
+  hour, and journald keeps 100 to 400 of its lines an hour, depending on
+  its remaining space; a normal hour (at most 78 lines) always fits. See
+  **Crash loop** above. The two `LogRateLimit`
   settings need systemd 240 or later (Ubuntu 20.04 ships 245); an older
   systemd ignores them with a warning.
 - No listener, `NoNewPrivileges`, `ProtectSystem=full` and related
@@ -423,15 +397,13 @@ goes through the real stdout logger. It covers:
   255-character unit names) each at most 4096 bytes, valid JSON, with
   `event`, `unit`, `pid`, `level`, `reasons`, `rank` and `of` exact and
   every row, writer and held pid kept;
-- command summaries: expected summaries for common commands, no argument
-  value from 18 placements of 7 secret shapes (positional, after an unknown
-  option, attached, in a `bash -c` string, in a URL), none from quoted
-  shell assignments, a flag, `--` or long option between `-c`/`-e` and
-  the code, an option
-  cluster after the script or a `[comm]` that is not a plain name, a unit's
-  largest process named in `top_process`, only 4 KB of the command line
-  read; paths logged by their last component; and each
-  agent-controlled field costing linear time at 4 KB;
+- command summaries: expected summaries for common commands; every
+  summary of 22 placements of 8 secret shapes, 18 redirection, assignment
+  and odd-space shapes and 4000 random command lines is made of listed
+  words and a count and holds no secret; a unit's largest process named in
+  `top_process`; only 4 KB of the command line read; paths logged by their
+  last component; and each agent-controlled field costing linear time at
+  4 KB;
 - config validation (including JSON nested past the parser's depth on
   Python 3.9) and the unit file's settings, including the crash-loop
   bound;
