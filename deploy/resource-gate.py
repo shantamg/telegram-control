@@ -24,7 +24,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HOME = Path.home()
 STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resource-gate"
@@ -625,6 +627,8 @@ def run(args: argparse.Namespace) -> int:
     record = lease_record(pool, name, text)
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
+    if not since:
+        warn_if_vite_dev(text)
     try:
         if since and json.loads(marker.read_text())["started"] == float(since):
             record["started"] = float(since)
@@ -652,6 +656,146 @@ def run(args: argparse.Namespace) -> int:
         except (OSError, ValueError):
             pass
     return code
+
+
+# ---------------------------------------------------------------- Playwright against a Vite dev server
+
+PLAYWRIGHT_CONFIGS = [f"playwright.config.{ext}" for ext in ("ts", "js", "mjs", "cjs", "mts")]
+VITE_NOT_DEV = {"build", "preview", "optimize"}
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+BASE_URL_NAMES = ("PLAYWRIGHT_BASE_URL", "BASE_URL")
+CONFIG_COMMENT = re.compile(r"^\s*(//.*|/\*.*?\*/)", re.M | re.S)
+WEBSERVER_COMMAND = re.compile(r"\bcommand\s*:\s*(['\"`])(.*?)\1")
+CONFIG_BASE_URL = re.compile(r"\bbaseURL\s*:[^\n]*?(['\"`])(https?://[^'\"`\s]+)\1")
+VITE_WARNING = (
+    "gate: warning: this Playwright run looks aimed at a Vite dev server ({reason}). On a shared host each "
+    "dev-server page can make Chrome hold over 1 GB of temp files in /tmp (about 1.6 GB measured on mmc-bot), "
+    "against a few MB for a built app. Prefer a built app (vite build, then vite preview or your static server), "
+    "one page at a time, and ask the coordinator before using the dev server. Running anyway.")
+
+
+def is_playwright(argv: list[str]) -> bool:
+    return argv[0] == "playwright" and [a for a in argv[1:] if not a.startswith("-")][:1] == ["test"]
+
+
+def vite_dev(argv: list[str]) -> bool:
+    at = next((i for i, a in enumerate(argv[:3]) if re.fullmatch(r"vite(\.[cm]?js)?", os.path.basename(a))), None)
+    return at is not None and not VITE_NOT_DEV & set(argv[at + 1:])
+
+
+def script_name(argv: list[str]) -> str | None:
+    positional = [a for a in argv[1:] if not a.startswith("-")]
+    if argv[0] not in PACKAGE_MANAGERS or not positional:
+        return None
+    if positional[0] in ("run", "run-script"):
+        return positional[1] if positional[1:] else None
+    return "test" if positional[0] == "t" else positional[0]
+
+
+def runs(argvs: list[list[str]], scripts: dict[str, str], wanted: Callable[[list[str]], bool], depth: int = 4) -> bool:
+    """Whether any command, a quoted command inside it, or a package script it runs satisfies `wanted`."""
+    if depth == 0:
+        return False
+    for argv in filter(None, map(strip_prefixes, argvs)):
+        name = script_name(argv)
+        nested = [part for arg in argv[1:] if " " in arg for part in segments(arg)]
+        nested += segments(scripts[name]) if name in scripts else []
+        if wanted(argv) or runs(nested, scripts, wanted, depth - 1):
+            return True
+    return False
+
+
+def nearest(start: Path, names: list[str]) -> Path | None:
+    for directory in [start, *start.parents][:4]:
+        found = next((directory / name for name in names if (directory / name).is_file()), None)
+        if found or (directory / ".git").exists():
+            return found
+    return None
+
+
+def read_text(path: Path | None) -> str:
+    try:
+        return path.read_text() if path else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def package_scripts(directory: Path) -> dict[str, str]:
+    try:
+        scripts = json.loads(read_text(nearest(directory, ["package.json"])) or "{}").get("scripts")
+    except (ValueError, AttributeError):
+        return {}
+    return {k: v for k, v in scripts.items() if isinstance(v, str)} if isinstance(scripts, dict) else {}
+
+
+def local_port(url: str) -> int | None:
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    except ValueError:
+        return None
+    return port if parts.hostname in LOCAL_HOSTS else None
+
+
+def vite_dev_target(text: str, cwd: Path, env: Mapping[str, str], listeners: Callable[[], dict[int, str]]) -> str | None:
+    """Why the Playwright run in `text` looks aimed at a Vite dev server, or None."""
+    here, commands = cwd, segments(text)
+    for argv in commands:
+        if argv[0] == "cd" and argv[1:]:
+            here = Path(os.path.normpath(here / os.path.expanduser(argv[1])))
+        elif runs([argv], package_scripts(here), is_playwright):
+            break
+    else:
+        return None
+    config = nearest(here, PLAYWRIGHT_CONFIGS)
+    source = CONFIG_COMMENT.sub("", read_text(config))
+    scripts = package_scripts(config.parent) if config else {}
+    for match in WEBSERVER_COMMAND.finditer(source):
+        if runs(segments(match.group(2)), scripts, vite_dev):
+            return f"{config.name} webServer runs `{match.group(2)}`, a Vite dev server"
+    inline = tuple(f"{name}=" for name in BASE_URL_NAMES)
+    urls = [arg.split("=", 1)[1] for argv in commands for arg in argv if arg.startswith(inline)]
+    urls += [env[name] for name in BASE_URL_NAMES if env.get(name)]
+    urls += [match.group(2) for match in CONFIG_BASE_URL.finditer(source)]
+    ports = {port: url for url in urls if (port := local_port(url))}
+    served = listeners() if ports else {}
+    for port, url in ports.items():
+        if port in served and vite_dev(words(served[port])):
+            return f"base URL {url} is served by `{served[port][:100]}`"
+    return None
+
+
+def local_listeners() -> dict[int, str]:
+    """Listening TCP ports of this user's processes, with each owner's command line (Linux only)."""
+    if not LINUX:
+        return {}
+    ports = {}
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in read_text(Path(table)).splitlines()[1:]:
+            fields = line.split()
+            if len(fields) > 9 and fields[3] == "0A":
+                ports[f"socket:[{fields[9]}]"] = int(fields[1].rsplit(":", 1)[1], 16)
+    found = {}
+    for proc in Path("/proc").iterdir() if ports else ():
+        if not proc.name.isdigit():
+            continue
+        try:
+            links = {os.readlink(fd) for fd in (proc / "fd").iterdir()} & ports.keys()
+            if links:
+                command = shlex.join((proc / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1])
+                found.update({ports[link]: command for link in links})
+        except OSError:
+            continue
+    return found
+
+
+def warn_if_vite_dev(text: str) -> None:
+    try:
+        reason = vite_dev_target(text, Path.cwd(), os.environ, local_listeners)
+        if reason:
+            print(VITE_WARNING.format(reason=reason), file=sys.stderr)
+    except Exception:  # The warning is advice; nothing in it may stop or change the run.
+        pass
 
 
 # Heavy work runs below the agents and Herdr, so they keep the CPU under contention.

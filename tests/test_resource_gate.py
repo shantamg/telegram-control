@@ -87,6 +87,150 @@ class PrefilterTest(unittest.TestCase):
             self.assertEqual(quiet, "")
 
 
+def project(root, files):
+    for name, content in files.items():
+        path = Path(root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if isinstance(content, str) else json.dumps(content))
+    (Path(root) / ".git").mkdir(parents=True, exist_ok=True)
+    return Path(root)
+
+
+DEV_CONFIG = """import { defineConfig } from '@playwright/test';
+export default defineConfig({
+  testDir: './e2e',
+  testMatch: '**/*.spec.ts',
+  webServer: {
+    command: 'npm run dev',
+    url: 'http://localhost:5173',
+  },
+});
+"""
+
+
+def config_with(command):
+    return DEV_CONFIG.replace("npm run dev", command)
+
+
+def no_listeners():
+    raise AssertionError("listeners scanned without a local base URL")
+
+
+class ViteDevTargetTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def target(self, command, files, env=None, listeners=no_listeners, cwd=None):
+        root = project(self.root, files)
+        return gate.vite_dev_target(command, cwd or root, env or {}, listeners)
+
+    def test_webserver_running_a_vite_dev_script_warns(self):
+        reason = self.target("npx playwright test", {
+            "playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}}})
+        self.assertIn("playwright.config.ts", reason)
+        self.assertIn("npm run dev", reason)
+
+    def test_webserver_running_vite_directly_warns(self):
+        for command in ("vite", "npx vite --port 5173", "vite dev", "pnpm exec vite serve",
+                        'concurrently -k "vite --port 5173" "node api.js"'):
+            with self.subTest(command=command):
+                self.assertIsNotNone(self.target("npx playwright test", {"playwright.config.ts": config_with(command)}))
+
+    def test_webserver_serving_a_built_app_does_not_warn(self):
+        for command in ("vite preview", "vite build && vite preview --port 4173", "npm run preview", "node server.js"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.target("npx playwright test", {
+                    "playwright.config.mjs": config_with(command),
+                    "package.json": {"scripts": {"dev": "vite", "preview": "vite build && vite preview"}}}))
+
+    def test_commented_out_webserver_does_not_warn(self):
+        template = """export default defineConfig({
+  testMatch: '**/*.spec.ts',
+  /* Run your local dev server before starting the tests */
+  // webServer: {
+  //   command: 'npm run dev',
+  //   url: 'http://127.0.0.1:5173',
+  // },
+});
+"""
+        self.assertIsNone(self.target("npx playwright test", {
+            "playwright.config.ts": template, "package.json": {"scripts": {"dev": "vite"}}}))
+
+    def test_package_script_that_runs_playwright_counts_as_a_playwright_run(self):
+        files = {"playwright.config.ts": DEV_CONFIG,
+                 "package.json": {"scripts": {"dev": "vite", "e2e": "playwright test", "lint": "eslint ."}}}
+        self.assertIsNotNone(self.target("npm run e2e", files))
+        self.assertIsNotNone(self.target("pnpm e2e --project chromium", files))
+        self.assertIsNone(self.target("npm run lint", files))
+
+    def test_non_playwright_commands_do_not_warn(self):
+        files = {"playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}}}
+        for command in ("npx jest", "npm run dev", "npx playwright install chromium"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.target(command, files, env={"BASE_URL": "http://localhost:5173"}))
+
+    def test_cd_into_the_app_finds_its_config(self):
+        files = {"app/playwright.config.ts": DEV_CONFIG, "app/package.json": {"scripts": {"dev": "vite"}}}
+        self.assertIsNotNone(self.target("cd app && npx playwright test", files))
+
+    def test_base_url_served_by_a_vite_dev_server_warns(self):
+        vite = lambda: {5173: "node /srv/app/node_modules/.bin/vite --port 5173", 4173: "node server.js"}
+        config = {"playwright.config.ts": "export default { use: { baseURL: process.env.BASE_URL ?? 'http://127.0.0.1:5173' } };\n"}
+        for name, command, env, files in (
+                ("env", "npx playwright test", {"PLAYWRIGHT_BASE_URL": "http://localhost:5173/app"}, {}),
+                ("inline", "BASE_URL=http://[::1]:5173 npx playwright test", {}, {}),
+                ("config", "npx playwright test", {}, config)):
+            with self.subTest(name):
+                reason = project(self.root / name, files) and gate.vite_dev_target(command, self.root / name, env, vite)
+                self.assertIn("5173", reason)
+                self.assertIn("vite", reason)
+
+    def test_base_url_served_by_something_else_does_not_warn(self):
+        served = lambda: {5173: "node server.js", 4173: "node /srv/app/node_modules/.bin/vite preview --port 4173"}
+        for url in ("http://localhost:5173", "http://localhost:4173", "http://localhost:9999"):
+            with self.subTest(url=url):
+                self.assertIsNone(self.target("npx playwright test", {}, {"PLAYWRIGHT_BASE_URL": url}, served))
+        vite = lambda: {5173: "node /srv/app/node_modules/.bin/vite"}
+        self.assertIsNone(self.target("npx playwright test", {}, {"PLAYWRIGHT_BASE_URL": "https://example.com:5173"}, vite))
+
+    def test_unreadable_or_malformed_files_return_none(self):
+        cases = {
+            "garbage": {"package.json": "{not json", "playwright.config.ts": "\x00\x01"},
+            "unterminated": {"playwright.config.js": "webServer: { command: 'vite"},
+            "scripts-not-a-map": {"package.json": {"scripts": ["vite"]}, "playwright.config.ts": DEV_CONFIG},
+        }
+        for name, files in cases.items():
+            with self.subTest(name):
+                directory = project(self.root / name, files)
+                env = {"BASE_URL": "http://localhost:${PORT}"}
+                self.assertIsNone(gate.vite_dev_target("npm run e2e && npx playwright test", directory, env, no_listeners))
+        folder = project(self.root / "folder", {})
+        (folder / "playwright.config.ts").mkdir()
+        binary = project(self.root / "binary", {})
+        (binary / "playwright.config.ts").write_bytes(b"\xff\xfe webServer: { command: 'vite' }")
+        locked = project(self.root / "locked", {"playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}}})
+        (locked / "package.json").chmod(0)
+        try:
+            for directory in (folder, binary, locked, self.root / "missing"):
+                with self.subTest(directory.name):
+                    self.assertIsNone(gate.vite_dev_target("npm run e2e", directory, {}, no_listeners))
+        finally:
+            (locked / "package.json").chmod(0o644)
+
+    @unittest.skipUnless(gate.LINUX, "reads /proc")
+    def test_local_listeners_maps_a_listening_port_to_its_command_line(self):
+        import socket
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            port = server.getsockname()[1]
+            self.assertIn("python", gate.local_listeners().get(port, ""))
+
+
 class GateProcessTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -348,6 +492,20 @@ class GateProcessTest(unittest.TestCase):
             self.assertTrue(gate.edit_hooks(path, False))
             self.assertEqual(json.loads(path.read_text())["hooks"]["PreToolUse"], [other])
             self.assertEqual(json.loads(path.read_text())["model"], "x")
+
+    def test_playwright_run_against_vite_dev_warns_but_runs_with_its_own_exit_code(self):
+        app = project(Path(self.directory.name) / "app", {
+            "playwright.config.ts": DEV_CONFIG, "package.json": {"scripts": {"dev": "vite"}},
+            "bin/playwright": "#!/bin/sh\necho ran \"$@\"\nexit 3\n"})
+        (app / "bin/playwright").chmod(0o755)
+        env = {**self.env, "PATH": f"{app / 'bin'}{os.pathsep}{self.env['PATH']}"}
+        for command, code, out, warned in ((["playwright", "test"], 3, "ran test", True),
+                                           (["sh", "-c", "echo plain; exit 4"], 4, "plain", False)):
+            ran = subprocess.run([sys.executable, str(GATE), "run", "--", *command], cwd=app, env=env,
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual((ran.returncode, ran.stdout.strip()), (code, out), ran.stderr)
+            self.assertEqual("looks aimed at a Vite dev server (playwright.config.ts webServer runs `npm run dev`"
+                             in ran.stderr, warned, ran.stderr)
 
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
