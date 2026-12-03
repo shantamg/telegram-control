@@ -357,11 +357,20 @@ class HoldCommandTest(unittest.TestCase):
         home, deploy = self.home()
         herdr_host.hold(home, "canary")
         offline = "fatal: unable to access 'https://example.test/': Could not resolve host"
+        warning = "warning: redirecting to https://example.test/"
+        long_error = "error: " + "x" * 400
         for run, cause in (
             (Mock(return_value=subprocess.CompletedProcess([], 128, "", f"\n{offline}\nmore\n")),
              offline),
+            (Mock(return_value=subprocess.CompletedProcess(
+                [], 128, "", f"{warning}\n{offline}\n")), offline),
+            (Mock(return_value=subprocess.CompletedProcess([], 128, "", f"{warning}\n")), warning),
+            (Mock(return_value=subprocess.CompletedProcess([], 128, "", long_error)),
+             long_error[:300]),
             (Mock(return_value=subprocess.CompletedProcess([], 2, "", "")),
-             "git ls-remote exited with code 2"),
+             "no such branch on origin"),
+            (Mock(return_value=subprocess.CompletedProcess([], 1, "", "")),
+             "git ls-remote exited with code 1"),
             (ls_remote("not-a-revision"), "unexpected git ls-remote output"),
             (Mock(side_effect=subprocess.TimeoutExpired("git", 30)), "git timed out after 30 s"),
             (Mock(side_effect=PermissionError("git")), "PermissionError"),
@@ -435,8 +444,9 @@ class HoldCommandTest(unittest.TestCase):
                      "also installs the current main",
                      'If it prints "Herdr update check failed", fix that first',
                      "already held, a Herdr command cannot clear the file. Release the host first",
-                     f"{deploy / 'app/telegram_control.py'} request-restart",
-                     f"then delete {deploy / '.receiver-reload-pending'}"):
+                     f"run /usr/bin/python3 {deploy / 'app/telegram_control.py'} request-restart",
+                     'Only if it prints "Restart queued.", delete '
+                     f"{deploy / '.receiver-reload-pending'}."):
             self.assertIn(part, message)
         self.assertFalse((deploy / ".hold-updates").exists())
         self.assertTrue(herdr_host.hold_status(home)["receiver_reload_pending"])

@@ -337,8 +337,9 @@ def update_lock(deploy: Path):
         yield
 
 
-def launcher_deploy(home: Path) -> Path:
-    """Return the directory the installed launchers update, which may differ from base_paths."""
+def installed_launcher(home: Path) -> tuple[Path, str]:
+    """Return the directory the installed launchers update, which may differ from base_paths,
+    and the Python they run."""
     launcher = home / ".local/bin/herdr-telegram"
     try:
         words = shlex.split(launcher.read_text().splitlines()[1])
@@ -350,12 +351,12 @@ def launcher_deploy(home: Path) -> Path:
     if not script.is_file():
         raise ValueError(f"The Herdr launcher at {launcher} points to {script}, which is missing. "
                          "Nothing was changed.")
-    return script.parents[2]
+    return script.parents[2], words[1]
 
 
 def hold_status(home: Path) -> dict:
     """Show the installed release and whether this host's updates are on hold."""
-    deploy = launcher_deploy(home)
+    deploy, _ = installed_launcher(home)
     release_path = (deploy / "app").resolve()
     revision = None
     if release_path.is_dir():
@@ -381,7 +382,7 @@ def hold_status(home: Path) -> dict:
 
 
 def hold(home: Path, reason: str) -> dict:
-    deploy = launcher_deploy(home)
+    deploy, python = installed_launcher(home)
     reason = reason.strip()
     with update_lock(deploy):
         # A hold now would keep the receiver on its old code under the new release.
@@ -392,9 +393,10 @@ def hold(home: Path, reason: str) -> dict:
                 'current main. If it prints "Herdr update check failed", fix that first. Then '
                 "check that hold-status shows receiver_reload_pending: false and run hold again. "
                 "On a host that is already held, a Herdr command cannot clear the file. Release "
-                "the host first. As an operator fallback, queue the restart with python3 "
-                f"{deploy / 'app/telegram_control.py'} request-restart --reason \"Apply updated "
-                f"Herdr integration\", then delete {deploy / RELOAD_PENDING}.")
+                "the host first. As an operator fallback, run "
+                + shlex.join([python, str(deploy / "app/telegram_control.py"), "request-restart",
+                              "--reason", "Apply updated Herdr integration"])
+                + f'. Only if it prints "Restart queued.", delete {deploy / RELOAD_PENDING}.')
         replace_file(deploy / HOLD_FILE, (reason + "\n").encode(), 0o644)
     return {"held": True, "reason": first_line(reason), "hold_file": str(deploy / HOLD_FILE)}
 
@@ -415,9 +417,13 @@ def origin_revision(checkout: Path | str, branch: str) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         cause = type(exc).__name__
     else:
-        if result.returncode != 0:
+        if result.returncode == 2:
+            cause = "no such branch on origin"
+        elif result.returncode != 0:
             lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
-            cause = lines[0] if lines else f"git ls-remote exited with code {result.returncode}"
+            errors = [line for line in lines if line.startswith(("fatal:", "error:"))]
+            cause = ((errors or lines)[0][:300] if lines
+                     else f"git ls-remote exited with code {result.returncode}")
         else:
             matches = [fields[0] for fields in map(str.split, result.stdout.splitlines())
                        if len(fields) == 2 and fields[1] == ref]
@@ -428,7 +434,7 @@ def origin_revision(checkout: Path | str, branch: str) -> str:
 
 
 def release(home: Path, verified: str | None = None) -> dict:
-    deploy = launcher_deploy(home)
+    deploy, _ = installed_launcher(home)
     with update_lock(deploy):
         if verified is not None or hold_reason(deploy) is not None:
             if verified is None:

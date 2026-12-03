@@ -191,13 +191,16 @@ file stays until the check succeeds. Then check that `hold-status` shows
 `"receiver_reload_pending": false` and run `hold` again. On a host that is
 already held, a Herdr command cannot clear the file, because a held launcher
 submits nothing. Release that host first. As an operator fallback, queue the
-restart yourself and then delete the file:
+restart yourself with the Python the launcher runs, which is named on the
+second line of `~/.local/bin/herdr-telegram`. Delete the file only if the
+request prints `Restart queued.`, as the `&&` below does:
 
 ```sh
 deploy=~/.local/share/telegram-control
-python3 $deploy/app/telegram_control.py request-restart \
-  --reason "Apply updated Herdr integration"
-rm $deploy/.receiver-reload-pending
+py=$(awk 'NR == 2 { print $2 }' ~/.local/bin/herdr-telegram)
+"$py" "$deploy/app/telegram_control.py" request-restart \
+  --reason "Apply updated Herdr integration" &&
+  rm "$deploy/.receiver-reload-pending"
 ```
 
 A receiver restart that the launcher already submitted to the receiver's queue
