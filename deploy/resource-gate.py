@@ -780,13 +780,21 @@ def local_listeners() -> dict[int, str]:
         if not proc.name.isdigit():
             continue
         try:
-            links = {os.readlink(fd) for fd in (proc / "fd").iterdir()} & ports.keys()
+            links = {fd_target(fd) for fd in (proc / "fd").iterdir()} & ports.keys()
             if links:
                 command = shlex.join((proc / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1])
                 found.update({ports[link]: command for link in links})
         except OSError:
             continue
     return found
+
+
+def fd_target(fd: Path) -> str | None:
+    """Where an fd link points, or None when the fd closed after the directory was listed."""
+    try:
+        return os.readlink(fd)
+    except OSError:
+        return None
 
 
 def warn_if_vite_dev(text: str) -> None:
