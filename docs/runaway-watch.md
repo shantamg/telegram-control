@@ -250,8 +250,9 @@ its log file and its `journalctl` command.
     argument after a code option is the code even when it starts with a
     dash: `python3 -c --x=1 a/SECRET` is `python3 -c (+2 args)`.
   - The resource gate (`deploy/resource-gate.py`) holds a byte-identical
-    copy of this summarize block, checked by a cross-copy test, so both must
-    change together.
+    copy of this summarize block, less the watcher-only `INTERPRETERS`,
+    `last_part` and `gate_scope`. The gate's cross-copy test compares the
+    source text and the output, so both must change together.
   - The one value that can appear is one that starts with `--` and is
     itself shaped like an option name (up to 33 characters of letters,
     digits, `.`, `_` and `-`), which it then shows as.
