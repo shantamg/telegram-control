@@ -2911,11 +2911,15 @@ args)`, built by `summarize`, a copy of the one in `deploy/runaway-watch.py`
 The two copies must stay identical, and a change goes into both: each
 program installs as one file, so neither imports the other.
 `tests/test_resource_gate.py` loads `deploy/runaway-watch.py` when the
-checkout has it and compares both on the shared case table, the leak shapes
-and 2000 seeded random argvs; it skips when the file is absent. The copy
-is taken from the watcher at 08edff6, which closed the leaks a review
-found: a shell string names its program only after plain
-`NAME=[A-Za-z0-9_.,:/@%+-]*` assignments and nothing at a word with a
+checkout has it, compares the source text from `NAME = re.compile(` to the
+end of `summarize` in both files, and compares both on the shared case
+table, the leak shapes and 2000 seeded random argvs; it skips when the
+file is absent. The source must match byte for byte except for the
+watcher's `INTERPRETERS`, `last_part` and `gate_scope`, which the gate does
+not use and leaves out (`WATCH_ONLY` in the test). The copy is taken from
+the watcher at 7edbb6d. 08edff6 closed the leaks a review found: a shell
+string names its program only after plain `NAME=[A-Za-z0-9_.,:/@%+-]*`
+assignments and nothing at a word with a
 quote, `$`, backtick or backslash; a cluster of flags alone between `-c`
 (or perl/ruby `-e`) and the code keeps the code pending; a cluster with a
 code or module letter anywhere is that option, and the next argument is
@@ -2923,7 +2927,13 @@ code only when that letter is last (`bash -ce CODE` is `bash -c (+1
 arg)`, `perl -pe CODE` is `perl -p (+1 arg)`); a launcher's flag letters
 count only until its first non-option argument (an option's value
 included), after which a short option shows only its first letter; and a
-shown cluster is at most four letters (`CLUSTER_LETTERS`).
+shown cluster is at most four letters (`CLUSTER_LETTERS`). 7edbb6d keeps a
+pending code or module argument pending past `--`, a long option and an
+unknown short option, and then hides it whole (`bash -c --norc=1 CODE` is
+`bash -c --norc (+1 arg)`, `bash -c -- CODE` is `bash -c (+1 arg)`), and
+for python, node, ruby and perl takes the argument after a code option as
+the code even when it starts with a dash (`python3 -c -u CODE` is
+`python3 -c (+2 args)`).
 
 The gate's own command is summarized from its words: a one-string shell
 command (the common case, `gate run 'npm test'`) is split with `shlex` from

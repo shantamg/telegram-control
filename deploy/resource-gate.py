@@ -292,11 +292,13 @@ def describe(snap: dict) -> str:
 # ---------------------------------------------------------------- command summaries
 
 # A command is stored and shown only as a summary, never with an argument's value. NAME through summarize are a
-# copy of deploy/runaway-watch.py's, kept identical so both describe a command alike while each installs as one
-# file; change both together (tests/test_resource_gate.py compares them when both are in the checkout).
+# byte-identical copy of deploy/runaway-watch.py's, less its INTERPRETERS, last_part and gate_scope, so both
+# describe a command alike while each installs as one file; change both together (tests/test_resource_gate.py
+# compares their source and output when both are in the checkout).
 NAME = re.compile(r"[A-Za-z0-9_.+-]{1,64}")  # a program, script, module or subcommand that may be logged
 LONG_OPTION = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_.-]{0,30}")
 SUMMARY_OPTIONS = 8
+DASH_CODE = {"python", "node", "ruby", "perl"}  # take the argument after a code option as the code, even "-x"
 RUN_VERBS = ("run", "run-script", "exec", "dlx", "x", "task")
 # Programs whose script, module or subcommand is named in a summary, by family: single-letter options known to take
 # no value, letters whose option is followed by inline code, letters followed by a module name, and the verbs
@@ -350,8 +352,10 @@ def summarize(argv, comm: str) -> str:
     is `--foo`, `-pSECRET` is `-p`, and every other argument is only counted. One pass over the argv.
 
     A launcher's flag, code and module letters apply only until its first non-option argument; after that a short
-    option shows only its first letter. A cluster that contains a code or module letter anywhere is that option,
-    and a cluster of flags alone leaves a pending code or module argument pending."""
+    option shows only its first letter. A cluster that contains a code or module letter anywhere is that option.
+    A pending code or module argument stays pending past flags, `--`, long options and unknown options, and after
+    anything but known flags it is hidden even from a shell's first-command naming. For DASH_CODE interpreters
+    the argument after a code option is the code whatever it starts with."""
     program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
     kin = family(program)
     spec = LAUNCHERS.get(kin)
@@ -361,16 +365,28 @@ def summarize(argv, comm: str) -> str:
     expect = None  # what the next non-option argument is: "code", "module" or an option's "value"
     dashdash = started = False
     for arg in argv[1:]:
+        pending = expect in ("code", "module")
+        if expect == "code" and kin in DASH_CODE:
+            hidden += 1
+            expect, slots, started = None, 0, True
+            continue
         if arg.startswith("-") and len(arg) > 1 and not dashdash:
             if arg == "--":
-                dashdash, expect = True, None
+                dashdash = True
+                if pending:
+                    slots = 0
+                else:
+                    expect = None
                 continue
             if arg.startswith("--"):
                 name, eq, _ = arg.partition("=")
                 shown = name if LONG_OPTION.fullmatch(name) else None
-                expect = None if eq else "code" if name in LONG_CODE else "value"
-                if eq and name in LONG_CODE:
-                    slots, started = 0, True
+                if pending:
+                    slots = 0
+                else:
+                    expect = None if eq else "code" if name in LONG_CODE else "value"
+                    if eq and name in LONG_CODE:
+                        slots, started = 0, True
             else:
                 letters = arg[1:]
                 i, at = 0, None
@@ -386,9 +402,12 @@ def summarize(argv, comm: str) -> str:
                         expect, slots, started = None, 0, True
                     else:
                         expect = kind
+                elif pending:
+                    if i < len(letters):
+                        slots = 0
                 elif i < len(letters):
                     expect = None if i + 1 < len(letters) else "value"
-                elif expect not in ("code", "module"):
+                else:
                     expect = None
             if shown and options < SUMMARY_OPTIONS:
                 words.append(shown)
