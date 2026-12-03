@@ -18,7 +18,7 @@ RestartSec=30
 WatchdogSec=60
 # Every start resets the program's per-hour caps, so a crash loop is bounded here instead: journald keeps at most
 # this many of its lines an hour, times a factor journald derives from its free space (RateLimitBurst= in
-# journald.conf(5)). A normal hour logs at most 72: 60 ordinary, 11 urgent and a started line.
+# journald.conf(5)). A normal hour logs at most 78: 60 ordinary, 11 urgent, 6 would-stop-held and a started line.
 # Needs systemd 240 or later; older versions ignore both lines with a warning.
 LogRateLimitIntervalSec=1h
 LogRateLimitBurst=100

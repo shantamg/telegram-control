@@ -2756,9 +2756,16 @@ Logging is capped twice: the same event for the same unit at most once per
 logged event counting what was dropped by kind. `would-stop` and
 `host-critical` have their own cap of 10 an hour, except that the first of
 each in an hour is always logged, and at most five would-stops are logged
-per tick, by rank. Low disk is one host episode, logged once per level with
-the writers from every unit inside. Every line is bounded to 15 KB, well
-under journald's 48 KB `LineMax`.
+per tick, by rank. A would-stop held by that hourly cap is named in the same
+tick by a `would-stop-held` line carrying only its unit, pid, rank and of,
+under its own cap of 6 an hour and the same per-unit dedup, so a runaway is
+not left unnamed until the cap frees. Low disk is one host episode, logged
+once per level with the writers from every unit inside. Every line is at
+most 4096 bytes and valid JSON: a longer record keeps its identifying fields
+exact and has its other strings cut, then its lists, before anything is
+dropped. That bounds a normal day at 1848 lines and 7.6 MB, and a crash loop
+(restarts 30 s apart, journald keeping at most 100 lines an hour times its
+free-space factor of up to 4) at 9600 lines and 39.3 MB.
 
 The journal keeps these lines for weeks, so no argument value, environment
 value or full path is logged. Pattern redaction was tried first and dropped:

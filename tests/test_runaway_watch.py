@@ -953,11 +953,55 @@ class RateLimitTest(unittest.TestCase):
         first = stops[0]
         self.assertEqual((first["rank"], first["pid"]), (1, 3002))
         self.assertFalse([e for e in stops if e["t"] == first["t"] and e is not first])  # ranks 2 and 3 held by the cap
-        after = [e for e in h.events() if e["t"] > first["t"]]
+        after = [e for e in h.events() if e["t"] > first["t"] and e["event"] != "would-stop-held"]
         self.assertTrue(after)
         named = {row["pid"] for row in after[0]["suppressed_would_stops"]}
         self.assertTrue({3001, 3000} <= named, after[0])
         self.assertTrue(all(set(row) == {"unit", "pid"} for e in after for row in e.get("suppressed_would_stops", [])))
+
+    def test_a_would_stop_held_by_the_urgent_cap_is_named_in_the_same_tick_by_a_held_line(self):
+        h = Harness(self, {"max_urgent_events_per_hour": 2})
+        growers = [leaky(h, 3000 + i, f"t{i}", 6.0 + i / 10, 1.0, T0) for i in range(3)]
+
+        def before(t):
+            for grow in growers:
+                grow(t)
+            h.host.memory(0.03 * h.host.total)
+        h.run(T0, T0 + 2 * 3600, before=before)
+        first = h.events("would-stop")[0]
+        held = h.events("would-stop-held")
+        same_tick = [e for e in held if e["t"] == first["t"]]
+        self.assertEqual([(e["pid"], e["unit"], e["rank"], e["of"]) for e in same_tick],
+                         [(3001, "tree:3001:30010", 2, 3), (3000, "tree:3000:30000", 3, 3)])
+        self.assertTrue(all(set(e) == {"t", "event", "host", "unit", "pid", "rank", "of"} for e in held), held)
+        per_unit = {}
+        for e in held:
+            per_unit.setdefault(e["unit"], []).append(e["t"])
+        for times in per_unit.values():
+            self.assertTrue(all(b - a >= 1800 for a, b in zip(times, times[1:])), times)
+        held_lines = [line for line in h.lines if json.loads(line)["event"] == "would-stop-held"]
+        self.assertEqual(len(held_lines), len(held))
+        self.assertTrue(all("blender" not in line and len(line) < 128 + len(rw.HOST) for line in held_lines), held_lines)
+
+    def test_held_lines_have_their_own_cap_of_six_an_hour_and_the_rest_are_counted(self):
+        h = Harness(self, {"max_urgent_events_per_hour": 2})
+        wd = h.wd
+
+        def stop(t, i):
+            return wd.report(t, "would-stop", f"u{i}", lambda: {}, name={"unit": f"tree:{i}:1", "pid": i, "rank": 1, "of": 1})
+        self.assertEqual([stop(T0 + i, i) for i in range(10)], [True, True] + [False] * 8)
+        held = [json.loads(line) for line in h.lines if json.loads(line)["event"] == "would-stop-held"]
+        self.assertEqual([e["pid"] for e in held], [2, 3, 4, 5, 6, 7])  # the 7th and 8th in the hour are dropped
+        self.assertFalse(stop(T0 + 20, 2))  # the same held unit again: no second line
+        self.assertEqual(len(h.lines), 8)
+        self.assertTrue(all("suppressed_events" not in e for e in held))
+        self.assertTrue(wd.report(T0 + 30, "warn", "w", lambda: {}))
+        self.assertEqual(json.loads(h.lines[-1])["suppressed_events"], {"would-stop": 8, "would-stop-held": 2})
+        self.assertEqual(rw.DEFAULTS["max_would_stop_held_per_hour"], 6)
+        self.assertEqual(json.loads((ROOT / "deploy/runaway-watch.example.json").read_text())
+                         ["max_would_stop_held_per_hour"], 6)
+        for bad in (0, 13):
+            self.assertTrue(rw.validate({"max_would_stop_held_per_hour": bad}), bad)
 
     def test_one_events_failure_does_not_stop_the_others(self):
         h, before = runaway(self)
@@ -1018,7 +1062,7 @@ class RateLimitTest(unittest.TestCase):
         h = Harness(self, {"max_events_per_hour": 1})
         with self.assertRaises(ZeroDivisionError):
             h.wd.report(T0, "warn", "u1", lambda: 1 / 0)
-        self.assertEqual((h.wd.sent, len(h.wd.recent), h.lines), ({}, 0, []))
+        self.assertEqual((h.wd.sent, len(h.wd.windows["max_events_per_hour"]), h.lines), ({}, 0, []))
         self.assertTrue(h.wd.report(T0 + 1, "warn", "u1", lambda: {}))
 
     def test_a_runaway_hour_stays_within_the_caps(self):
@@ -1045,34 +1089,56 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(len(observer.events), 0)
         self.assertEqual(json.loads(out.getvalue())["event"], "warn")
 
-    def test_the_worst_case_line_is_under_16_kb(self):
+    def assert_fits_keeping_core(self, record, line):
+        self.assertLessEqual(len(line.encode()), 4096, record["event"])
+        self.assertLessEqual(rw.LINE_MAX_BYTES, 4096)
+        parsed = json.loads(line)
+        for key in ("t", "event", "host", "unit", "pid", "level", "reasons", "rank", "of"):
+            if key in record:
+                self.assertEqual(parsed.get(key), record[key], (record["event"], key))
+        return parsed
+
+    def test_adversarial_maximal_events_fit_4_kb_as_json_keeping_what_identifies_them(self):
         """Every string an agent controls at its longest: the longest command summary, and cwd and directory names
-        in characters that JSON escapes to six bytes each."""
-        wide = "\u00fc" * 250
+        in characters that JSON escapes to six bytes each; a would-stop that also names 20 held would-stops with
+        the longest unit names systemd allows."""
+        wide = "ü" * 250
         cmd = ["pnpm", "run-script", "s" * 64] + ["--" + "o" * 31] * 9 + [wide] * 40
         h, before = runaway(self, cmd=tuple(cmd))
-        for i in range(12):  # a full unit table of the longest commands
+        for i in range(12):
             h.host.add(5000 + i, 500, "node", ["node", "x" * 64] + ["--" + "o" * 31] * 9, rss=(0.5 + i / 10) * GB,
                        env={"HC_TERMINAL_ID": "t5"})
-        for pid in (2001, 5000):
+        for pid in (2001, 5000, 5001):
             (h.host.proc / str(pid) / "cwd").unlink()
             os.symlink("/" + wide, h.host.proc / str(pid) / "cwd")
             for fd in range(10, 16):
-                os.symlink("/" + "/".join(["\u00e9" * 60 + str(fd)] * 6) + "/f", h.host.proc / str(pid) / "fd" / str(fd))
+                os.symlink("/" + "/".join(["é" * 60 + str(fd)] * 6) + "/f", h.host.proc / str(pid) / "fd" / str(fd))
             h.host.set(pid, wbytes=0)
 
         def worst(t):
             before(t)
-            for pid in (2001, 5000):
+            for pid in (2001, 5000, 5001):
                 h.host.set(pid, wbytes=int((t - T0) * 40 * 2 ** 20))
             h.host.disk_free = 2 * GB
         h.run(T0, T0 + 3600, before=worst)
-        kinds = {json.loads(line)["event"] for line in h.lines}
-        self.assertTrue({"would-stop", "host-critical", "disk-critical", "warn"} <= kinds, kinds)
-        longest = max(len(line.encode()) for line in h.lines)
-        print(f"\nlongest line {longest} bytes over {len(h.lines)} lines")
-        self.assertLess(longest, 16 * 1024)
-        self.assertNotIn('"clipped"', h.output())
+        records = {e["event"]: e for e in h.events()}
+        self.assertTrue({"would-stop", "host-critical", "disk-critical", "warn"} <= records.keys(), records.keys())
+        self.assertEqual(len(records["host-critical"]["units"]), 10)
+        self.assertEqual(len(records["disk-critical"]["writers"]), 3)
+        self.assertIn("top_process", records["would-stop"])
+        for record, line in zip(h.events(), h.lines):
+            self.assert_fits_keeping_core(record, line)
+        stop = {**records["would-stop"], "suppressed_events": {"would-stop": 20, "warn": 60},
+                "suppressed_would_stops": [{"unit": f"{i:02d}" + "r" * 249 + ".scope", "pid": 4_000_000 + i}
+                                           for i in range(20)]}
+        parsed = self.assert_fits_keeping_core(stop, rw.render(stop))
+        self.assertEqual([row["pid"] for row in parsed["suppressed_would_stops"]], [4_000_000 + i for i in range(20)])
+        self.assertEqual(parsed["target"]["pid"], 2001)
+        disk = self.assert_fits_keeping_core(records["disk-critical"], rw.render(records["disk-critical"]))
+        self.assertEqual([w["pid"] for w in disk["writers"]], [w["pid"] for w in records["disk-critical"]["writers"]])
+        host = self.assert_fits_keeping_core(records["host-critical"], rw.render(records["host-critical"]))
+        self.assertEqual([row["pid"] for row in host["units"]], [row["pid"] for row in records["host-critical"]["units"]])
+        print(f"\nlongest line {max(len(line) for line in h.lines)} bytes over {len(h.lines)} lines")
 
     def test_any_record_is_cut_to_the_line_limit(self):
         huge = {"t": T0, "event": "warn", "host": "h", "unit": "\u00fc" * 5000,
@@ -1383,7 +1449,8 @@ class ObserveOnlyTest(unittest.TestCase):
         self.assertEqual(settings["Restart"], "always")
         self.assertGreaterEqual(int(settings["RestartSec"]), 30)
         self.assertEqual(settings["LogRateLimitIntervalSec"], "1h")
-        normal_hour = rw.DEFAULTS["max_events_per_hour"] + rw.DEFAULTS["max_urgent_events_per_hour"] + 2
+        normal_hour = (rw.DEFAULTS["max_events_per_hour"] + rw.DEFAULTS["max_urgent_events_per_hour"]
+                       + rw.DEFAULTS["max_would_stop_held_per_hour"] + 2)
         self.assertGreater(int(settings["LogRateLimitBurst"]), normal_hour)
         self.assertLessEqual(int(settings["LogRateLimitBurst"]), 100)
 

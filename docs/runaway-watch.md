@@ -93,6 +93,7 @@ holds.
 | `notice` | a unit with a steady leak, or growing with projected exhaustion < 2 h |
 | `warn` | a growing unit, and projected exhaustion < 30 min or the host at warn or critical |
 | `would-stop` | a runaway while the host is critical, ranked by evidence: steady leak, then sustained, then fast growth, then slope (`rank` of `of`). The five highest-ranked get one each per tick; the rest are counted in `suppressed_events` and named in `suppressed_would_stops` |
+| `would-stop-held` | a `would-stop` held by the hourly urgent cap, logged at once with only `unit`, `pid`, `rank` and `of` (about 160 bytes). It has its own cap, `max_would_stop_held_per_hour` (6), and the same per-unit dedup |
 | `host-warn`, `host-critical` | the host level, its reasons and the ten largest units |
 | `disk-notice`, `disk-warn`, `disk-critical` | free space projected to run out in < 2 h or < 30 min (10-minute fit), or under `stop_disk_free_gb` (3 GB). One event per level per low-disk episode for the whole host, listing the top writers from every unit |
 | `scan-skipped` | memory PSI `full avg10` >= 20%: the full scan is skipped and the cached unit table used for up to 5 min |
@@ -134,26 +135,43 @@ says so.
   held back. A held `would-stop` is also named there, in
   `suppressed_would_stops`, by `unit` and `pid` only (up to 20). The
   would-stops beyond the fifth in a tick are held before the first five
-  are logged, so they are named in the same tick. One held by the urgent
-  cap is named in whatever event is logged next, which can be up to an
-  hour later if nothing else is logged before the cap frees.
+  are logged, so they are named in the same tick.
+- A `would-stop` held by the urgent cap is named in the same tick by a
+  `would-stop-held` line: `t`, `event`, `host`, `unit`, `pid`, `rank` and
+  `of`, nothing else. The same unit gets at most one such line every
+  `event_repeat_min`, and at most `max_would_stop_held_per_hour` (6, at most
+  12) are logged in any hour. Held lines past that are counted in the next
+  ordinary or urgent event's `suppressed_events`. A held line neither
+  carries nor clears those counts, so it stays small.
 - An event's fields (command summaries, cwd, open files) are read only when
   the event is actually logged. If building them fails, nothing is recorded
   as sent, so the event is tried again.
-- Every line is at most 15 KB, well under journald's 48 KB `LineMax`, so a
-  record is never split. A record that would be longer has its strings
-  clipped (and says `"clipped": true`). That clip is the bound. For scale,
-  with every agent-controlled string at its longest, the longest line the
-  tests have produced is 4954 bytes (a `host-critical` with ten table
-  rows); that is an observation, not a limit.
+- Every line is at most 4096 bytes and valid JSON, far under journald's
+  48 KB `LineMax`, so a record is never split. A record that would be longer
+  is cut in stages and says `"clipped": true`. `t`, `event`, `host`,
+  `level`, `unit`, `pid`, `rank`, `of` and `reasons` are kept exact. Every
+  other string is cut, first to 512 characters, then 96, then 48. Only then
+  are lists (`units`, `writers`, `suppressed_would_stops`,
+  `open_directories`) cut to their first 10, 5 and then 3 entries, with
+  strings at 24. If even that does not fit, only the exact fields above
+  are kept. A record with pathological values in those fields is cut to its
+  time, event and host. With every agent-controlled string at its longest,
+  the tests measure a `host-critical` with ten rows of the longest commands
+  at 4954 bytes, logged as 2469 with all ten rows and commands cut to 96
+  characters. A `would-stop` naming 20 held would-stops with 255-character
+  unit names is 8287 bytes, logged as 3200 with all 20 pids. The longest
+  unclipped line is a 3622-byte `disk-critical`.
 - The program keeps no history of what it logged beyond the dedup times;
   the event list exists only when tests ask for one.
 
-**Worst case per day.** At most 60 ordinary and 11 urgent lines an hour
-(10, plus the hour's first `host-critical` once `would-stop` has filled the
-cap), so 1704 lines a day. At the 15 KB clip that is 26.2 MB a day, the
-bound. At 4954 bytes a line (the longest the tests have produced) it would
-be 8.4 MB. The outage replay below produces 14 lines in seven hours.
+**Worst case per day.** In any hour, at most 60 ordinary lines, 11 urgent
+lines (10, plus the hour's first `host-critical` once `would-stop` has filled
+the cap) and 6 `would-stop-held` lines, so 77. A start adds one `started`
+line, so a normal hour logs at most 78. That is 1848 lines a day plus
+`started`. At the 4096-byte clip that is 7.6 MB a day, the bound (it was
+26.2 MB with the 15 KB clip). A held line is under 400 bytes even with a
+255-character unit name, so the real ceiling is 7.0 MB. The outage replay
+below produces 14 lines in seven hours.
 
 **Crash loop.** The caps live in memory, so every start resets them and
 the first tick after a restart can log `host-critical` again. Until a
@@ -162,13 +180,19 @@ growth, so it can log only `started`, the host levels, `scan-skipped`,
 `tick-failed` and the disk levels. The unit bounds the loop two ways. `RestartSec=30` allows at most 2880 starts a day.
 `LogRateLimitIntervalSec=1h` with `LogRateLimitBurst=100` makes journald
 drop this unit's lines past 100 an hour (it logs how many it dropped); a
-normal hour logs at most 72. journald multiplies the burst by a factor that
+normal hour logs at most 78. journald multiplies the burst by a factor that
 grows with the log2 of its free space, at most 4 with its default size
 limits (stated from systemd's source, not yet checked on a bot). So the
-hard bound is 9600 lines a day, 147 MB at the 15 KB clip. The likely shape,
-a crash on every first tick during an emergency, is a `started` line and a
-`host-critical` of about 5 KB every 30 s: about 14.7 MB a day. With the
-earlier `RestartSec=5` and no journald limit that shape was 88 MB a day.
+hard bound is 400 lines an hour, 9600 lines a day, 39.3 MB at the 4096-byte
+clip (147 MB at the old 15 KB clip). The likely shape, a crash on every
+first tick during an emergency, is a `started` line (about 140 bytes) and a
+`host-critical` every 30 s: 5760 lines a day. With the tests' longest
+commands that `host-critical` is logged at 2469 bytes, so 7.5 MB a day.
+With every one at the 4096-byte clip it is 12.2 MB a day. If journald's
+factor is 1, it keeps 100 of the 240 lines an hour, at most 9.8 MB a day.
+No `would-stop` or `would-stop-held` can appear in that loop, because a
+unit needs minutes of samples to show growth. With the earlier
+`RestartSec=5` and no journald limit that shape was 88 MB a day.
 
 ## Event fields and privacy
 
@@ -377,10 +401,17 @@ goes through the real stdout logger. It covers:
 - the per-unit and per-hour caps, the separate urgent cap and its
   first-of-each-kind exception, five `would-stop` events per tick, suppressed
   counts by kind, held would-stops named by unit and pid (in the same tick
-  past the fifth, in the next logged event under the cap), disk episodes, a
-  failed build recording nothing, and fields built only for logged events;
-- the worst-case line (every agent-controlled string at its longest, in
-  characters JSON escapes to six bytes) under 16 KB;
+  past the fifth, and in the same tick by `would-stop-held` lines under the
+  urgent cap, at most six such lines an hour with the rest counted), disk
+  episodes, a failed build recording nothing, and fields built only for
+  logged events;
+- adversarial maximal events (every agent-controlled string at its longest,
+  in characters JSON escapes to six bytes: a `host-critical` with ten rows,
+  a `disk-critical` with three writers and their open directories, a
+  `would-stop` with `top_process` that also names 20 held would-stops with
+  255-character unit names) each at most 4096 bytes, valid JSON, with
+  `event`, `unit`, `pid`, `level`, `reasons`, `rank` and `of` exact and
+  every row, writer and held pid kept;
 - command summaries: expected summaries for common commands, no argument
   value from 18 placements of 7 secret shapes (positional, after an unknown
   option, attached, in a `bash -c` string, in a URL), none from quoted

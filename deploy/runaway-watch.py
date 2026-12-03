@@ -45,9 +45,12 @@ CLK_TCK = os.sysconf("SC_CLK_TCK")
 CONFIG_MAX_BYTES = 64 * 1024
 LEASE_MAX_BYTES = 16 * 1024
 CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
-LINE_MAX_BYTES = 15 * 1024  # one log line, well under journald's LineMax (48K)
-# The events an operator most needs: capped by max_urgent_events_per_hour instead of max_events_per_hour.
-URGENT = {"would-stop", "host-critical"}
+LINE_MAX_BYTES = 4096  # one log line, far under journald's LineMax (48K)
+HELD = "would-stop-held"  # a would-stop held by its hourly cap, named by unit and pid only
+# The cap each event counts against; any other event counts against max_events_per_hour.
+CAP_OF = {"would-stop": "max_urgent_events_per_hour", "host-critical": "max_urgent_events_per_hour",
+          HELD: "max_would_stop_held_per_hour"}
+URGENT = {"would-stop", "host-critical"}  # the first of each in an hour is logged even over the cap
 WOULD_STOP_PER_TICK = 5
 HELD_NAMED = 20  # held would-stops named by unit and pid in the next logged event
 
@@ -84,6 +87,7 @@ SCHEMA: dict[str, tuple] = {
     "event_repeat_min": (30, float, 1, 1440),        # the same event for the same unit at most this often
     "max_events_per_hour": (60, int, 1, 3600),      # and at most this many events in any hour
     "max_urgent_events_per_hour": (10, int, 2, 600),  # and this many would-stop and host-critical
+    "max_would_stop_held_per_hour": (6, int, 1, 12),  # and this many would-stop-held
     "protected": ([], list, 0, 100),
     "agent_names": (["claude", "codex"], list, 1, 20),
 }
@@ -628,8 +632,7 @@ class Observer:
         self.disk_assessed: tuple | None = None
         self.psi_high_since: float | None = None
         self.sent: dict[tuple, float] = {}
-        self.recent: collections.deque = collections.deque()
-        self.urgent: collections.deque = collections.deque()
+        self.windows = {key: collections.deque() for key in ("max_events_per_hour", *CAP_OF.values())}  # (t, event)
         self.suppressed: dict[str, set] = {}  # event kind -> scopes held back by a cap
         self.held_names: dict[str, dict] = {}  # scope -> {unit, pid} of a held would-stop, until the next event
         self.disk_logged: set[str] = set()  # disk levels already logged in the current low-disk episode
@@ -639,30 +642,35 @@ class Observer:
 
     def report(self, now: float, event: str, scope: str, build, held: bool = False, name: dict | None = None) -> bool:
         """Log one event: the same event for the same scope (a unit, the host or the disk) at most once every
-        event_repeat_min, and at most max_events_per_hour events in all. would-stop and host-critical count
-        against max_urgent_events_per_hour instead, except that the first of each in an hour is always logged.
-        An event over a cap, or `held` by its caller, is counted in the next logged event's suppressed_events, and
-        its `name` (a would-stop's unit and pid, never a command) listed in suppressed_would_stops.
+        event_repeat_min, and at most as many an hour as its cap in CAP_OF allows. The first would-stop and the
+        first host-critical in an hour are logged even over theirs.
+        An event over its cap, or `held` by its caller, is counted in the next logged event's suppressed_events, and
+        its `name` (a would-stop's unit, pid, rank and of, never a command) listed by unit and pid in
+        suppressed_would_stops. A would-stop over its cap is also logged at once as a would-stop-held line of
+        just that name, under the same dedup and its own cap. That line neither carries nor clears the counts.
         `build` makes the fields only when the event is actually logged, so nothing is read or summarized for an
         event that is not; if it fails, nothing is recorded as sent."""
         key = (scope, event)
         last = self.sent.get(key)
         if last is not None and now - last < self.cfg["event_repeat_min"] * 60:
             return False
-        urgent = event in URGENT
-        window = self.urgent if urgent else self.recent
+        cap = CAP_OF.get(event, "max_events_per_hour")
+        window = self.windows[cap]
         while window and window[0][0] <= now - 3600:
             window.popleft()
-        full = len(window) >= self.cfg["max_urgent_events_per_hour" if urgent else "max_events_per_hour"]
-        if held or full and not (urgent and all(kind != event for _, kind in window)):
+        capped = len(window) >= self.cfg[cap] and not (event in URGENT and all(kind != event for _, kind in window))
+        if held or capped:
             self.suppressed.setdefault(event, set()).add(scope)
-            if name is not None and len(self.held_names) < HELD_NAMED:
-                self.held_names.setdefault(scope, name)
+            if name is not None:
+                if len(self.held_names) < HELD_NAMED:
+                    self.held_names.setdefault(scope, {"unit": name["unit"], "pid": name["pid"]})
+                if capped:
+                    self.report(now, HELD, scope, lambda: name)
             return False
         record = {"t": round(now, 1), "event": event, "host": HOST, **build()}
         self.sent[key] = now
         window.append((now, event))
-        if self.suppressed:  # distinct events held back since the last logged event, by kind
+        if self.suppressed and event != HELD:  # distinct events held back since the last logged event, by kind
             record["suppressed_events"] = {kind: len(scopes) for kind, scopes in sorted(self.suppressed.items())}
             self.suppressed.clear()
             self.held_names.pop(scope, None)
@@ -1003,7 +1011,7 @@ class Observer:
                     fields["no_target"] = why_not
                 return fields
             self.report_safely(now, "would-stop", unit.key, build, held=rank > WOULD_STOP_PER_TICK,
-                               name={"unit": unit_name(unit), "pid": unit.root.pid})
+                               name={"unit": unit_name(unit), "pid": unit.root.pid, "rank": rank, "of": len(runaways)})
 
     def stop_target(self, unit: Unit) -> tuple[P | None, str]:
         """One process whose own growth over the qualifying window explains at least half the unit's, or a reason
@@ -1154,29 +1162,43 @@ def raised_at(exc: BaseException) -> str | None:
     return where
 
 
-def shrink(value, chars: int):
-    """Every string in a record cut to `chars`."""
+def shrink(value, chars: int, items: int):
+    """Every string in a record cut to `chars` and every list to its first `items`."""
     if isinstance(value, str):
         return value if len(value) <= chars else value[:chars] + "[...]"
     if isinstance(value, list):
-        return [shrink(item, chars) for item in value[:20]]
+        return [shrink(item, chars, items) for item in value[:items]]
     if isinstance(value, dict):
-        return {key: shrink(item, chars) for key, item in value.items()}
+        return {key: shrink(item, chars, items) for key, item in value.items()}
     return value
+
+
+# What identifies an event, kept exact while the rest of a long record is cut.
+CORE = ("t", "event", "host", "level", "unit", "pid", "rank", "of", "reasons")
+# (characters per string, entries per list), tried in order: strings are cut before list entries are dropped.
+CLIPS = ((512, 20), (96, 20), (48, 20), (48, 10), (24, 5), (24, 3))
+
+
+def cut_forms(record: dict):
+    """Ever shorter forms of a record: every string other than the CORE fields cut, then lists cut to their first
+    entries, then everything but CORE dropped, then CORE cut too, and at last only its time, event and host."""
+    core = {key: record[key] for key in CORE if key in record}
+    for chars, items in CLIPS:
+        yield {**shrink(record, chars, items), **core}
+    yield core
+    yield shrink(core, 96, 3)
+    yield {key: shrink(record[key], 64, 0) for key in ("t", "event", "host") if key in record}  # under 1.5 KB
 
 
 def render(record: dict) -> str:
     """One JSON line of at most LINE_MAX_BYTES; ASCII only, so control characters arrive escaped. A record that
-    would be longer has its strings clipped, and in the last resort keeps only what identifies it."""
+    would be longer is logged in the first of its cut_forms that fits, marked "clipped"."""
     line = json.dumps(record, default=str, ensure_ascii=True)
-    for chars in (512, 96):
+    for form in cut_forms(record):
         if len(line) <= LINE_MAX_BYTES:
-            return line
-        line = json.dumps({**shrink(record, chars), "clipped": True}, default=str, ensure_ascii=True)
-    if len(line) <= LINE_MAX_BYTES:
-        return line
-    keep = {key: shrink(record[key], 96) for key in ("t", "event", "host", "unit", "pid") if key in record}
-    return json.dumps({**keep, "clipped": True}, default=str, ensure_ascii=True)
+            break
+        line = json.dumps({**form, "clipped": True}, default=str, ensure_ascii=True)
+    return line
 
 
 def stdout_log(record: dict) -> None:
