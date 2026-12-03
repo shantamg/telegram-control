@@ -232,7 +232,8 @@ FAMILY = {"bash": "sh", "zsh": "sh", "dash": "sh", "ksh": "sh", "bunx": "npx", "
 LONG_CODE = {"--eval", "--print", "--call", "--command"}
 CLUSTER_LETTERS = 4  # of a short-option cluster that may be shown
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_.,:/@%+-]*")  # a plain, unquoted shell assignment
-SHELL_QUOTING = re.compile(r"['\"$`\\]")
+COMMAND_WORD = re.compile(r"[A-Za-z0-9_.+/-]+")  # a shell word that can only be a program's name or path
+STDIN_SCRIPT = {"sh": "s"}  # a letter after which the script comes from stdin and every argument is the script's
 
 
 def family(program: str) -> str:
@@ -260,13 +261,12 @@ def gate_scope(cgroup: str) -> bool:
 
 
 def first_command(code: str) -> str | None:
-    """The program a shell string runs: its first word after plain VAR=value assignments. None at the first word
-    that quotes, expands or escapes anything: a quoted value can hold spaces, so the next word is still the value."""
+    """The program a shell string runs: its first word after plain VAR=value assignments, if that word is only a
+    name or path. None at any other word: a quote, expansion or escape can hide a space, so the next word may
+    still be a value, and a redirection, `;`, `~`, `?` or `=` makes the word's last part a value."""
     for word in code.split(None, 8)[:8]:
-        if SHELL_QUOTING.search(word):
-            return None
         if not ASSIGNMENT.fullmatch(word):
-            return name_of(word)
+            return name_of(word) if COMMAND_WORD.fullmatch(word) else None
     return None
 
 
@@ -278,7 +278,8 @@ def summarize(argv, comm: str) -> str:
     option shows only its first letter. A cluster that contains a code or module letter anywhere is that option.
     A pending code or module argument stays pending past flags, `--`, long options and unknown options, and after
     anything but known flags it is hidden even from a shell's first-command naming. For DASH_CODE interpreters
-    the argument after a code option is the code whatever it starts with."""
+    the argument after a code option is the code whatever it starts with. A shell's `-s` (in any cluster) names
+    nothing more. A runner names at most one verb and the argument after it."""
     program = name_of((argv[0].split(None, 1) or [""])[0]) or name_of(comm) or "?"
     kin = family(program)
     spec = LAUNCHERS.get(kin)
@@ -312,6 +313,8 @@ def summarize(argv, comm: str) -> str:
                         slots, started = 0, True
             else:
                 letters = arg[1:]
+                if any(ch in letters for ch in STDIN_SCRIPT.get(kin, "")):
+                    slots = 0
                 i, at = 0, None
                 if not started:
                     while i < len(letters) and letters[i] in flags:
@@ -351,6 +354,7 @@ def summarize(argv, comm: str) -> str:
             else:
                 hidden += 1
             slots = 1 if expect is None and named in verbs else 0
+            verbs = ()
         else:
             hidden += 1
             slots = 0

@@ -178,20 +178,21 @@ the first tick after a restart can log `host-critical` again. Until a
 restarted observer has about four minutes of samples no unit can show
 growth, so it can log only `started`, the host levels, `scan-skipped`,
 `tick-failed` and the disk levels. The unit bounds the loop two ways. `RestartSec=30` allows at most 2880 starts a day.
-`LogRateLimitIntervalSec=1h` with `LogRateLimitBurst=100` makes journald
-drop this unit's lines past 100 an hour (it logs how many it dropped); a
-normal hour logs at most 78. journald multiplies the burst by a factor that
-grows with the log2 of its free space, at most 4 with its default size
-limits (stated from systemd's source, not yet checked on a bot). So the
-hard bound is 400 lines an hour, 9600 lines a day, 39.3 MB at the 4096-byte
-clip (147 MB at the old 15 KB clip). The likely shape, a crash on every
-first tick during an emergency, is a `started` line (about 140 bytes) and a
-`host-critical` every 30 s: 5760 lines a day. With the tests' longest
-commands that `host-critical` is logged at 2469 bytes, so 7.5 MB a day.
-With every one at the 4096-byte clip it is 12.2 MB a day. If journald's
-factor is 1, it keeps 100 of the 240 lines an hour, at most 9.8 MB a day.
-No `would-stop` or `would-stop-held` can appear in that loop, because a
-unit needs minutes of samples to show growth. With the earlier
+`LogRateLimitIntervalSec=1h` with `LogRateLimitBurst=25` makes journald
+drop this unit's lines past 25 an hour times a factor (it logs how many it
+dropped). journald multiplies the burst by a factor that grows with the
+log2 of its free space, at most 4 with its default size limits (stated
+from systemd's source, not yet checked on a bot). So the hard bound is 100
+lines an hour, 2400 lines a day, 9.8 MB at the 4096-byte clip. A normal
+hour logs at most 78, which fits at factor 4; at a lower factor journald
+drops the lines past the limit, so a busy hour can lose events. The likely
+shape, a crash on every first tick during an emergency, is a `started`
+line (about 140 bytes) and a `host-critical` every 30 s: 240 lines an
+hour, of which journald keeps at most 100. With the tests' longest
+commands that `host-critical` is logged at 2469 bytes, so at most 5.9 MB a
+day; if journald's factor is 1, it keeps 25 lines an hour, at most 2.5 MB a
+day at the clip. No `would-stop` or `would-stop-held` can appear in that
+loop, because a unit needs minutes of samples to show growth. With the earlier
 `RestartSec=5` and no journald limit that shape was 88 MB a day.
 
 ## Event fields and privacy
@@ -230,10 +231,19 @@ its log file and its `journalctl` command.
     flag), nothing more is named, so an option's value is never taken for
     the script.
   - A `bash -c` string names its first word only after plain assignments
-    (`NAME=` followed by letters, digits and `_.,:/@%+-`). At the first word
-    with a quote, `$`, a backtick or a backslash nothing is named, because a
-    quoted value can hold spaces: `PASSPHRASE='a b c' gpg` is
-    `bash -c (+1 arg)`.
+    (`NAME=` followed by letters, digits and `_.,:/@%+-`), and only if that
+    word is made of letters, digits and `_.+/-` alone. Any other first word
+    names nothing: a quote, `$`, a backtick or a backslash can hide a space,
+    so a quoted value can still be running (`PASSPHRASE='a b c' gpg` is
+    `bash -c (+1 arg)`), and a redirection (`>/tmp/f prog`), `;`, `~`, `?`,
+    or an `=` outside a plain assignment (`K+=v`, `arr[0]=v`,
+    `DIR=~/x make`) would make a value the word's last part.
+  - A shell option cluster with `s` anywhere (`bash -s`, `sh -xs`) reads
+    the script from stdin, so no argument after it is named, even past
+    `--`: `bash -s -- ARG` is `bash -s (+1 arg)`.
+  - A runner names one verb and the argument after it, never a second
+    verb's: `npm run dev` is named, `npm run task ARG` is
+    `npm run task (+1 arg)`.
   - An option cluster that contains a code letter anywhere (`c` for shells,
     `e`/`E` for perl and ruby, `c`/`m` for python) is that option:
     `perl -pe CODE` is `perl -p (+1 arg)`. A cluster of known flags between
@@ -293,9 +303,9 @@ entries; other users' processes are visible but never named as targets.
   watchdog over the notify socket (stdlib `socket`), so a hung tick restarts
   it.
 - `Restart=always` with `RestartSec=30`, and `LogRateLimitIntervalSec=1h`
-  with `LogRateLimitBurst=100`: a crash loop restarts at most every 30 s
-  and journald keeps at most 100 of its lines an hour (times journald's
-  free-space factor); see **Crash loop** above. The two `LogRateLimit`
+  with `LogRateLimitBurst=25`: a crash loop restarts at most every 30 s
+  and journald keeps at most 25 of its lines an hour times its free-space
+  factor (at most 4), so at most 100; see **Crash loop** above. The two `LogRateLimit`
   settings need systemd 240 or later (Ubuntu 20.04 ships 245); an older
   systemd ignores them with a warning.
 - No listener, `NoNewPrivileges`, `ProtectSystem=full` and related

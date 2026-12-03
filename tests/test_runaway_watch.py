@@ -298,6 +298,57 @@ class CommandSummaryTest(unittest.TestCase):
                 self.assertNotIn("TOKEN", summary)
                 self.assertEqual(summary, expected)
 
+    def test_a_shell_reading_its_script_from_stdin_names_no_argument(self):
+        """`sh -s` takes its script from stdin, so every argument after it, even past `--`, is the script's."""
+        cases = [
+            (["bash", "-s", "--", "SECRETARG"], "bash -s (+1 arg)"),
+            (["zsh", "-s", "--", "SECRETARG"], "zsh -s (+1 arg)"),
+            (["sh", "-s", "--", "--token", "SECRETX"], "sh -s (+2 args)"),
+            (["bash", "-xs", "SECRETARG"], "bash -xs (+1 arg)"),
+            (["dash", "-s", "SECRETARG"], "dash -s (+1 arg)"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
+                self.assertNotIn("SECRET", summary)
+                self.assertNotIn("token", summary)
+                self.assertEqual(summary, expected)
+
+    def test_a_shell_string_names_nothing_unless_its_first_word_is_plain(self):
+        hidden = [
+            "DIR=~/clients/ACMECORP make",
+            "API=https://h/v1?next=/SECRETPATH run",
+            "A=1;B=tok/SECRETTAIL cmd",
+            ">/var/tmp/SECRETFILE prog",
+            "2>/x/SECRETLOG prog",
+            "K+=/x/SECRETV prog",
+            "arr[0]=/x/SECRETV prog",
+            "~/ACMECORP/bin/tool",
+            "a?b/SECRETQ x",
+        ]
+        for code in hidden:
+            for argv in (["sh", "-c", code], ["bash", "-lc", code]):
+                with self.subTest(argv=argv):
+                    summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
+                    self.assertNotIn("SECRET", summary)
+                    self.assertNotIn("ACMECORP", summary)
+                    self.assertEqual(summary, f"{argv[0]} {argv[1]} (+1 arg)")
+        self.assertEqual(rw.P(comm="sh", cmdline=("sh", "-c", "A=/x/y ./bin/make-it all")).command(), "sh -c make-it (+1 arg)")
+
+    def test_a_runner_names_at_most_one_verb_and_its_target(self):
+        cases = [
+            (["npm", "run", "task", "SECRETARG"], "npm run task (+1 arg)"),
+            (["pnpm", "exec", "task", "SECRETX"], "pnpm exec task (+1 arg)"),
+            (["uv", "run", "run", "SECRETX"], "uv run run (+1 arg)"),
+            (["yarn", "run", "exec", "x", "SECRETX"], "yarn run exec (+2 args)"),
+            (["bun", "x", "run", "SECRETX"], "bun x run (+1 arg)"),
+        ]
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                summary = rw.P(comm=argv[0], cmdline=tuple(argv)).command()
+                self.assertNotIn("SECRET", summary)
+                self.assertEqual(summary, expected)
+
     def test_after_the_script_a_short_option_shows_only_its_first_letter(self):
         cases = [
             (["bash", "deploy.sh", "-p" + PW], "bash deploy.sh -p"),
@@ -1443,7 +1494,8 @@ class ObserveOnlyTest(unittest.TestCase):
 
     def test_a_crash_loop_is_bounded_by_the_unit_file(self):
         """Every start resets the caps, so the restart delay and journald's per-unit rate limit bound a crash loop.
-        The limit must still pass a normal hour: at most every ordinary and urgent event plus a started line."""
+        journald multiplies the burst by a free-space factor of at most 4, so 4 bursts are at most 100 lines an
+        hour; at that factor they also pass a normal hour: every ordinary and urgent event plus a started line."""
         settings = dict(line.split("=", 1) for line in UNIT_FILE.read_text().splitlines()
                         if "=" in line and not line.startswith("#"))
         self.assertEqual(settings["Restart"], "always")
@@ -1451,8 +1503,8 @@ class ObserveOnlyTest(unittest.TestCase):
         self.assertEqual(settings["LogRateLimitIntervalSec"], "1h")
         normal_hour = (rw.DEFAULTS["max_events_per_hour"] + rw.DEFAULTS["max_urgent_events_per_hour"]
                        + rw.DEFAULTS["max_would_stop_held_per_hour"] + 2)
-        self.assertGreater(int(settings["LogRateLimitBurst"]), normal_hour)
-        self.assertLessEqual(int(settings["LogRateLimitBurst"]), 100)
+        self.assertGreater(4 * int(settings["LogRateLimitBurst"]), normal_hour)
+        self.assertLessEqual(4 * int(settings["LogRateLimitBurst"]), 100)
 
 
 class TokenShapeTest(unittest.TestCase):
