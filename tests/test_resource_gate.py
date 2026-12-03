@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -370,6 +371,23 @@ class GateProcessTest(unittest.TestCase):
         for action in ("run", "job"):
             self.assertIn("memory to reserve before starting; also a hard limit when mem_enforce is on",
                           " ".join(self.gate(action, "--help").stdout.split()))
+
+    def test_a_waiting_run_shows_its_command_redacted_and_runs_it_unchanged(self):
+        holder = self.hold_slot("4")
+        out = Path(self.directory.name) / "out"
+        waiter = subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--name", "deployer", "--",
+                                   "sh", "-c", f"echo deploy --token abc123 > {out}"],
+                                  env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.await_status("deployer")
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        [marker] = state.glob("wait-*.json")
+        shown = [self.gate("status").stdout, self.gate("status", "--json").stdout, marker.read_text()]
+        self.assertIn("--token ***", shown[0])
+        self.assertEqual([text for text in shown if "abc123" in text], [])
+        _, err = waiter.communicate(timeout=60)
+        holder.wait()
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertEqual(out.read_text(), "deploy --token abc123\n")
 
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
@@ -798,7 +816,7 @@ class MemoryTest(unittest.TestCase):
     def test_failed_log_write_keeps_the_exit_code_and_cleans_up(self):
         (self.state / "memory.jsonl").mkdir(parents=True)
 
-        def launch_in_scope(argv, _pool, _limit, sidecar, _swap=None):
+        def launch_in_scope(argv, _pool, _limit, sidecar, _swap=None, _description=None):
             gate.write_json(sidecar, {"cgroup": None, "peak_bytes": GiB, "oom_kill": 0})  # as the wrapper would
             return [*argv], None
 
@@ -1054,6 +1072,125 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("inscope", called)
         self.assertEqual(list((self.state / "scopes").glob("*")), [])
         self.assertEqual(list(self.state.glob("job-*.json")), [])
+
+    def test_systemd_describes_a_scope_by_terminal_and_name_not_by_its_command(self):
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (bindir / "systemd-run").write_text(FAKE_SYSTEMD_RUN)
+        (bindir / "systemd-run").chmod(0o755)
+        log = self.root / "systemd-run.log"
+        env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log), "HC_TERMINAL_ID": "t5r"}
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_gate(["sh", "-c", "exit 0", "deploy --token abc123"], name="app"), 0)
+        called = log.read_text().splitlines()
+        self.assertEqual([arg for arg in called if arg.startswith("--description")],
+                         ["--description=gate run t5r app"] * 2)
+        calls = self.fake_systemd()
+        with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t5r"}), \
+                mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", "k1"], mem=None))
+        [service] = calls
+        self.assertIn("--description=gate job t5r render", service[:service.index("--")])
+
+    def test_redaction_is_linear_on_long_unbroken_arguments(self):
+        """Patterns with nested or ambiguous quantifiers took 19 s on one 128 KB dotted argument."""
+        shapes = {"dotted": "a." * 65536, "dashes": "-" * 131072, "colons": "a:" * 65536,
+                  "secret words": "key" * 43690, "assignments": "a=" * 65536, "url": "https://" + "a:" * 65532,
+                  "options": "-a " * 43690, "quotes": "'" * 131072, "spaces": "a" + " " * 131070 + "b",
+                  "headers": "-H 'Cookie: " * 10922, "bearers": "Bearer " * 18724}
+        for name, text in shapes.items():
+            with self.subTest(name):
+                for _ in range(3):
+                    began = time.perf_counter()
+                    gate.redact(text)
+                    took = time.perf_counter() - began
+                    if took < 0.2:
+                        break
+                self.assertLess(took, 0.2)
+
+    def test_secret_values_are_hidden(self):
+        keys = ("AKIAABCDEFGHIJKLMNOP sk-ant-api03-abcdefghijklmnop sk-abcdefghijklmnopqrst "
+                "ghp_abcdefghijklmnop1234 gho_abcdefghijklmnop1234 ghs_abcdefghijklmnop1234 "
+                "github_pat_11ABCDEFG0123456789 xoxb-1234-5678-abcdefgh xoxp-1234-5678-abcdefgh "
+                "glpat-abcdefghij1234567890")
+        cases = (
+            ("deploy --token abc123 --verbose", "deploy --token *** --verbose"),
+            ("deploy --token 'a b c' --verbose", "deploy --token '***' --verbose"),
+            ("node --no-auth --port 80 -p 8080", "node --no-auth --port 80 -p 8080"),
+            ("curl -H 'Authorization: Bearer eyJ1 x' https://example.com",
+             "curl -H 'Authorization: ***' https://example.com"),
+            ("curl --header 'X-Api-Key: k1' -H 'Accept: text/html'", "curl --header 'X-Api-Key: ***' -H 'Accept: text/html'"),
+            ("curl -H Cookie:sid=1 -H 'X-Auth-Token: t 1' -H \"Proxy-Authorization: Basic b1\"",
+             "curl -H Cookie:*** -H 'X-Auth-Token: ***' -H \"Proxy-Authorization: ***\""),
+            ("curl --header=X-Session-Secret:s1 -H 'X-Request-Id: r1'", "curl --header=X-Session-Secret:*** -H 'X-Request-Id: r1'"),
+            ("node app.js Bearer abc", "node app.js Bearer ***"),
+            ("curl -u alice:pw1 https://x", "curl -u alice:*** https://x"),
+            ("curl --user 'alice:p w' https://x", "curl --user 'alice:***' https://x"),
+            ("mysql -uroot -pHunter2 db", "mysql -uroot -p*** db"),
+            ("/usr/bin/mysqldump -p'my pw' db", "/usr/bin/mysqldump -p'***' db"),
+            ("mariadb -ps1 db", "mariadb -p*** db"),
+            ("mysql -p db", "mysql -p db"),
+            ("node -p8080 x.js", "node -p8080 x.js"),
+            ("sshpass -p pw1 ssh host", "sshpass -p *** ssh host"),
+            ("sshpass -ppw1 ssh host", "sshpass -p*** ssh host"),
+            ("docker login -u bob -p pw1 reg.io", "docker login -u bob -p *** reg.io"),
+            ("docker login --password pw1 reg.io", "docker login --password *** reg.io"),
+            ("docker run -p 8080:80 img", "docker run -p 8080:80 img"),
+            ("tool --pass p1 --pwd p2 --pat p3 --path /x", "tool --pass *** --pwd *** --pat *** --path /x"),
+            ("openssl rsa -passin pass:pw1 -in f", "openssl rsa -passin pass:*** -in f"),
+            ("git clone https://ghp_abc123@github.com/o/r", "git clone https://***@github.com/o/r"),
+            ("curl https://bob:pw1@example.com/x", "curl https://bob:***@example.com/x"),
+            ("curl 'https://s3.example.com/o?X-Amz-Credential=AK%2F1&X-Amz-Signature=ab12&x=1'",
+             "curl 'https://s3.example.com/o?X-Amz-Credential=***&X-Amz-Signature=***&x=1'"),
+            ("open 'https://x/cb?code=c1&state=s&sig=g1&access_token=a1&token=t1&key=k1#f'",
+             "open 'https://x/cb?code=***&state=s&sig=***&access_token=***&token=***&key=***#f'"),
+            ("python -c '{\"password\": \"a b\", \"user\": \"u\"}'", "python -c '{\"password\": \"***\", \"user\": \"u\"}'"),
+            ("python -c \"api_key = 'k 1'\"", "python -c \"api_key = '***'\""),
+            ("GITHUB_TOKEN=t1 AWS_SECRET_ACCESS_KEY='a b' npm publish", "GITHUB_TOKEN=*** AWS_SECRET_ACCESS_KEY='***' npm publish"),
+            ("tool --api-key=k1 --client-secret s1 --auth-file /a", "tool --api-key=*** --client-secret *** --auth-file ***"),
+            (f"echo {keys}", "echo AKIA*** sk-ant-*** sk-*** ghp_*** gho_*** ghs_*** github_pat_*** xoxb-*** xoxp-*** glpat-***"),
+            ("pip install scikit-learn sk-learn; npm run task-runner", "pip install scikit-learn sk-learn; npm run task-runner"))
+        for command, shown in cases:
+            with self.subTest(command):
+                self.assertEqual(gate.redact(command), shown)
+                self.assertEqual(gate.redact(shown), shown)
+
+    def test_the_runs_own_command_is_stored_and_shown_with_secrets_hidden(self):
+        record = {**gate.lease_record("heavy", "app", "deploy --token abc123"), "terminal": "t5r"}
+        self.assertEqual(record["command"], "deploy --token ***")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            gate.finish_run(record, "deploy --token abc123", self.sidecar(peak_bytes=GiB, oom_kill=1), 137,
+                            time.time(), None)
+        self.assertIn("deploy --token ***", err.getvalue())
+        older = {**self.log_entries()[0], "command": "x --token abc123"}
+        with (self.state / "memory.jsonl").open("a") as stream:
+            stream.write(json.dumps(older) + "\n")
+        gate.write_json(self.state / "heavy-1.json", {**record, "slot": 1, "command": "x --token abc123"})
+        shown = [err.getvalue(), (self.state / "memory.jsonl").read_text().splitlines()[0]]
+        for action, options in ((gate.status, {"json": False}), (gate.status, {"json": True}),
+                                (gate.mem_report, {"top": 30})):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                action(argparse.Namespace(**options))
+            shown.append(out.getvalue())
+        self.assertIn("x --token ***", shown[2])
+        self.assertIn("x --token ***", shown[4])
+        self.assertEqual([text for text in shown if "abc123" in text], [])
+
+    def test_the_run_log_is_readable_only_by_its_owner(self):
+        log = self.state / "memory.jsonl"
+        gate.log_peak({"command": "npm test"})
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        log.chmod(0o644)
+        gate.log_peak({"command": "npm test"})
+        self.assertEqual((stat.S_IMODE(log.stat().st_mode), len(self.log_entries())), (0o600, 2))
+
+    def test_new_state_directories_are_private(self):
+        gate.write_json(self.state / "scopes" / "1.json", {})
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (self.state, self.state / "scopes")],
+                         [0o700, 0o700])
 
 
 if __name__ == "__main__":

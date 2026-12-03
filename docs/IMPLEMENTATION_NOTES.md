@@ -2837,3 +2837,55 @@ cgroup files and `systemd-run` (a recording stub and a shell script that runs
 the command after `--`), in `tests/test_resource_gate.py`. Not yet run on a
 Linux host: the real `memory.peak` path, `OOMPolicy` and `MemorySwapMax` on
 the bots' systemd versions, and a real limit kill.
+
+## Gate run privacy: scope descriptions, file modes, redacted commands
+
+The mmc-bot canary showed three ways a gated command line left the account.
+systemd-run names a transient unit after its command line when no
+`--description` is given, and the user manager logs "Started run-rN.scope -
+<description>", so every `inscope ... -- <command>` argv reached the user
+journal and `/var/log/syslog` (readable by root and adm, kept for weeks).
+`memory.jsonl` was created with the process umask (0664 on mmc-bot). And the
+command was stored as typed in `memory.jsonl`, lease files and wait markers,
+and shown by `gate status`.
+
+Every systemd-run the gate starts now passes a fixed description: `gate run
+<terminal> <name>` for a run's scope (and its probe), `gate job <terminal>
+<name>` for a `gate job` service; the terminal is left out when
+`HC_TERMINAL_ID` is unset. systemd keeps its generated unit name. Not checked
+on a Linux host yet: whether any other journal line carries the argv. Known
+from systemd's behavior, not observed here: journal entries for a `gate job`
+unit's output carry the trusted field `_CMDLINE` of the process that opened
+the stream, which is the inner `resource-gate.py run ... -- <command>`, so
+the command still reaches the user's journal file (`journalctl --user -o
+verbose`; readable by the same root, adm and systemd-journal readers) though
+not syslog, whose lines carry only the message. A `gate run` scope inherits
+the caller's terminal and writes nothing to the journal.
+
+`memory.jsonl` is opened with mode 0600, and a file wider than that (one an
+older gate created) is narrowed with `fchmod` on the next write; a failed
+`chmod` is ignored so the record is still written. Lease files, wait markers
+and scope sidecars were already 0600 (`mkstemp`). State directories the gate
+creates (the state directory itself, `scopes/`, `jobs/`) are now 0700;
+existing directories keep their mode.
+
+Commands are redacted with `redact` before they are stored: the lease
+record's `command` (so lease files, wait markers and `memory.jsonl`), and the
+first line printed when a process is killed for memory (a `gate job` prints
+it to the journal). `gate status`, its `--json` and refusals redact lease
+commands again when reading, and `gate mem-report` redacts each logged
+command, so files written by the canary build show redacted. Its existing
+lines stay unredacted on disk until `memory.jsonl` is deleted, which is safe.
+`redact` is table-driven and linear (ported unchanged from the run-records
+branch): option, variable and JSON values with secret-looking names, auth and
+cookie headers, Bearer and Basic credentials, `-u user:pass`, URL userinfo,
+signed-URL query parameters, `-p` for mysql, mariadb, sshpass and docker
+login, and well-known key prefixes. Over-hiding is accepted.
+
+The raw command never goes through `redact` on its way to running: `gate run`
+executes its own argv, a waiter that re-executes after a gate update reuses
+`sys.argv`, nested-run detection reads `GATE_LEASE` and lease pids, and queue
+order compares start times and pids. The hook's refusal still suggests `gate
+run --wait '<cmd>'` with the command as typed; that text goes to the agent
+and is not written anywhere by the gate. `busiest()`, which lists other
+processes' arguments from `ps` in a refusal, is not redacted.

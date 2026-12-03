@@ -302,7 +302,8 @@ def alive(pid: int) -> bool:
 
 
 def leases() -> list[dict]:
-    """Live leases. A lease whose process died is reclaimed here."""
+    """Live leases, their commands redacted (one written by an older gate may not be). A lease whose process died
+    is reclaimed here."""
     found = []
     for path in sorted(STATE.glob("*.json")):
         try:
@@ -310,7 +311,7 @@ def leases() -> list[dict]:
         except (OSError, ValueError):
             continue
         if alive(lease["pid"]):
-            found.append(lease)
+            found.append({**lease, "command": redact(str(lease.get("command") or ""))})
             continue
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
@@ -321,8 +322,14 @@ def leases() -> list[dict]:
     return found
 
 
+def private_dir(path: Path) -> None:
+    """Create a state directory (and STATE above it) readable only by this account; an existing one is kept as is."""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(path.parent)
     fd, staged = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     with os.fdopen(fd, "w") as stream:
         json.dump(data, stream)
@@ -332,13 +339,13 @@ def write_json(path: Path, data: dict) -> None:
 def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:
     return {
         "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
-        "name": name, "command": command[:200], "cwd": os.getcwd(), "started": time.time(),
+        "name": name, "command": redact(command)[:200], "cwd": os.getcwd(), "started": time.time(),
     }
 
 
 def take_slot(pool: str, slots: int, record: dict) -> int | None:
     """Hold one of the pool's slot locks. The kernel releases it when this process dies."""
-    STATE.mkdir(parents=True, exist_ok=True)
+    private_dir(STATE)
     for slot in range(1, slots + 1):
         fd = os.open(STATE / f"{pool}-{slot}.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -824,7 +831,9 @@ def run(args: argparse.Namespace) -> int:
     except OSError:
         pass
     try:
-        launch, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar, cfg["mem"]["swap_max"])
+        who = f"{record['terminal']} " if record["terminal"] else ""
+        launch, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar, cfg["mem"]["swap_max"],
+                                     f"gate run {who}{name}")
         if limit:
             print(f"gate: memory limit {fmt_size(limit)} applied.", file=sys.stderr)
         started = time.time()
@@ -860,10 +869,11 @@ def shell_code(code: int) -> int:
     return 128 - code if code < 0 else code
 
 
-def scope_prefix(pool: str, limit: int | None, extras: list[str] = ()) -> list[str]:
+def scope_prefix(pool: str, limit: int | None, extras: list[str] = (), description: str = "gate run") -> list[str]:
     """systemd-run arguments for a run's scope: jobs in gate-background.slice, the rest in gate.slice.
-    `extras` are further properties of a limited scope (OOMPolicy, MemorySwapMax)."""
-    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+    `extras` are further properties of a limited scope (OOMPolicy, MemorySwapMax). The description is set because
+    systemd's default is the command line, which the user manager logs to the journal and syslog."""
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--description={description}",
              f"--slice={'gate-background.slice' if pool == 'job' else 'gate.slice'}"]
     if limit:
         scope += ["-p", f"MemoryMax={limit}", "-p", f"MemoryHigh={limit * 7 // 8}"]
@@ -877,13 +887,14 @@ def extra_sets(extras: list[str]) -> list[list[str]]:
     return [list(kept) for kept in dict.fromkeys(tuple(kept) for kept in sets)]
 
 
-def working_scope(pool: str, limit: int | None, swap: int | None) -> tuple[list[str] | None, int | None]:
+def working_scope(pool: str, limit: int | None, swap: int | None,
+                  description: str) -> tuple[list[str] | None, int | None]:
     """The first scope systemd accepts, dropping refused extras before the limit, and the limit it carries."""
     # systemd before 253 has no OOMPolicy for scopes; the kernel still enforces MemoryMax without it.
     extras = ["OOMPolicy=stop", *([f"MemorySwapMax={swap}"] if swap is not None else [])]
     tries = [*((limit, kept) for kept in extra_sets(extras)), (None, [])] if limit else [(None, [])]
     for applied, kept in tries:
-        scope = scope_prefix(pool, applied, kept)
+        scope = scope_prefix(pool, applied, kept, description)
         if scope_works(scope):
             return scope, applied
     return None, None
@@ -900,14 +911,14 @@ def scope_works(scope: list[str]) -> bool:
 
 
 def low_priority(argv: list[str], pool: str, limit: int | None, sidecar: Path,
-                 swap: int | None = None) -> tuple[list[str], int | None]:
+                 swap: int | None = None, description: str = "gate run") -> tuple[list[str], int | None]:
     """On Linux, run argv in a transient scope (low CPU weight, optional memory limit) when the user manager
     allows it, under the gate's `inscope` wrapper, which records the scope's memory numbers in `sidecar`.
     Returns the argv to start and the memory limit actually applied."""
     if not LINUX:
         return argv, None
     launcher = shutil.which("systemd-run") and (SLICE_DIR / "gate.slice").is_file()
-    scope, applied = working_scope(pool, limit, swap) if launcher else (None, None)
+    scope, applied = working_scope(pool, limit, swap, description) if launcher else (None, None)
     if limit and not applied:
         print(f"gate: could not apply the {fmt_size(limit)} memory limit on {HOST}; running without it.", file=sys.stderr)
     if scope is None:
@@ -975,6 +986,64 @@ def oom_kills(cgroup: Path) -> int:
         return 0
     counts = dict(line.split(None, 1) for line in lines if " " in line)
     return int(counts.get("oom_kill", 0))
+
+
+# Secret values in a command line, hidden before it is stored or shown. Each rule is a prefix pattern, a test on its
+# match (None: always) and the value pattern that follows it (None: up to the closing quote when the prefix ended in
+# one, else the rest of the word). Every pattern is linear: no nested or adjacent ambiguous quantifiers, and each
+# starts only at the beginning of a run of the characters it repeats.
+SECRET_NAME = re.compile(r"token|secret|key|passw(?:or)?d|passphrase|auth|credential|cookie|session|pwd|signature",
+                         re.IGNORECASE)
+SECRET_HEADER = re.compile(r"auth|cookie|token|secret|key", re.IGNORECASE)
+PROGRAMS = re.compile(r"(?<![\w.-])(mysql|mysqldump|mariadb|sshpass|docker|login)(?![\w.-])")
+WORD = r"""(?<![^\s'"])"""  # at the start of a word, also of one inside a quoted argument
+BARE = re.compile(r"""[^\s'"]*(?:['"]\S+)?""")  # a closing quote that ends the word stays
+QUOTED = {"'": re.compile(r"[^']*"), '"': re.compile(r'[^"]*')}
+
+
+def secret_name(name: str) -> bool:
+    bare = name.lstrip("-").lower()
+    return bool(SECRET_NAME.search(bare)) or bare in ("pass", "pat")
+
+
+def secret_option(match: re.Match, programs: set[str]) -> bool:
+    name = match["name"].lstrip("-")
+    return secret_name(name) or name == "p" and ("sshpass" in programs or {"docker", "login"} <= programs)
+
+
+REDACTIONS = tuple((re.compile(prefix, flags), test, value and re.compile(value)) for prefix, test, value, flags in (
+    (r"(?<![\w+.-])[a-z][\w+.-]*://(?:[^\s/@:]*:)?(?=[^\s/@]+@)", None, r"[^\s/@]+", re.IGNORECASE),
+    (WORD + r"""(?:-H|--header)(?:\s+|=)(?P<q>['"]?)(?P<name>[\w-]+)\s*:\s*""",
+     lambda match, _: SECRET_HEADER.search(match["name"]), None, 0),
+    (r"""\b(?:bearer|basic)\s+(?P<q>['"]?)""", None, None, re.IGNORECASE),
+    (WORD + r"""(?:-u|--user)(?:\s+|=)(?P<q>['"]?)[^\s:'"]*:""", None, None, 0),
+    (WORD + r"""(?P<name>--?[\w.-]+)\s+(?P<q>['"]?)(?!-)""", secret_option, None, 0),
+    (r"[?&](?P<name>[\w.-]+)=", lambda match, _: match["name"].lower() in ("sig", "code") or secret_name(match["name"]),
+     r"""[^&#\s'"]*""", 0),
+    (r"""(?<![\w.?&-])(?P<name>[\w.-]+)['"]?\s*[:=]\s*(?P<q>['"]?)""", lambda match, _: secret_name(match["name"]),
+     None, 0),
+    (WORD + r"""-p(?P<q>['"]?)(?=[^\s'"])""",
+     lambda _, programs: programs & {"mysql", "mysqldump", "mariadb", "sshpass"}, None, 0),
+    (r"(?<![\w-])(?:AKIA|sk-ant-|sk-|gh[opsur]_|github_pat_|xox[abpr]-|glpat-)(?=[\w-]{12})", None, r"[\w-]+", 0)))
+
+
+def redact(text: str) -> str:
+    """Replace secret values with ***: of an option, variable or JSON field with a secret-looking name, an
+    Authorization, Cookie or key header, a Bearer or Basic credential, -u user:pass, a URL's userinfo password or
+    token, a signed URL's query parameters, -p for mysql, mariadb, sshpass and docker login, and well-known key
+    prefixes. A value that starts with a quote is hidden up to its closing quote. Over-hiding is accepted."""
+    programs = set(PROGRAMS.findall(text))
+    for prefix, test, value in REDACTIONS:
+        kept, cursor = [], 0
+        for match in prefix.finditer(text):
+            if match.start() < cursor or test and not test(match, programs):
+                continue
+            end = (value or QUOTED.get(match.groupdict().get("q") or "", BARE)).match(text, match.end()).end()
+            if end > match.end():
+                kept += [text[cursor:match.end()], "***"]
+                cursor = end
+        text = "".join(kept) + text[cursor:]
+    return text
 
 
 def write_sidecar(path: Path, data: dict) -> None:
@@ -1056,7 +1125,7 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
         pass
     if result.get("oom_kill"):
         cap = f", limit {fmt_size(limit)}" if limit else ""
-        shown = text.splitlines()[0] + (" ..." if "\n" in text else "")
+        shown = redact(text.splitlines()[0]) + (" ..." if "\n" in text else "")
         print(f"gate: a process in {shown} was killed for memory (peak {fmt_size(result['peak_bytes'])}{cap}).",
               file=sys.stderr)
     return code
@@ -1065,9 +1134,14 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
 def log_peak(entry: dict) -> None:
     """Append one JSON line to memory.jsonl; past MEM_LOG_MAX bytes the older half is dropped."""
     path = STATE / "memory.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as stream:
+    private_dir(path.parent)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "a+") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            if os.fstat(stream.fileno()).st_mode & 0o077:
+                os.fchmod(stream.fileno(), 0o600)  # one created by an older gate; it names commands and paths
+        except OSError:
+            pass
         stream.write(json.dumps(entry) + "\n")
         stream.flush()
         if stream.tell() > MEM_LOG_MAX:
@@ -1094,7 +1168,7 @@ def mem_report(args: argparse.Namespace) -> int:
         except ValueError:
             continue
         if isinstance(entry.get("peak_bytes"), int):
-            groups.setdefault((entry.get("cwd", ""), entry.get("command", "")), []).append(entry)
+            groups.setdefault((entry.get("cwd", ""), redact(str(entry.get("command") or ""))), []).append(entry)
     if not groups:
         print(f"No memory peaks logged on {HOST} yet. Gated runs record one each on Linux, in {STATE}/memory.jsonl.")
         return 0
@@ -1198,9 +1272,10 @@ def job(args: argparse.Namespace) -> int:
              "--", *command]
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
+        who = os.environ.get("HC_TERMINAL_ID", "")
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
-                        "--slice=gate-background.slice",
-                        "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
+                        f"--description=gate job {who + ' ' if who else ''}{args.name}",
+                        "--slice=gate-background.slice", "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={who}",
                         "--", *inner], check=True)
         # Requested only: the inner run confirms "memory limit ... applied" in the journal, or warns.
         limit = run_limit(cfg, "job", args.mem)
@@ -1210,7 +1285,7 @@ def job(args: argparse.Namespace) -> int:
               f"Follow:  journalctl --user -u {unit} -f\nStop:    systemctl --user stop {unit}")
         return 0
     log = STATE / "jobs" / f"{args.name}.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(log.parent)
     with log.open("ab") as stream:
         process = subprocess.Popen(["nice", "-n", "10", *inner], stdout=stream, stderr=stream,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
@@ -1283,7 +1358,7 @@ Memory (Linux only; macOS ignores all of it), in `~/.config/resource-gate/config
 
 - `"mem_enforce": false` (the default) applies no memory limit anywhere. Set it back to false to stop the `gate job` limit (`mem.job`, default 8G, OOMPolicy=stop, MemorySwapMax `mem.swap_max` 1G) and `--mem` limits; runs already started keep theirs.
 - `"mem": {"admit_gb": {"heavy": 0, "job": 0}}` turns off the free-memory reserve checked before admitting a run (the smaller of 4 / 8 GB and 12.5% / 25% of RAM).
-- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory, read by `gate mem-report`); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
+- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory and the command with secrets redacted, read by `gate mem-report`; mode 0600); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
 
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
 Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
