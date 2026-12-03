@@ -305,7 +305,7 @@ goes through the real stdout logger. It covers:
 - the worst-case line (every agent-controlled string at its longest, in
   characters JSON escapes to six bytes) under 16 KB;
 - redaction, including the tools above, and a 128 KB argument (several
-  pathological shapes) costing under 50 ms;
+  pathological shapes) costing no more than a 16 KB one on the same machine;
 - config validation and the unit file's settings;
 - an allow-list over the module's syntax tree, and a test that appending
   each of 25 hostile constructs to a copy of the source makes it fail:

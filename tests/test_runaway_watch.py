@@ -339,29 +339,34 @@ class RedactionTest(unittest.TestCase):
 class ClipTest(unittest.TestCase):
     """S1-4: each argument is cut to 256 characters and the command line to 4 KB before any redaction."""
 
-    def test_a_128_kb_argument_costs_under_50_ms(self):
-        big = 128 * 1024
-        shapes = {
-            "one long word": "a" * big,
-            "dotted": "a." * (big // 2),
-            "sensitive names": "--token-" * (big // 8),
-            "repeated curl": "curl -u " * (big // 8),
-            "repeated echo": "echo x " * (big // 7),
-            "mixed case": MIXED * (big // len(MIXED)),
-        }
-        rw.redact_argv(["warm", "up"])
-        for name, arg in shapes.items():
-            for argv in (["node", arg], ["bash", "-c", arg], ["x"] + [arg[:300]] * 400):
-                with self.subTest(shape=name, argc=len(argv)):
-                    start = time.perf_counter()
-                    out = rw.redact_argv(argv)
-                    elapsed = time.perf_counter() - start
-                    self.assertLess(elapsed, 0.05)
-                    self.assertLess(len(out), rw.ARGV_MAX_CHARS + 2048)
-            with self.subTest(shape=name, text=True):
+    def test_a_128_kb_argument_costs_no_more_than_a_16_kb_one(self):
+        """Measured against itself on the same machine, not a wall-clock bound, so a slow CI runner cannot fail
+        it. With the input 8 times larger, a cost linear in it is 8 times higher and a quadratic one 64 times."""
+        def fastest(call):
+            best = math.inf
+            for _ in range(3):
                 start = time.perf_counter()
-                rw.redact(arg)
-                self.assertLess(time.perf_counter() - start, 0.05)
+                call()
+                best = min(best, time.perf_counter() - start)
+            return best
+
+        def calls(arg):
+            many = ["x"] + [arg[:300]] * (len(arg) // 320)
+            return {"one argument": lambda: rw.redact_argv(["node", arg]),
+                    "bash -c": lambda: rw.redact_argv(["bash", "-c", arg]),
+                    "many arguments": lambda: rw.redact_argv(many),
+                    "text": lambda: rw.redact(arg)}
+
+        pieces = {"one long word": "a", "dotted": "a.", "sensitive names": "--token-", "repeated curl": "curl -u ",
+                  "repeated echo": "echo x ", "mixed case": MIXED}
+        rw.redact_argv(["warm", "up"])
+        for name, piece in pieces.items():
+            small = calls(piece * (16 * 1024 // len(piece)))
+            big = calls(piece * (128 * 1024 // len(piece)))
+            for form, call in big.items():
+                with self.subTest(shape=name, form=form):
+                    self.assertLess(len(call()), rw.ARGV_MAX_CHARS + 2048)
+                    self.assertLess(fastest(call), 3 * fastest(small[form]) + 0.002)
 
     def test_a_cut_never_leaves_the_head_of_a_token(self):
         arg = "x " * 120 + FAKE_GITHUB + " tail"  # the token straddles the 256-character cut
