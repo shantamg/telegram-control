@@ -2816,8 +2816,9 @@ it instead of dying. Before exec, the command's process raises its own
 `oom_score_adj` by 100 (capped at 1000; raising needs no privilege), so the
 kernel's OOM killer picks the command, not the ~10 MB wrapper. Like `gate run`
 itself, the wrapper forwards SIGINT, SIGTERM and SIGHUP to the command; it
-blocks them until the forwarders are installed, then restores the signal mask
-it found, which is also the mask the command starts with. A command that cannot be executed exits 126, one that is not
+blocks them before starting the command, which starts with the signal mask
+the wrapper found (see "Gate run records" below for how forwarding works on
+Linux). A command that cannot be executed exits 126, one that is not
 found 127. `gate install` now copies the gate beside its target and renames
 it into place, so a running or waiting gate never reads a half-written file.
 
@@ -2837,3 +2838,200 @@ cgroup files and `systemd-run` (a recording stub and a shell script that runs
 the command after `--`), in `tests/test_resource_gate.py`. Not yet run on a
 Linux host: the real `memory.peak` path, `OOMPolicy` and `MemorySwapMax` on
 the bots' systemd versions, and a real limit kill.
+
+## Gate run records: lost wrappers, signal senders, gone callers (Linux)
+
+Two scoped runs on mmc-bot on 2026-12-02 left no `memory.jsonl` line: the
+gate read and deleted the scope file, found no `peak_bytes` (the `inscope`
+wrapper writes it only after its command exits, so a wrapper killed first
+never does) and returned without logging. Separately, an agent's shell got
+exit 143 while the gate logged exit 0 for the job: the shell above `gate run`
+was killed and the gate kept running, and nothing recorded either the dead
+caller or who sent the signal.
+
+The change only logs. It never stops, refuses or delays a run, the exit code
+is unchanged, and SIGINT, SIGTERM and SIGHUP still reach the command as
+before.
+
+- Every run that used the scope wrapper now logs exactly one record. The
+  wrapper's last write always carries `peak_bytes` and `oom_kill` (null
+  without a memory cgroup or on kernels before 5.19). When that write never
+  happened, the record has `peak_bytes: null`, `oom_kill: null` and a
+  `wrapper_lost` string (absent otherwise): `"never_started"` when there is
+  no scope file the wrapper wrote (missing, unreadable or not a JSON
+  object; the wrapper writes its first one as it starts, before the
+  command), `"killed"` when its start note is there but not its numbers.
+  `gate mem-report` skips null peaks. A scope file of the wrong shape never
+  costs the run its record or its exit code: a `peak_bytes` that is not an
+  integer is logged as null, `signal_from` entries that are not objects
+  (or a `signal_from` that is not a list) are dropped, and a failure to
+  print the "killed for memory" line is ignored.
+- A `gate run` killed outright (SIGKILL) never reaches its own logging, but
+  its wrapper's scope file is still there. When any later gate call
+  reclaims the dead lease, it logs one record for that run from the scope
+  file instead of just deleting it: `"exit": null`, `"gate_lost": true`,
+  `duration_s` and `limit_bytes` null (unknown), and the wrapper's
+  `peak_bytes`, `oom_kill` and `signal_from` as far as it wrote them. The
+  reclaimer first renames the scope file to a name of its own, and only
+  the one whose rename succeeds logs it, so several processes reclaiming
+  the same lease (or a dead gate's lease and its wait marker) log it once.
+  A dead gate's wrapper and command usually keep running; if they still do
+  at reclaim time, the record has the wrapper's start note only, and its
+  final numbers land in a new scope file that nothing logs (a later run
+  that gets the same pid removes it).
+- Where `signal.sigtimedwait` exists (Linux), `gate run` and the wrapper
+  block the three signals and SIGCHLD before starting their child and keep
+  them blocked until they exit: `run_forwarded` returns with them still
+  blocked. Once the child is gone there is nothing to forward to, and a
+  signal delivered then would kill the gate before it logs the record or
+  the wrapper before it writes its numbers; blocked, it stays pending and
+  is dropped when the process exits. In the child, before exec, any Python handler
+  for the three is reset to the default (exec would reset it anyway; an
+  ignored signal stays ignored) and the original mask is restored, so a
+  SIGINT that arrives between fork and exec ends the command as a SIGINT
+  (exit 130) instead of failing the start in Python. A thread takes each
+  signal, reads the sender's name, forwards the signal, then notes the
+  sender. SIGCHLD only wakes the thread, so it ends as soon as the child
+  exits (it does not wait out its 0.2 s poll) and the gate waits for it
+  before going on. SIGCHLD is unblocked in the command, like the three.
+- As before this change, one Ctrl-C in a terminal can reach a wrapped
+  command more than once: the terminal sends SIGINT to the whole
+  foreground process group (gate, wrapper and command), the gate forwards
+  its copy to the wrapper, and the wrapper forwards both copies it got.
+- Forwarding never stops after a failure. A signal that cannot be passed on
+  (the child runs as another user, as under `sudo`) is reported on stderr
+  as `gate: could not pass SIGTERM on to pid N: ...` and its entry gets
+  `forward_error`; later signals are still forwarded. If naming the sender
+  fails, the signal is still forwarded and its entry is
+  `{"signal", "sender_error"}`. A failure to note a sender is ignored. If
+  the thread cannot start (no pids left) or dies, the gate says so on
+  stderr (a stderr that cannot be written is ignored, so this never fails
+  the run or reads as a command that could not start), installs the
+  handlers that forward on macOS,
+  restores its signal mask (pending signals are then forwarded by those
+  handlers) and waits for the child.
+- Each `signal_from` entry is `{"layer", "signal", "pid", "uid", "si_code",
+  "comm"}`. `layer` is `"gate"` (sent to `gate run`) or `"wrapper"` (sent to
+  the `inscope` wrapper); the gate's lists come first. The wrapper's copy of
+  a signal the gate forwarded (its sender pid is the gate's own) is
+  dropped when the gate named that signal itself, one copy per entry the
+  gate has for it, so each signal is named once, by the layer it was sent
+  to. A gate forwarding with handlers names nothing, so then the wrapper's
+  copy is kept: a 143 record still says a SIGTERM came through the gate.
+  `comm` is `/proc/<pid>/comm` read before forwarding, decoded with
+  replacement characters (the kernel cuts it at 15 bytes, possibly inside a
+  UTF-8 character), or null. `si_code` tells a pid of 0 apart: 128
+  (`SI_KERNEL`) is the kernel, as for a terminal's Ctrl-C, while 0
+  (`SI_USER`, a `kill`) with pid 0 is a sender in another pid namespace.
+  The wrapper rewrites its scope file at each signal, so its senders survive
+  a later SIGKILL of the wrapper. On macOS no senders are recorded.
+- `gate run` notes its parent pid at start, in its lease record. A queued
+  run that re-execs itself after a gate update keeps the first one, read
+  back from its wait marker like its start time. If the parent differs when
+  the command exits (the caller's shell died and the gate was reparented),
+  the record gets `"caller_gone": true`.
+
+Tested in `tests/test_resource_gate.py`. Unit tests cover the record shapes
+(each `wrapper_lost` case, a non-object scope file, wrong-shaped
+`signal_from` and `peak_bytes`, a "killed for memory" line to a dead
+stderr, layer tags and when the forwarded copy is dropped or kept, a
+caller gone before a queued re-exec) and a dead gate's lease reclaimed by
+eight threads at once, with a wait marker beside it, logging one
+`gate_lost` record and leaving no scope file. `ForwardTest` runs the Linux
+forwarding path in-process on macOS too, by
+passing an emulated `sigtimedwait` (built on `sigwait`, so senders are not
+known): a signal is forwarded and named, a failed send is reported and the
+next signal still forwarded, a sender that cannot be named is still
+forwarded, forwarding falls back to handlers when the thread cannot start
+(also with a dead stderr) or dies, a SIGINT before exec ends the command with
+-2/130, and no forwarding thread outlives its command. The command starts
+with INT, HUP and SIGCHLD unblocked. Real-CLI tests
+(`SignalTest`) on macOS and Linux prove INT, TERM and HUP each reach the
+command and a double Ctrl-C (two SIGINTs 0.5 s apart) reaches it twice, with
+the command's own exit code returned. On Linux only: a sender whose `comm`
+is cut inside a UTF-8 character is still named and `run_forwarded(["true"])`
+with the default SIGCHLD disposition returns in under 0.15 s
+(`ForwardTest`), and,
+through a stub `systemd-run` so the wrapper sits in between, the forwarding
+cases again, a TERM from the test process logged once as
+`{"layer": "gate", ..., "si_code": 0}`, a SIGKILLed wrapper leaving a
+`"wrapper_lost": "killed"` record (exit 137, as before), and a SIGKILLed
+caller shell leaving `caller_gone` while the job finishes with exit 0.
+
+### Processes left running in a scope
+
+Two gated runs on mmc-bot on 2026-12-02 were logged with exit 143 at
+23:13:32 and 23:16:06, but their scopes ended only at 23:15:00 and 23:16:32.
+The `inscope` wrapper waits only for its direct child (a shell running
+node). That child died with 143 and was logged, while its own children kept
+running in the same scope, and nothing said so. The change below only
+reports this. It never waits for, signals, refuses or delays anything, and
+exit codes are unchanged.
+
+- After its command exits, the wrapper reads its scope's `cgroup.procs`
+  (leaving out its own pid). If any processes remain, its last scope-file
+  write adds `"scope_left_running": {"count", "pids", "commands"}`: the
+  count, the first five pids and the command lines (`/proc/<pid>/cmdline`)
+  of those of the five that have one, at most three, each cut at 100
+  characters. Secret values are replaced by `***`: the value of an
+  option or variable whose name contains token, secret, key, password,
+  passwd, auth, credential, cookie or session (`--token abc`,
+  `--token=abc`, `GITHUB_TOKEN=abc`), a Bearer token, and the password
+  in a URL such as `https://user:pass@host`. A bare `-p abc` is left
+  alone, since `-p` is as often a port or a property. When
+  `cgroup.procs` cannot be read, or the scope has no memory cgroup (the
+  wrapper finds its cgroup only through `memory.current`), the field is
+  left out.
+- Only a transient `run-*.scope` directly under `gate.slice` or
+  `gate-background.slice` counts as the run's own scope. A wrapper
+  started some other way (the tests' stand-in `systemd-run`) sits in its
+  caller's cgroup, such as an ssh session's `session-5.scope`, whose
+  processes are not the run's. For any other cgroup the wrapper writes
+  no field, a record drops a field it was given, a dead gate's scope
+  gets no note, and `gate status` removes such a note without showing
+  it.
+- The run record copies the field (one of the wrong shape is dropped), and
+  `gate run` prints `gate: N process(es) from this run are still running in
+  its scope after the command exited: <pids>; they are not stopped.` (a
+  stderr that cannot be written is ignored).
+- The gate then notes the scope in `leftovers/<scope>.json` in the state
+  directory (cgroup path, terminal, name, command, start and end times). A
+  dead gate's lease reclaimed while its scope still has processes gets the
+  same note, so a run whose gate was killed is not hidden either. `gate
+  status` lists each noted scope that still has processes, under "Still
+  running after their gate run ended", with the time since the run ended
+  and the process count (`"leftovers"` in `--json`), and removes the note
+  of a scope that is empty, gone, unreadable or not a gate scope.
+  Removal tolerates a note
+  another status call removed first.
+- Leftover scopes are not counted against slots or admission. They are
+  shown, not enforced: admission still sees their CPU and memory through
+  the host's load, pressure and available memory.
+
+Tested in `MemoryTest` against fake `cgroup.procs` and `/proc/<pid>/cmdline`
+files (`CGROUP_ROOT` and `PROC` are patched), so these run on macOS: the
+wrapper names leftovers (pid list cut at five, commands cut and redacted,
+a process without a command line counted but not named) and leaves the
+field out with no other process, an empty or garbled `cgroup.procs`; the
+stderr line, record field and note, also with a dead stderr and with more
+processes than pids shown; wrong-shaped fields dropped; `gate status`
+listing a leftover scope outside the slot counts and dropping it once
+empty; eight concurrent callers removing notes of gone scopes; and a dead
+gate's still-running scope shown after its lease is reclaimed. The same
+fakes with the cgroup at `session-5.scope`, an `app.slice` run scope and
+`gate.slice` itself give no field, stderr line, note or status line, and
+a test of secret-looking command lines checks the redaction. On Linux
+with a systemd user manager only, `RealScopeTest` runs the wrapper in a
+real scope in `gate.slice` with `sh -c 'sleep 5 & exit 0'` and checks it
+names `sleep 5`.
+It skips where `systemd-run --user --scope` does not work or user scopes
+have no memory controller. It passed on an Ubuntu 24.04 bot before it
+moved into `gate.slice`; it has not been run there since.
+
+On that bot `GateProcessTest.test_crashed_holder_lease_is_reclaimed`
+failed because `gate status` listed the killed holder under "Still
+running". `GateProcessTest` keeps the real `HOME`, so where the host's
+`gate.slice` is installed the holder runs in a real gate scope, and its
+`sleep 30` and wrapper (2 processes) do outlive the SIGKILLed gate. That
+reading comes from the code, not a rerun there: the line was correct, so
+the test now checks only that the lease is gone.

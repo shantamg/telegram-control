@@ -13,6 +13,7 @@ gate install | gate uninstall   wire or unwire the hooks and the `gate` command 
 from __future__ import annotations
 
 import argparse
+import collections
 import fcntl
 import json
 import math
@@ -25,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -315,7 +317,7 @@ def leases() -> list[dict]:
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
                 path.unlink()
-                (STATE / "scopes" / f"{lease['pid']}.json").unlink(missing_ok=True)
+                log_lost_gate(lease)
         except (OSError, ValueError, KeyError):
             pass
     return found
@@ -794,7 +796,7 @@ def run(args: argparse.Namespace) -> int:
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = {**lease_record(pool, name, text), "mem_request": args.mem}
+    record = {**lease_record(pool, name, text), "mem_request": args.mem, "caller": os.getppid()}
     impossible = never_fits(cfg, pool, args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
@@ -802,8 +804,8 @@ def run(args: argparse.Namespace) -> int:
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
-        if since and json.loads(marker.read_text())["started"] == float(since):
-            record["started"] = float(since)
+        if since and (queued := json.loads(marker.read_text()))["started"] == float(since):
+            record.update(started=float(since), caller=queued.get("caller", record["caller"]))
     except (OSError, ValueError, KeyError):
         pass
     fd, reasons = admit(pool, record, cfg)
@@ -828,10 +830,12 @@ def run(args: argparse.Namespace) -> int:
         if limit:
             print(f"gate: memory limit {fmt_size(limit)} applied.", file=sys.stderr)
         started = time.time()
-        child = subprocess.Popen(launch, env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
-        forward_signals(child)
-        code = shell_code(child.wait())
-        return finish_run(record, text, sidecar, code, started, limit) if launch is not argv else code
+        received: list[dict] = []
+        code = shell_code(run_forwarded(launch, received, setup=(lambda: None) if LINUX else lambda: os.nice(10),
+                                        env=env))
+        if launch is argv:
+            return code
+        return finish_run(record, text, sidecar, code, started, limit, received, os.getppid() != record["caller"])
     finally:
         release(pool, record["pid"])
 
@@ -850,9 +854,85 @@ SLICES = {"gate.slice": 20, "gate-background.slice": 10}
 SLICE_DIR = HOME / ".config/systemd/user"
 
 
-def forward_signals(child: subprocess.Popen) -> None:
+def run_forwarded(argv: list[str], received: list[dict], on_signal=lambda: None, setup=lambda: None,
+                  wait=getattr(signal, "sigtimedwait", None), **popen) -> int:
+    """Run argv with INT, TERM and HUP forwarded to it and return its exit status; it starts with the signal mask
+    this process had. With `wait` (sigtimedwait, Linux) the signals stay blocked here for good: a thread takes
+    each one, forwards it, appends its sender to `received` and calls on_signal, and ends when the child exits.
+    Without it, or if that thread cannot start or dies, handlers forward them instead."""
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, WAITED)
+
+    def preexec() -> None:
+        # A forwarded signal that arrived since fork would run this process's Python handler here and fail the
+        # Popen. exec resets caught signals anyway; ignored ones stay ignored.
+        for signum in FORWARDED:
+            if callable(signal.getsignal(signum)):
+                signal.signal(signum, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        setup()
+
+    try:
+        child = subprocess.Popen(argv, preexec_fn=preexec, **popen)
+    except BaseException:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        raise
+    if wait:
+        thread = threading.Thread(target=forward_with_senders, args=(child, received, on_signal, wait), daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            try:
+                print(f"gate: {exc}; forwarding signals without naming their senders.", file=sys.stderr)
+            except Exception:
+                pass
+        else:
+            thread.join()
+        if child.returncode is not None:
+            return child.returncode
     for signum in FORWARDED:
-        signal.signal(signum, lambda number, _frame: child.send_signal(number))
+        signal.signal(signum, lambda number, _frame: forward(child, number))
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    return child.wait()
+
+
+def forward_with_senders(child: subprocess.Popen, received: list[dict], on_signal, wait) -> None:
+    while child.poll() is None:
+        info = wait(WAITED, 0.2)
+        if info and info.si_signo in FORWARDED:
+            try:
+                entry = sender(info)
+            except Exception as exc:
+                entry = {"signal": signal.Signals(info.si_signo).name, "sender_error": f"{type(exc).__name__}: {exc}"}
+            error = forward(child, info.si_signo)
+            try:
+                received.append({**entry, "forward_error": error} if error else entry)
+                on_signal()
+            except Exception:
+                pass
+
+
+def forward(child: subprocess.Popen, signum: int) -> str | None:
+    """Send signum on to the child. A failure (a child of another uid, such as sudo) is reported and returned,
+    never raised, so later signals are still forwarded."""
+    try:
+        child.send_signal(signum)
+        return None
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    try:
+        print(f"gate: could not pass {signal.Signals(signum).name} on to pid {child.pid}: {error}", file=sys.stderr)
+    except Exception:
+        pass
+    return error
+
+
+def sender(info) -> dict:
+    try:
+        comm = Path(f"/proc/{info.si_pid}/comm").read_bytes().decode(errors="replace").strip()
+    except OSError:
+        comm = None
+    return {"signal": signal.Signals(info.si_signo).name, "pid": info.si_pid, "uid": info.si_uid,
+            "si_code": info.si_code, "comm": comm}
 
 
 def shell_code(code: int) -> int:
@@ -938,6 +1018,7 @@ def install_slices() -> list[str]:
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 OOM_SCORE_ADJ = Path("/proc/self/oom_score_adj")
 PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+PROC = Path("/proc")
 MEM_LOG_MAX = 4 * 2**20
 
 
@@ -977,6 +1058,60 @@ def oom_kills(cgroup: Path) -> int:
     return int(counts.get("oom_kill", 0))
 
 
+SECRET_WORD = r"(?:token|secret|key|passw(?:or)?d|auth|credential|cookie|session)"
+SECRETS = tuple((re.compile(pattern, re.IGNORECASE), shown) for pattern, shown in (
+    (r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@", r"\1***@"),
+    (r"(\bbearer\s+)\S+", r"\1***"),
+    (rf"((?<!\S)--?[\w-]*{SECRET_WORD}[\w-]*\s+)(?!-)\S+", r"\1***"),
+    (rf"({SECRET_WORD}[\w-]*=)\S+", r"\1***")))
+
+
+def redact(text: str) -> str:
+    """Hide the value of a secret-named option or variable, a Bearer token and a URL's password."""
+    for pattern, shown in SECRETS:
+        text = pattern.sub(shown, text)
+    return text
+
+
+def gate_scope(cgroup: object) -> bool:
+    """Whether a cgroup is a transient run-*.scope in a gate slice, the only cgroup that holds just one run.
+    A wrapper started outside one (by a stand-in systemd-run) sits in its caller's cgroup, among processes
+    that are not the run's."""
+    if not isinstance(cgroup, (str, Path)):
+        return False
+    path = Path(cgroup)
+    return path.parent.name in SLICES and path.name.startswith("run-") and path.name.endswith(".scope")
+
+
+def scope_processes(cgroup: object) -> list[int]:
+    """The pids in a run's gate scope; none for any other cgroup or when cgroup.procs cannot be read."""
+    if not gate_scope(cgroup):
+        return []
+    try:
+        return [int(pid) for pid in (Path(cgroup) / "cgroup.procs").read_text().split()]
+    except (OSError, TypeError, ValueError):
+        return []
+
+
+def left_running(cgroup: Path) -> dict | None:
+    """The processes still in this wrapper's scope after its command exited (its children outlive it there):
+    how many, the first five pids and the command lines of those that have one (values that look secret hidden,
+    cut at 100 characters). None when there are none or cgroup.procs cannot be read. They are only named,
+    never waited for or signalled."""
+    pids = [pid for pid in scope_processes(cgroup) if pid != os.getpid()]
+    if not pids:
+        return None
+    commands = []
+    for pid in pids[:5]:
+        try:
+            argv = (PROC / str(pid) / "cmdline").read_bytes().rstrip(b"\0")
+        except OSError:
+            continue
+        if argv:
+            commands.append(redact(argv.replace(b"\0", b" ").decode(errors="replace"))[:100])
+    return {"count": len(pids), "pids": pids[:5], "commands": commands[:3]}
+
+
 def write_sidecar(path: Path, data: dict) -> None:
     """Memory telemetry is best effort: an unwritable state directory must not stop the command."""
     try:
@@ -986,12 +1121,12 @@ def write_sidecar(path: Path, data: dict) -> None:
 
 
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+WAITED = (*FORWARDED, signal.SIGCHLD)  # SIGCHLD wakes the forwarding thread as soon as the child exits
 
 
-def child_setup(mask: set) -> None:
-    """In the command's process before exec: restore the signal mask the wrapper found, and on Linux raise its
-    oom_score_adj by 100 (allowed unprivileged), so the kernel kills it before the ~10 MB wrapper."""
-    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+def raise_oom_score() -> None:
+    """In the command's process before exec, on Linux: raise its oom_score_adj by 100 (allowed unprivileged),
+    so the kernel kills it before the ~10 MB wrapper."""
     if not LINUX:
         return
     try:
@@ -1003,27 +1138,30 @@ def child_setup(mask: set) -> None:
 def inscope(args: argparse.Namespace) -> int:
     """Run the command inside its scope, then write the scope's memory peak and OOM kills to the sidecar.
     It outlives the command, so the numbers are read before systemd removes the scope, also when a memory
-    limit stops the scope (that sends SIGTERM, which is forwarded, not fatal, here)."""
+    limit stops the scope (that sends SIGTERM, which is forwarded, not fatal, here). The sidecar names each
+    signal's sender as it arrives, so they survive a wrapper killed later; a sidecar without "peak_bytes"
+    means the wrapper never finished."""
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     sidecar = Path(args.sidecar)
     cgroup = own_cgroup()
-    write_sidecar(sidecar, {"cgroup": str(cgroup) if cgroup else None})
-    # Signals stay blocked until the forwarders are in place, so none can kill the wrapper and orphan the command.
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
+    found: dict = {"cgroup": str(cgroup) if cgroup else None}
+    received: list[dict] = []
+
+    def save(**numbers) -> None:
+        found.update(numbers)
+        write_sidecar(sidecar, {**found, **({"signal_from": received} if received else {})})
+
+    save()
     try:
-        child = subprocess.Popen(command, preexec_fn=lambda: child_setup(mask))
-        forward_signals(child)
+        code = shell_code(run_forwarded(command, received, save, raise_oom_score))
     except OSError as exc:
         print(f"gate: {exc}", file=sys.stderr)
-        return 126 if isinstance(exc, PermissionError) else 127
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    code = child.wait()
-    if cgroup:
-        # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
-        peak = cgroup_value(cgroup, "memory.peak")
-        write_sidecar(sidecar, {"cgroup": str(cgroup), "peak_bytes": peak, "oom_kill": oom_kills(cgroup)})
-    return shell_code(code)
+        code = 126 if isinstance(exc, PermissionError) else 127
+    left = left_running(cgroup) if cgroup else None
+    # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
+    save(peak_bytes=cgroup_value(cgroup, "memory.peak") if cgroup else None,
+         oom_kill=oom_kills(cgroup) if cgroup else None, **({"scope_left_running": left} if left else {}))
+    return code
 
 
 def lease_memory(lease: dict) -> int | None:
@@ -1037,29 +1175,139 @@ def lease_memory(lease: dict) -> int | None:
     return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
 
 
-def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None) -> int:
-    """Log the finished scope's memory peak and say when a process in it was killed for memory.
-    Returns the run's own exit code."""
+def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None,
+               signal_from: list[dict] = (), caller_gone: bool = False) -> int:
+    """Log one record for a run that used the scope wrapper, also when the wrapper died before writing its
+    numbers, and say when a process in the scope was killed for memory. Returns the run's own exit code."""
     try:
         result = json.loads(sidecar.read_text())
-        sidecar.unlink()
     except (OSError, ValueError):
-        return code
-    if result.get("peak_bytes") is None:
-        return code
+        result = None
     try:
-        log_peak({"ts": time.time(), "host": HOST, "pool": record["pool"], "terminal": record["terminal"],
-                  "cwd": record["cwd"], "command": record["command"], "peak_bytes": result["peak_bytes"],
-                  "duration_s": round(time.time() - started, 1), "exit": code, "limit_bytes": limit,
-                  "oom_kill": result.get("oom_kill", 0)})
+        sidecar.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not isinstance(result, dict):
+        result, lost = {}, "never_started"
+    else:
+        lost = None if "peak_bytes" in result else "killed"
+    entry = {**run_record(record, result, signal_from), "duration_s": round(time.time() - started, 1),
+             "exit": code, "limit_bytes": limit, **({"wrapper_lost": lost} if lost else {}),
+             **({"caller_gone": True} if caller_gone else {})}
+    try:
+        log_peak(entry)
     except OSError:
         pass
     if result.get("oom_kill"):
-        cap = f", limit {fmt_size(limit)}" if limit else ""
+        peak = entry["peak_bytes"]
+        numbers = [*([f"peak {fmt_size(peak)}"] if peak is not None else []),
+                   *([f"limit {fmt_size(limit)}"] if limit else [])]
         shown = text.splitlines()[0] + (" ..." if "\n" in text else "")
-        print(f"gate: a process in {shown} was killed for memory (peak {fmt_size(result['peak_bytes'])}{cap}).",
-              file=sys.stderr)
+        detail = f" ({', '.join(numbers)})" if numbers else ""
+        try:
+            print(f"gate: a process in {shown} was killed for memory{detail}.", file=sys.stderr)
+        except Exception:
+            pass
+    left = entry.get("scope_left_running")
+    if left:
+        note_leftover(record, result.get("cgroup"))
+        more = left["count"] - len(left["pids"])
+        pids = ", ".join(map(str, left["pids"])) + (f" and {more} more" if more > 0 else "")
+        try:
+            print(f"gate: {left['count']} process(es) from this run are still running in its scope after the "
+                  f"command exited: {pids}; they are not stopped.", file=sys.stderr)
+        except Exception:
+            pass
     return code
+
+
+def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
+    """The record fields a run's lease, its wrapper's scope file and the gate's own senders give. A scope-file
+    field of the wrong shape counts as missing, as do leftovers of a cgroup that is not a gate scope."""
+    peak = result.get("peak_bytes")
+    left = result.get("scope_left_running")
+    listed = result.get("signal_from")
+    senders = [{"layer": "gate", **sent} for sent in signal_from]
+    # The wrapper also names the copy of each signal the gate forwarded to it. Drop one such copy per signal the
+    # gate named; a gate forwarding with handlers names none, and then the copy is the only trace of the signal.
+    unnamed = collections.Counter(sent.get("signal") for sent in signal_from)
+    for sent in listed if isinstance(listed, list) else []:
+        if not isinstance(sent, dict):
+            continue
+        if sent.get("pid") == lease.get("pid") and unnamed[sent.get("signal")]:
+            unnamed[sent.get("signal")] -= 1
+        else:
+            senders.append({"layer": "wrapper", **sent})
+    return {"ts": time.time(), "host": HOST, "pool": lease.get("pool"), "terminal": lease.get("terminal"),
+            "cwd": lease.get("cwd"), "command": lease.get("command"),
+            "peak_bytes": peak if type(peak) is int else None, "oom_kill": result.get("oom_kill"),
+            **({"signal_from": senders} if senders else {}),
+            **({"scope_left_running": left} if isinstance(left, dict) and type(left.get("count")) is int
+               and left["count"] > 0 and isinstance(left.get("pids"), list)
+               and gate_scope(result.get("cgroup")) else {})}
+
+
+def log_lost_gate(lease: dict) -> None:
+    """Log the run of a dead gate (one killed before finish_run) from the scope file its wrapper wrote, then
+    remove the file. Renaming it first claims it, so reclaimers racing on the same lease log it once."""
+    scope = STATE / "scopes" / f"{lease['pid']}.json"
+    claimed = scope.with_name(f".{scope.name}.lost-{os.getpid()}")
+    try:
+        scope.rename(claimed)
+    except OSError:
+        return
+    try:
+        result = json.loads(claimed.read_text())
+        if isinstance(result, dict):
+            log_peak({**run_record(lease, result), "duration_s": None, "exit": None, "limit_bytes": None,
+                      "gate_lost": True})
+            if scope_processes(result.get("cgroup")):
+                note_leftover(lease, result.get("cgroup"))
+    except (OSError, ValueError):
+        pass
+    try:
+        claimed.unlink()
+    except OSError:
+        pass
+
+
+def note_leftover(lease: dict, cgroup: object) -> None:
+    """Note a scope that still runs after its gate run ended, for `gate status` to show until it empties."""
+    if not isinstance(cgroup, str):
+        return
+    try:
+        write_json(STATE / "leftovers" / f"{Path(cgroup).name}.json",
+                   {"cgroup": cgroup, "terminal": lease.get("terminal"), "name": lease.get("name"),
+                    "command": lease.get("command"), "started": lease.get("started"), "ended": time.time()})
+    except OSError:
+        pass
+
+
+def leftover_scopes() -> list[dict]:
+    """The noted scopes that still have processes, with their count. A note whose scope is empty, gone,
+    unreadable or not a gate scope is removed; concurrent callers may remove the same one."""
+    found = []
+    for path in sorted((STATE / "leftovers").glob("*.json")):
+        try:
+            note = json.loads(path.read_text())
+        except (OSError, ValueError):
+            note = None
+        count = len(scope_processes(note.get("cgroup"))) if isinstance(note, dict) else 0
+        if count:
+            found.append({**note, "processes": count})
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return found
+
+
+def leftover_lines(left: list[dict]) -> list[str]:
+    now = time.time()
+    return [f"  {note.get('terminal') or '?':<6} {str(note.get('name'))[:28]:<28} {age(now - note['ended']):>6} "
+            f"{note['processes']} process{'' if note['processes'] == 1 else 'es'}  {str(note.get('command'))[:70]}"
+            for note in left]
 
 
 def log_peak(entry: dict) -> None:
@@ -1223,11 +1471,12 @@ def status(args: argparse.Namespace) -> int:
     cfg = settings()
     snap = snapshot()
     held = leases()
+    left = leftover_scopes()
     if args.json:
         now = time.time()
         held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg),
                  "mem_bytes": lease_memory(lease)} for lease in held]
-        print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
+        print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held, "leftovers": left,
                           "overloaded": overloads(snap, cfg, "heavy")}, indent=2))
         return 0
     print(describe(snap) + ".")
@@ -1243,6 +1492,10 @@ def status(args: argparse.Namespace) -> int:
         note = long_note(held, cfg)
         if note:
             print(note + "  hc send <terminal> \"<question>\"")
+    if left:
+        print("Still running after their gate run ended (terminal, name, time since, processes, command; "
+              "not counted against slots):")
+        print("\n".join(leftover_lines(left)))
     return 0
 
 
