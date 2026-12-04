@@ -358,5 +358,112 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
 
 
+class CodexTrustTest(unittest.TestCase):
+    """`gate install` records Codex's approval of the gate's own hook, so a new Codex home runs the gate at once."""
+
+    OTHER = {"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "/h/other-tool-hook", "timeout": 10}]}
+    OTHER_TRUST = '[hooks.state."/elsewhere/hooks.json:pre_tool_use:0:0"]\ntrusted_hash = "sha256:other"\n'
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.home = Path(self.directory.name).resolve() / "home"
+        self.codex = self.home / ".codex"
+        self.codex.mkdir(parents=True)
+        self.account = self.home / ".config/ai-accounts/accounts/work/codex"
+        self.account.mkdir(parents=True)
+        (self.home / ".config/ai-accounts/profiles").mkdir()
+        (self.home / ".config/ai-accounts/profiles/work.json").write_text(json.dumps({"codex": str(self.account)}))
+        self.empty_path = Path(self.directory.name) / "bin"  # no systemctl: a Linux run writes no real slices
+        self.empty_path.mkdir()
+        self.handler = {"type": "command", "command": str(self.home / ".local/share/herdr-tools/resource-gate-hook"),
+                        "timeout": 30}
+        self.digest = gate.codex_hook_hash("pre_tool_use", "Bash", self.handler)
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def gate(self, action):
+        result = subprocess.run([sys.executable, str(GATE), action], capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "HOME": str(self.home), "PATH": str(self.empty_path)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def record(self, home, index, digest=None):
+        return (f'[hooks.state."{home}/hooks.json:pre_tool_use:{index}:0"]\n'
+                f'trusted_hash = "{digest or self.digest}"\n')
+
+    def snapshot(self):
+        return {str(path): path.read_bytes() for path in self.home.rglob("*") if path.is_file()}
+
+    def test_codex_trust_hash_matches_a_record_codex_wrote(self):
+        # From mmc-bot's ~/.codex/config.toml, written by Codex's own /hooks review of the gate's hook.
+        handler = {"type": "command", "command": "/home/ubuntu/.local/share/herdr-tools/resource-gate-hook",
+                   "timeout": 30}
+        self.assertEqual(gate.codex_hook_hash("pre_tool_use", "Bash", handler),
+                         "sha256:c881ba9910c657a252b498c8c42accb8af1cbf6b2b2f5c89a07ea990d99eaf7c")
+
+    def test_install_trusts_the_gate_hook_in_every_codex_home_and_a_reinstall_changes_nothing(self):
+        config = 'model = "m"\n\n' + self.OTHER_TRUST
+        (self.codex / "config.toml").write_text(config)
+        changed = self.gate("install")["changed"]
+        self.assertIn(str(self.codex / "config.toml"), changed)
+        self.assertIn(str(self.account / "config.toml"), changed)
+        self.assertEqual((self.codex / "config.toml").read_text(), config + "\n" + self.record(self.codex, 0))
+        self.assertEqual((self.account / "config.toml").read_text(), self.record(self.account, 0))
+        self.assertEqual(Path(str(self.codex / "config.toml") + ".before-resource-gate").read_text(), config)
+        self.assertFalse(Path(str(self.account / "config.toml") + ".before-resource-gate").exists())
+        before = self.snapshot()
+        self.assertEqual(self.gate("install")["changed"], [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_another_tools_hooks_and_trust_records_are_untouched(self):
+        gate_entry = {"matcher": "Bash", "hooks": [self.handler]}
+        (self.codex / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [gate_entry, self.OTHER]}}))
+        others = (self.OTHER_TRUST + "\n" + self.record(self.codex, 1, "sha256:other-tool")
+                  + '\n[hooks.state."plugin@market:hooks/hooks.json:pre_tool_use:0:0"]\n'
+                  + f'trusted_hash = "{self.digest}"\nenabled = true\n')
+        (self.codex / "config.toml").write_text(others)
+        self.gate("install")
+        groups = json.loads((self.codex / "hooks.json").read_text())["hooks"]["PreToolUse"]
+        self.assertEqual(groups, [gate_entry, self.OTHER])  # still in place, so the other tool's key still fits
+        self.assertEqual((self.codex / "config.toml").read_text(), others + "\n" + self.record(self.codex, 0))
+
+    def test_a_changed_hook_command_gets_a_fresh_record(self):
+        old = {"type": "command", "command": "/old/home/.local/share/herdr-tools/resource-gate-hook", "timeout": 30}
+        (self.codex / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [old]}, self.OTHER]}}))
+        old_digest = gate.codex_hook_hash("pre_tool_use", "Bash", old)
+        (self.codex / "config.toml").write_text(self.record(self.codex, 0, old_digest).rstrip("\n")
+                                                + "\nenabled = true\n\n" + self.OTHER_TRUST)
+        self.gate("install")
+        groups = json.loads((self.codex / "hooks.json").read_text())["hooks"]["PreToolUse"]
+        self.assertEqual(groups, [{"matcher": "Bash", "hooks": [self.handler]}, self.OTHER])
+        self.assertEqual((self.codex / "config.toml").read_text(),
+                         self.record(self.codex, 0) + "enabled = true\n\n" + self.OTHER_TRUST)
+
+    def test_a_record_the_owner_turned_off_stays_off(self):
+        disabled = self.record(self.codex, 0, "sha256:old") + "enabled = false\n"
+        (self.codex / "config.toml").write_text(disabled)
+        self.gate("install")
+        self.assertEqual((self.codex / "config.toml").read_text(), disabled)
+
+    def test_a_record_left_at_an_old_position_moves_with_the_gate_entry(self):
+        (self.codex / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [self.OTHER]}}))
+        (self.codex / "config.toml").write_text(self.OTHER_TRUST + "\n" + self.record(self.codex, 0))
+        self.gate("install")
+        self.assertEqual((self.codex / "config.toml").read_text(), self.OTHER_TRUST + "\n" + self.record(self.codex, 1))
+
+    def test_uninstall_removes_exactly_what_install_added(self):
+        (self.codex / "hooks.json").write_text(json.dumps({"hooks": {"PreToolUse": [self.OTHER]}}))
+        config = 'model = "m"\n\n' + self.OTHER_TRUST
+        (self.codex / "config.toml").write_text(config)
+        self.gate("install")
+        self.assertIn(str(self.codex / "config.toml"), self.gate("uninstall")["removed_hooks_from"])
+        self.assertEqual((self.codex / "config.toml").read_text(), config)
+        self.assertFalse((self.account / "config.toml").exists())  # install created it, so it goes
+        self.assertEqual(json.loads((self.codex / "hooks.json").read_text())["hooks"]["PreToolUse"], [self.OTHER])
+        self.assertEqual(self.gate("uninstall")["removed_hooks_from"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

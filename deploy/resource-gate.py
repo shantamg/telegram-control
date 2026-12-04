@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -835,6 +836,9 @@ gate uninstall
 
 On Linux it also wrote `~/.config/systemd/user/gate.slice` and `gate-background.slice`, which give gated work a low CPU weight. `gate uninstall` leaves them; they do nothing when unused.
 
+In each Codex home it also recorded Codex's approval of the gate's hook in `config.toml`
+(`[hooks.state."<home>/hooks.json:pre_tool_use:<n>:0"]`). `gate uninstall` removes those records again.
+
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
 Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
 """
@@ -870,28 +874,123 @@ def hook_command() -> str:
     return shlex.quote(str(HOOK))
 
 
-def edit_hooks(path: Path, add: bool) -> bool:
-    path = path.resolve()
-    data = json.loads(path.read_text()) if path.is_file() else {}
-    data["hooks"] = data.get("hooks") or {}
-    entries = data["hooks"].get("PreToolUse") or []
-    kept = [e for e in entries if not any("resource-gate" in h.get("command", "") for h in e.get("hooks", []))]
-    if add:
-        kept.append({"matcher": "Bash", "hooks": [{"type": "command", "command": hook_command(), "timeout": 30}]})
-    if kept == entries:
-        return False
-    data["hooks"]["PreToolUse"] = kept
-    if not kept:
-        del data["hooks"]["PreToolUse"]
+def hook_entry() -> dict:
+    return {"matcher": "Bash", "hooks": [{"type": "command", "command": hook_command(), "timeout": 30}]}
+
+
+def is_gate_entry(entry: object) -> bool:
+    return isinstance(entry, dict) and any(
+        isinstance(handler, dict) and "resource-gate" in str(handler.get("command", ""))
+        for handler in entry.get("hooks") or [])
+
+
+def write_config(path: Path, text: str, expected: str | None = None) -> bool:
+    """Copy an existing file once to <file>.before-resource-gate, then replace it atomically, keeping its mode.
+    With `expected`, nothing is written (False) if the file no longer holds that text: its owner changed it."""
     if path.is_file() and not path.with_name(path.name + BACKUP).exists():
         shutil.copy2(path, path.with_name(path.name + BACKUP))
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
     fd, staged = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     with os.fdopen(fd, "w") as stream:
-        stream.write(json.dumps(data, indent=2) + "\n")
+        stream.write(text)
     os.chmod(staged, mode)
+    if expected is not None and (path.read_text() if path.is_file() else "") != expected:
+        os.unlink(staged)
+        return False
     os.replace(staged, path)
     return True
+
+
+def edit_hooks(path: Path, add: bool) -> bool:
+    """Add or remove the gate's Bash entry. An entry already there is replaced in place, so the hooks after it
+    keep their positions, which Codex's trust keys name."""
+    path = path.resolve()
+    data = json.loads(path.read_text()) if path.is_file() else {}
+    data["hooks"] = data.get("hooks") or {}
+    entries = data["hooks"].get("PreToolUse") or []
+    ours = [index for index, entry in enumerate(entries) if is_gate_entry(entry)]
+    kept = [entry for entry in entries if not is_gate_entry(entry)]
+    if add:
+        kept.insert(ours[0] if ours else len(kept), hook_entry())
+    if kept == entries:
+        return False
+    data["hooks"]["PreToolUse"] = kept
+    if not kept:
+        del data["hooks"]["PreToolUse"]
+    return write_config(path, json.dumps(data, indent=2) + "\n")
+
+
+# Codex runs a hooks.json handler only when <home>/config.toml holds a [hooks.state."<key>"] table whose
+# trusted_hash matches the handler. The key is "<hooks.json path>:<event>:<group index>:<handler index>".
+CODEX_EVENT = "pre_tool_use"
+
+
+def codex_hook_hash(event: str, matcher: str | None, handler: dict) -> str:
+    """Codex's trust hash for a hooks.json handler (hook_hash in codex-rs/hooks/src/engine/discovery.rs, as in
+    codex-plugin-trust.py): sha256 of the normalized hook as sorted, compact JSON."""
+    normalized = {"type": "command", "command": handler["command"],
+                  "timeout": handler.get("timeout", 600), "async": handler.get("async", False)}
+    identity = {"event_name": event, "hooks": [normalized]}
+    if matcher is not None:
+        identity["matcher"] = matcher
+    text = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def trust_sections(text: str) -> list[tuple[str, int, int, list[str]]]:
+    """(key, start, end, non-blank lines after the header) for every [hooks.state."<key>"] table."""
+    return [(match.group(1), match.start(), match.end(), [line.strip() for line in match.group(0).splitlines()[1:]
+                                                          if line.strip()])
+            for match in re.finditer(r'^\[hooks\.state\."([^"\\]+)"\]\n(?:(?!\[).*\n?)*', text, re.M)]
+
+
+def edit_codex_trust(home: Path, add: bool) -> bool:
+    """Record (or remove) Codex's approval of the gate's own hook in <home>/config.toml, as Codex's /hooks
+    review would, so a new home runs the gate without a manual approval. Only the gate's exact entry in this
+    home's hooks.json is trusted, at its current position. A record the owner set to `enabled = false` is left
+    alone. Uninstall removes only records shaped as install writes them."""
+    hooks_file = (home / "hooks.json").resolve()
+    if '"' in str(hooks_file) or "\\" in str(hooks_file):
+        return False  # a key that would need TOML escaping; Codex's review screen still offers the approval
+    wanted = hook_entry()
+    trusted = f'trusted_hash = "{codex_hook_hash(CODEX_EVENT, wanted["matcher"], wanted["hooks"][0])}"'
+    prefix = f"{hooks_file}:{CODEX_EVENT}:"
+    key = None
+    if add:
+        try:
+            groups = json.loads(hooks_file.read_text())["hooks"]["PreToolUse"]
+        except (OSError, ValueError, KeyError, TypeError):
+            groups = []
+        if isinstance(groups, list) and wanted in groups:
+            key = f"{prefix}{groups.index(wanted)}:0"
+    config = home / "config.toml"
+    original = config.read_text() if config.is_file() else ""
+    text = original
+    for section_key, start, end, lines in reversed(trust_sections(text)):
+        if section_key == key:
+            if trusted in lines or "enabled = false" in lines:
+                continue
+            # The record of an earlier gate command at this position: it matches no current handler, so it
+            # trusts nothing. TOML allows each table once, so the gate's hash replaces its hash.
+            kept = [line for line in lines if not line.startswith("trusted_hash")]
+            body = text[start:end]
+            text = (text[:start] + "\n".join([f'[hooks.state."{key}"]', trusted, *kept])
+                    + (body[len(body.rstrip("\n")):] or "\n") + text[end:])
+        elif section_key.startswith(prefix) and lines == [trusted]:
+            before, after = text[:start], text[end:]
+            if not after and before.endswith("\n\n"):
+                before = before[:-1]  # the blank line install put before it
+            text = before + after
+    if key and key not in [section[0] for section in trust_sections(text)]:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += ("\n" if text else "") + f'[hooks.state."{key}"]\n{trusted}\n'
+    if text == original:
+        return False
+    if not text and not config.with_name(config.name + BACKUP).exists():
+        config.unlink()  # install created it and nothing else was ever in it
+        return True
+    return write_config(config, text, original)
 
 
 def install(args: argparse.Namespace) -> int:
@@ -911,7 +1010,9 @@ def install(args: argparse.Namespace) -> int:
     slices = install_slices()
     claude, codex = config_dirs()
     changed = [str(d / "settings.json") for d in claude if d.is_dir() and edit_hooks(d / "settings.json", True)]
-    changed += [str(d / "hooks.json") for d in codex if d.is_dir() and edit_hooks(d / "hooks.json", True)]
+    for d in (d for d in codex if d.is_dir()):
+        changed += [str(d / "hooks.json")] if edit_hooks(d / "hooks.json", True) else []
+        changed += [str(d / "config.toml")] if edit_codex_trust(d, True) else []
     print(json.dumps({"installed": str(INSTALLED), "command": str(LINK), "changed": changed, "slices": slices, "undo": str(UNDO)}))
     return 0
 
@@ -920,6 +1021,7 @@ def uninstall(args: argparse.Namespace) -> int:
     claude, codex = config_dirs()
     changed = [str(d / "settings.json") for d in claude if (d / "settings.json").is_file() and edit_hooks(d / "settings.json", False)]
     changed += [str(d / "hooks.json") for d in codex if (d / "hooks.json").is_file() and edit_hooks(d / "hooks.json", False)]
+    changed += [str(d / "config.toml") for d in codex if (d / "config.toml").is_file() and edit_codex_trust(d, False)]
     LINK.unlink(missing_ok=True)
     print(json.dumps({"removed_hooks_from": changed, "kept": [str(INSTALLED), str(UNDO)]}))
     return 0
