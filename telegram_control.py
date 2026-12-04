@@ -30,6 +30,7 @@ import detached_worker
 import discovery
 import helper_paths
 import herdr_telegram
+import mac_bot
 import herdr_photos
 import provider_adapters
 import provider_defaults
@@ -168,10 +169,10 @@ def collect_once(
                 "ignored_unauthorized": authorization_failure,
             }
         )
-        held_for_mac = (
-            authorization_failure is None
-            and config.get("herdr_only_receiver") is True
-            and not update_targets_herdr(store, update)
+        held_for_mac = authorization_failure is None and (
+            (config.get("herdr_only_receiver") is True and not update_targets_herdr(store, update))
+            or (mac_bot.enabled(config)
+                and not mac_bot.admit(update, targets_herdr=update_targets_herdr(store, update)))
         )
         if held_for_mac:
             stored_update = {"update_id": int(update["update_id"]), "held_for_mac": update}

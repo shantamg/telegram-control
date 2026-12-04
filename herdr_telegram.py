@@ -21,6 +21,7 @@ import time
 import detached_worker
 import helper_paths
 import herdr_photos
+import mac_bot
 import owner_alert
 import telegram_bridge as bridge
 import telegram_formatting
@@ -337,6 +338,8 @@ def relay_configuration() -> dict:
 
 
 def relay_call(alias: str, request: dict, timeout: int = 120) -> dict:
+    # A Mac bot delivers only what its own Telegram poll received.
+    mac_bot.refuse_relay()
     if not SSH_ALIAS.fullmatch(alias):
         raise StoreError("Invalid Herdr relay SSH alias.")
     result = subprocess.run(
@@ -501,6 +504,8 @@ def hub_call(request: dict, *, timeout: int = 220) -> dict:
     Every peer-to-hub request goes through here, so new peer actions (such as
     alert-owner) travel both ways without their own transport.
     """
+    # A Mac bot delivers only what its own Telegram poll received.
+    mac_bot.refuse_relay()
     configuration = relay_configuration()
     if configuration.get("hub_mode") == "pull":
         return pull_call(request)
@@ -511,6 +516,9 @@ def hub_call(request: dict, *, timeout: int = 220) -> dict:
 
 
 def hub_configured() -> bool:
+    # A Mac bot's sessions post through this Mac's own receiver, never a hub.
+    if mac_bot.enabled():
+        return False
     configuration = relay_configuration()
     return bool(configuration.get("hub")) or configuration.get("hub_mode") == "pull"
 
@@ -2018,6 +2026,8 @@ def serve_relay(peer: str | None) -> dict | None:
     PEER_RELAY_ACTIONS are served. Otherwise a peer's key called the receiver.
     Returns None for `watch`, which has already streamed its output.
     """
+    # No bot machine may reach a Mac bot's sessions, whatever key it holds.
+    mac_bot.refuse_relay()
     if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
         raise StoreError("The Herdr relay requires its dedicated SSH command.")
     size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT

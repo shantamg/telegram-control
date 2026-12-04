@@ -24,6 +24,7 @@ from typing import Any, Optional
 
 import helper_paths
 import herdr_photos
+import mac_bot
 import voice_responses
 
 
@@ -110,7 +111,7 @@ def read_token() -> str:
             "-a",
             keychain_account(),
             "-s",
-            KEYCHAIN_TOKEN_SERVICE,
+            mac_bot.token_service(KEYCHAIN_TOKEN_SERVICE),
             "-w",
         ],
         capture_output=True,
@@ -145,7 +146,7 @@ def store_token(token: str) -> None:
             "-a",
             keychain_account(),
             "-s",
-            KEYCHAIN_TOKEN_SERVICE,
+            mac_bot.token_service(KEYCHAIN_TOKEN_SERVICE),
             "-w",
             token,
         ],
@@ -800,7 +801,10 @@ def update_authorization_failure(
         sender_id = int(sender.get("id", 0))
     except (TypeError, ValueError):
         return "user"
-    return None if sender_id == owner_user_id else "user"
+    if sender_id != owner_user_id:
+        return "user"
+    # A Mac bot also refuses what the owner's account carried but did not write.
+    return mac_bot.update_refusal(update) if mac_bot.enabled(config) else None
 
 
 def process_update(

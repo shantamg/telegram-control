@@ -22,6 +22,8 @@ discovery and delegation.
 
 The guided installer is for a local Mac. For a server-hosted
 Herdr handoff, see [Linux Herdr setup](docs/getting-started/linux-herdr.md).
+For replies, voice notes and buttons into Mac Herdr sessions, the Mac runs
+its own bot: see [Mac bot](docs/guides/mac-bot.md).
 
 ## What you need
 
@@ -268,6 +270,7 @@ policy. In particular:
 | Area | Main files |
 | --- | --- |
 | Pairing and Telegram transport | `SETUP.command`, `telegram_bridge.py` |
+| Mac bot: a Mac-only receiver for Mac Herdr sessions ([guide](docs/guides/mac-bot.md)) | `mac_bot.py`, `deploy/local.telegram-control-mac-bot.plist` |
 | CLI, supervisor, and durable workers | `telegram_control.py` |
 | Per-update commands and confirmations | `on_message.py` |
 | SQLite schema, queues, routes, and lifecycle | `durable_store.py` |
