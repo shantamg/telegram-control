@@ -1,5 +1,7 @@
 """Hub cutover: record topic icons, delete every topic in one explicit step, reuse the icons."""
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
 import tempfile

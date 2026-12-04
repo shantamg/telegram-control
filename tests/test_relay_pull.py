@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import helper_paths
 import herdr_telegram as handoff
 import owner_alert
 import relay_poll
@@ -39,7 +40,12 @@ class PullRelayCase(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.config = self.root / "config" / "telegram-bridge"
+        # Where a peer process run with HOME and XDG_CONFIG_HOME under self.root
+        # looks for its spool: helper_paths follows XDG only on Linux.
+        if helper_paths.IS_LINUX:
+            self.config = self.root / "config" / "telegram-bridge"
+        else:
+            self.config = self.root / "Library" / "Application Support" / "telegram-bridge"
         self.config.mkdir(parents=True)
         for target, value in (
             (handoff.helper_paths, self.config), (handoff.bridge, self.config),
@@ -58,6 +64,7 @@ class PullRelayCase(unittest.TestCase):
         """A real peer relay process on this spool, as the forced SSH command runs it."""
         environment = {
             **os.environ,
+            "HOME": str(self.root),
             "SSH_ORIGINAL_COMMAND": "telegram-control",
             "XDG_CONFIG_HOME": str(self.root / "config"),
             "XDG_DATA_HOME": str(self.root / "data"),
