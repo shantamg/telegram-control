@@ -13,6 +13,7 @@ gate install | gate uninstall   wire or unwire the hooks and the `gate` command 
 from __future__ import annotations
 
 import argparse
+import builtins
 import collections
 import fcntl
 import json
@@ -23,6 +24,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -291,6 +293,105 @@ def describe(snap: dict) -> str:
             f"disk {snap['disk_used_pct']:.0f}% used")
 
 
+# ---------------------------------------------------------------- command summaries
+
+# A command is stored and shown only as a summary built from fixed word lists, never with an argument's value.
+# PROGRAMS through summarize are a byte-identical copy of deploy/runaway-watch.py's block, so both describe a
+# command alike while each installs as one file; change both together (tests/test_resource_gate.py compares their
+# source and output when both are in the checkout).
+PROGRAMS = frozenset((
+    "npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "node", "deno", "tsx", "ts-node",
+    "python", "python3", "pip", "pip3", "uv", "uvx", "poetry", "pipx", "pytest", "ruby", "perl", "bundle", "rake",
+    "playwright", "jest", "vitest", "mocha", "tsc", "eslint", "prettier", "biome", "vite", "webpack", "esbuild",
+    "next", "turbo", "nx", "cargo", "rustc", "go", "make", "cmake", "ninja", "gcc", "g++", "cc", "clang", "java",
+    "gradle", "mvn", "dotnet", "swift", "xcodebuild", "git", "docker", "podman", "bash", "sh", "zsh", "dash", "fish",
+    "env", "nice", "timeout", "nohup", "xargs", "sudo", "gate", "herdr", "claude", "codex", "sleep", "blender",
+    "ffmpeg", "rg", "grep", "find", "tar", "rsync", "curl", "wget", "ssh", "psql", "postgres", "redis-server",
+))
+VERBS = frozenset((
+    "run", "run-script", "test", "build", "install", "i", "ci", "add", "remove", "update", "upgrade", "sync", "check",
+    "lint", "exec", "x", "dlx", "start", "dev", "serve", "watch", "format", "fmt", "typecheck", "compile", "bench",
+    "clippy", "vet", "generate", "preview", "deploy", "clean", "job", "status", "compose", "up", "down", "pull",
+    "push", "fetch", "clone", "render", "train",
+))
+SHELL_SPACE = re.compile(r"[ \t\n]+")  # only these split a one-string command; nothing else is parsed
+
+
+def summarize(argv, comm: str = "") -> str:
+    """`program [verb] (+N args)` built only from the fixed lists above, so no argument, path, option or other free
+    text can ever appear: the program is argv[0]'s last path part if it is in PROGRAMS, else "other"; the next
+    argument is shown if it is in VERBS; the rest are only counted. argv[0] is split at spaces, tabs and newlines
+    first, so a one-string command or a process title counts its words. Without a command line, `[comm]` if comm
+    is in PROGRAMS, else `[other]`."""
+    words = [word for word in SHELL_SPACE.split(argv[0]) if word] + list(argv[1:]) if argv else []
+    if not words:
+        return f"[{comm if comm in PROGRAMS else 'other'}]"
+    program = words[0].rpartition("/")[2]
+    shown = [program if program in PROGRAMS else "other"]
+    if len(words) > 1 and words[1] in VERBS:
+        shown.append(words[1])
+    hidden = len(words) - len(shown)
+    return " ".join(shown) + (f" (+{hidden} arg{'s' if hidden != 1 else ''})" if hidden else "")
+
+
+CMDLINE_MAX_BYTES = 4096  # of a command line; the rest is never read
+PROC = Path("/proc")
+
+
+def command_summary(command: list[str]) -> str:
+    """A gated run's command as stored and shown (see summarize); of a one-string command only its first 4 KB."""
+    return summarize([command[0][:CMDLINE_MAX_BYTES]] if len(command) == 1 else command)
+
+
+# What summarize writes: `[name]`, or `program [verb] [(+N args)]` with "1 arg" singular.
+SUMMARY_SHAPE = re.compile(r"\[(?P<comm>[^\]]*)\]"
+                           r"|(?P<program>\S+)(?: (?P<verb>\S+))?(?: \(\+(?:1 arg|(?!1 )[1-9][0-9]* args)\))?")
+
+
+def listed(summary: object) -> bool:
+    """Whether a stored summary is made only of listed words and a count, as summarize writes one."""
+    match = SUMMARY_SHAPE.fullmatch(summary) if isinstance(summary, str) else None
+    if not match:
+        return False
+    names = PROGRAMS | {"other"}
+    if match["comm"] is not None:
+        return match["comm"] in names
+    return match["program"] in names and match["verb"] in (None, *VERBS)
+
+
+def summary_of(record: dict) -> str:
+    """A lease's, wait marker's or memory.jsonl line's summary. One written by an older gate holds its command
+    (pattern-redacted at most), or a summary from builds a0c270e..e99b73d that could name a script or an option;
+    those are summarized again from the stored command here, or shown as "other", and never shown as they were."""
+    summary, command = record.get("summary"), record.get("command")
+    if listed(summary):
+        return summary
+    return command_summary([str(command)]) if command else "other"
+
+
+def proc_argv(pid: int) -> list[str] | None:
+    """A process's argv from the first 4 KB of /proc/<pid>/cmdline; None when it cannot be read (gone, macOS)."""
+    try:
+        with (PROC / str(pid) / "cmdline").open("rb") as stream:
+            raw = stream.read(CMDLINE_MAX_BYTES)
+    except OSError:
+        return None
+    return [part for part in raw.decode("utf-8", "replace").split("\0") if part]
+
+
+def process_summary(pid: int, comm: str = "") -> str:
+    """Another process's command as a summary (see summarize): its argv from the first 4 KB of /proc/<pid>/cmdline
+    on Linux, else (macOS, or /proc unreadable) `[comm]` from the `comm` given, ps's `ucomm`: the kernel's short
+    process name, which a process title cannot change."""
+    argv = proc_argv(pid) if LINUX else None
+    if argv is not None:
+        try:
+            comm = (PROC / str(pid) / "comm").read_text().strip()
+        except OSError:
+            pass
+    return summarize(argv or [], comm)
+
+
 # ---------------------------------------------------------------- leases
 
 def alive(pid: int) -> bool:
@@ -304,43 +405,56 @@ def alive(pid: int) -> bool:
 
 
 def leases() -> list[dict]:
-    """Live leases. A lease whose process died is reclaimed here."""
+    """Live leases, each with its command summary (see summary_of) and never a command. A lease whose process
+    died is reclaimed here."""
     found = []
     for path in sorted(STATE.glob("*.json")):
         try:
             lease = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
+        if not (isinstance(lease, dict) and type(lease.get("pid")) is int):
+            continue
         if alive(lease["pid"]):
-            found.append(lease)
+            found.append({**{key: value for key, value in lease.items() if key not in ("command", "command_file")},
+                          "terminal": terminal_id(lease.get("terminal")), "summary": summary_of(lease)})
             continue
         try:
             if json.loads(path.read_text())["pid"] == lease["pid"]:
                 path.unlink()
                 log_lost_gate(lease)
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
+    sweep_command_files()
     return found
 
 
+def private_dir(path: Path) -> None:
+    """Create a state directory (and STATE above it) readable only by this account; an existing one is kept as is."""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 def write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(path.parent)
     fd, staged = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     with os.fdopen(fd, "w") as stream:
         json.dump(data, stream)
     os.replace(staged, path)
 
 
-def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:
+def lease_record(pool: str, name: str, summary: str, slot: int | None = None) -> dict:
+    """A lease or wait marker. `command` repeats the summary for an older gate, which reads lease["command"]
+    (a rollback must not crash on these files); it is never the command itself."""
     return {
-        "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
-        "name": name, "command": command[:200], "cwd": os.getcwd(), "started": time.time(),
+        "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": terminal_id(os.environ.get("HC_TERMINAL_ID")),
+        "name": name, "summary": summary, "command": summary, "cwd": os.getcwd(), "started": time.time(),
     }
 
 
 def take_slot(pool: str, slots: int, record: dict) -> int | None:
     """Hold one of the pool's slot locks. The kernel releases it when this process dies."""
-    STATE.mkdir(parents=True, exist_ok=True)
+    private_dir(STATE)
     for slot in range(1, slots + 1):
         fd = os.open(STATE / f"{pool}-{slot}.lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -442,7 +556,7 @@ def holder_lines(held: list[dict], cfg: dict) -> list[str]:
         flag = "LONG" if is_long(lease, cfg) else ""
         size = used[lease["pid"]]
         mem = f" {fmt_size(size) if size is not None else '':>6}" if shown else ""
-        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}{mem}  {lease['command'][:70]}")
+        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}{mem}  {lease['summary'][:70]}")
     return lines
 
 
@@ -454,28 +568,34 @@ def long_note(held: list[dict], cfg: dict) -> str | None:
 
 
 def busiest() -> list[str]:
-    """Top CPU users, with their Herdr terminal or systemd unit when this account can see it."""
+    """Top CPU users as command summaries, with their Herdr terminal or systemd unit when this account can see it."""
     try:
-        out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,args="], text=True, timeout=3)
+        # ucomm, not comm: on macOS comm is the process title, which can carry the arguments.
+        out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,ucomm="], text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []
     for line in out.splitlines():
         parts = line.split(None, 2)
-        if len(parts) == 3 and float(parts[1]) >= 30 and int(parts[0]) != os.getpid():
-            rows.append((float(parts[1]), int(parts[0]), parts[2]))
+        try:
+            pid, cpu = int(parts[0]), float(parts[1].replace(",", "."))
+        except (IndexError, ValueError):
+            continue
+        if cpu >= 30 and pid != os.getpid():
+            rows.append((cpu, pid, parts[2].strip() if len(parts) == 3 else ""))
     lines = []
-    for cpu, pid, args in sorted(rows, reverse=True)[:5]:
+    for cpu, pid, comm in sorted(rows, reverse=True)[:5]:
         owner = ""
         if LINUX:
             try:
-                env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-                terminal = next((item[15:].decode() for item in env if item.startswith(b"HC_TERMINAL_ID=")), "")
-                unit = Path(f"/proc/{pid}/cgroup").read_text().strip().rsplit("/", 1)[-1]
+                env = (PROC / str(pid) / "environ").read_bytes().split(b"\0")
+                terminal = terminal_id(next((item[15:].decode("utf-8", "replace") for item in env
+                                             if item.startswith(b"HC_TERMINAL_ID=")), ""))
+                unit = (PROC / str(pid) / "cgroup").read_text().strip().rsplit("/", 1)[-1]
                 owner = f"terminal {terminal}" if terminal else unit
             except OSError:
                 owner = "another account"
-        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {args[:70]}")
+        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {process_summary(pid, comm)[:70]}")
     return lines
 
 
@@ -484,7 +604,8 @@ WAIT_LONGER = "To keep waiting, run the same gate command again with a longer --
 
 
 def refusal(pool: str, reasons: list[str], command: str, cfg: dict, first: str | None = None) -> str:
-    """`first`: option 1 in words, for a request that came from a gate command (it is not rebuilt)."""
+    """`first`: option 1 in words, for a request that came from a gate command (it is not rebuilt). `command` is
+    shown only in the hook's option 1, to the agent that typed it."""
     snap = snapshot()
     held = [lease for lease in leases() if lease["pid"] != os.getpid()]
     quoted = shlex.quote(command) if command else "'<command>'"
@@ -786,17 +907,132 @@ def command_argv(command: list[str]) -> list[str]:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.command_file:
+        path = job_command_file(args.command_file)
+        if path is None:
+            sys.exit("gate run: --command-file takes only a command file that gate job wrote")
+        # TERM, HUP or QUIT while it waits must still reach the finally below; once the command runs TERM and HUP
+        # are forwarded. A signal this process inherited as ignored (nohup) stays ignored.
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                signal.signal(signum, exit_on_signal)
+        try:
+            hold(path)
+            return gated_run(args, job_command(path), path)
+        finally:
+            try:
+                path.unlink(missing_ok=True)  # an exec (waiter re-exec after an update) skips this and keeps it
+            except OSError:
+                pass
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("gate run: give a command")
+    return gated_run(args, command, None)
+
+
+def exit_on_signal(number: int, _frame) -> None:
+    raise SystemExit(128 + number)
+
+
+JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}")
+COMMAND_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}\.[A-Za-z0-9_]+\.cmd")  # <job name>.<random>.cmd
+
+
+def job_command_file(text: object) -> Path | None:
+    """`text` resolved, if it names a command file as gate job writes one: a regular file (not a symlink)
+    STATE/jobs/<name>.<random>.cmd. Nothing else is read or ever deleted as one."""
+    if not isinstance(text, str) or not text:
+        return None
+    path = Path(text)
+    try:
+        if not COMMAND_FILE.fullmatch(path.name) or not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        resolved = path.resolve()
+        return resolved if resolved.parent == (STATE / "jobs").resolve() else None
+    except (OSError, RuntimeError):
+        return None
+
+
+COMMAND_FILE_GRACE = 60  # seconds a command file may wait, unheld, for its inner run to start
+
+
+def hold(path: Path) -> None:
+    """Hold the command file's flock for the rest of this process's life (the descriptor is never closed and is
+    not inherited by the command), so a sweep knows its run is alive."""
+    try:
+        fcntl.flock(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), fcntl.LOCK_EX)
+    except OSError:
+        pass  # job_command then reports the missing file
+
+
+def sweep_command_files() -> None:
+    """Remove the job command files no run holds (see hold) that are older than COMMAND_FILE_GRACE: their run
+    died, however it died (killed outright, with the gate off, before it wrote a lease, or after an exec to a
+    gate that does not hold them), or never started."""
+    try:
+        candidates = list((STATE / "jobs").glob("*.cmd"))
+    except OSError:
+        return
+    for candidate in candidates:
+        path = job_command_file(str(candidate))
+        if path is None:
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            if time.time() - os.fstat(fd).st_mtime >= COMMAND_FILE_GRACE:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                path.unlink()
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def job_command(path: Path) -> list[str]:
+    """The command `gate job` wrote for its inner run (see job)."""
+    try:
+        command = json.loads(path.read_text())
+    except (OSError, ValueError):
+        command = None
+    if not (isinstance(command, list) and command and all(isinstance(arg, str) for arg in command)):
+        sys.exit(f"gate run: no command in {path}; start the job again with gate job")
+    return command
+
+
+def run_directly(argv: list[str], private: bool) -> int:
+    """Run argv without the gate. A job's command stays a child instead of replacing this process, whose argv
+    journald records with the unit's output, and so that the job's command file is removed after it."""
+    try:
+        if not private:
+            os.execvp(argv[0], argv)
+        return shell_code(run_forwarded(argv, []))
+    except OSError as error:
+        return not_started(error)
+
+
+def not_started(error: OSError) -> int:
+    """A command whose program could not be started exits as in a shell: 127 when it is missing, else 126. The
+    message names no path."""
+    missing = isinstance(error, (FileNotFoundError, NotADirectoryError))
+    print("gate: program not found" if missing else "gate: program cannot be run", file=sys.stderr)
+    return 127 if missing else 126
+
+
+def gated_run(args: argparse.Namespace, command: list[str], command_file: Path | None) -> int:
+    """`command_file` is a job's (see job); the lease records its path, never its command."""
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
+    private = command_file is not None
     if OFF.exists() or held_by_ancestor():
-        os.execvp(argv[0], argv)
+        return run_directly(argv, private)
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = {**lease_record(pool, name, text), "mem_request": args.mem, "caller": os.getppid()}
+    record = {**lease_record(pool, name, command_summary(command)), "mem_request": args.mem, "caller": os.getppid(),
+              "command_file": str(command_file) if command_file else None}
     impossible = never_fits(cfg, pool, args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
@@ -810,14 +1046,14 @@ def run(args: argparse.Namespace) -> int:
         pass
     fd, reasons = admit(pool, record, cfg)
     if fd is None and not args.wait:
-        print(refusal(pool, reasons, text, cfg, QUEUE_AGAIN), file=sys.stderr)
+        print(refusal(pool, reasons, "", cfg, QUEUE_AGAIN), file=sys.stderr)
         return REFUSED
     if fd is None:
         fd = wait_for(pool, record, cfg, reasons, args.max_wait)
         if fd is None:
             return REFUSED
         if fd == TURNED_OFF:
-            os.execvp(argv[0], argv)
+            return run_directly(argv, private)
     marker.unlink(missing_ok=True)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
     sidecar = STATE / "scopes" / f"{record['pid']}.json"
@@ -826,18 +1062,24 @@ def run(args: argparse.Namespace) -> int:
     except OSError:
         pass
     try:
-        launch, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar, cfg["mem"]["swap_max"])
+        launch, limit = low_priority(argv, pool, run_limit(cfg, pool, args.mem), sidecar, cfg["mem"]["swap_max"],
+                                     description("run"))
         if limit:
             print(f"gate: memory limit {fmt_size(limit)} applied.", file=sys.stderr)
         started = time.time()
         received: list[dict] = []
-        code = shell_code(run_forwarded(launch, received, setup=(lambda: None) if LINUX else lambda: os.nice(10),
-                                        env=env))
+        try:
+            code = shell_code(run_forwarded(launch, received, setup=(lambda: None) if LINUX else lambda: os.nice(10),
+                                            env=env))
+        except OSError as error:
+            code = not_started(error)
         if launch is argv:
             return code
-        return finish_run(record, text, sidecar, code, started, limit, received, os.getppid() != record["caller"])
+        return finish_run(record, sidecar, code, started, limit, received, os.getppid() != record["caller"])
     finally:
         release(pool, record["pid"])
+        if fd >= 0:
+            os.close(fd)  # frees the slot's flock now, not at exit
 
 
 def release(pool: str, pid: int) -> None:
@@ -902,7 +1144,7 @@ def forward_with_senders(child: subprocess.Popen, received: list[dict], on_signa
             try:
                 entry = sender(info)
             except Exception as exc:
-                entry = {"signal": signal.Signals(info.si_signo).name, "sender_error": f"{type(exc).__name__}: {exc}"}
+                entry = {"signal": signal.Signals(info.si_signo).name, "sender_error": error_of(exc)}
             error = forward(child, info.si_signo)
             try:
                 received.append({**entry, "forward_error": error} if error else entry)
@@ -911,26 +1153,32 @@ def forward_with_senders(child: subprocess.Popen, received: list[dict], on_signa
                 pass
 
 
-def forward(child: subprocess.Popen, signum: int) -> str | None:
-    """Send signum on to the child. A failure (a child of another uid, such as sudo) is reported and returned,
-    never raised, so later signals are still forwarded."""
+def forward(child: subprocess.Popen, signum: int) -> dict | None:
+    """Send signum on to the child. A failure (a child of another uid, such as sudo) is reported and returned
+    (see error_of), never raised, so later signals are still forwarded."""
     try:
         child.send_signal(signum)
         return None
     except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
+        error = error_of(exc)
     try:
-        print(f"gate: could not pass {signal.Signals(signum).name} on to pid {child.pid}: {error}", file=sys.stderr)
+        errno = f" (errno {error['errno']})" if error["errno"] is not None else ""
+        print(f"gate: could not pass {signal.Signals(signum).name} on to pid {child.pid}: {error['type']}{errno}",
+              file=sys.stderr)
     except Exception:
         pass
     return error
 
 
 def sender(info) -> dict:
+    """Who sent a signal. Its comm is settable by the process itself, so it is kept only if in PROGRAMS, else
+    "other"."""
     try:
-        comm = Path(f"/proc/{info.si_pid}/comm").read_bytes().decode(errors="replace").strip()
+        comm = (PROC / str(info.si_pid) / "comm").read_bytes().decode(errors="replace").strip()
     except OSError:
         comm = None
+    else:
+        comm = comm if comm in PROGRAMS else "other"
     return {"signal": signal.Signals(info.si_signo).name, "pid": info.si_pid, "uid": info.si_uid,
             "si_code": info.si_code, "comm": comm}
 
@@ -940,10 +1188,28 @@ def shell_code(code: int) -> int:
     return 128 - code if code < 0 else code
 
 
-def scope_prefix(pool: str, limit: int | None, extras: list[str] = ()) -> list[str]:
+TERMINAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,63}")  # an HC terminal id
+
+
+def terminal_id(value: object) -> str:
+    """An HC terminal id as stored, shown and passed on: "" for none, "?" for one not shaped like TERMINAL."""
+    if not value:
+        return ""
+    return value if isinstance(value, str) and TERMINAL.fullmatch(value) else "?"
+
+
+def description(kind: str) -> str:
+    """systemd's description of a run's scope or a job's unit, which the user manager logs to the journal and
+    syslog: `gate run <terminal>`, the terminal only if shaped like an HC terminal id. The name is free text."""
+    terminal = os.environ.get("HC_TERMINAL_ID", "")
+    return f"gate {kind} {terminal}" if TERMINAL.fullmatch(terminal) else f"gate {kind}"
+
+
+def scope_prefix(pool: str, limit: int | None, extras: list[str] = (), description: str = "gate run") -> list[str]:
     """systemd-run arguments for a run's scope: jobs in gate-background.slice, the rest in gate.slice.
-    `extras` are further properties of a limited scope (OOMPolicy, MemorySwapMax)."""
-    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+    `extras` are further properties of a limited scope (OOMPolicy, MemorySwapMax). The description is set because
+    systemd's default is the command line, which the user manager logs to the journal and syslog."""
+    scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--description={description}",
              f"--slice={'gate-background.slice' if pool == 'job' else 'gate.slice'}"]
     if limit:
         scope += ["-p", f"MemoryMax={limit}", "-p", f"MemoryHigh={limit * 7 // 8}"]
@@ -957,13 +1223,14 @@ def extra_sets(extras: list[str]) -> list[list[str]]:
     return [list(kept) for kept in dict.fromkeys(tuple(kept) for kept in sets)]
 
 
-def working_scope(pool: str, limit: int | None, swap: int | None) -> tuple[list[str] | None, int | None]:
+def working_scope(pool: str, limit: int | None, swap: int | None,
+                  description: str) -> tuple[list[str] | None, int | None]:
     """The first scope systemd accepts, dropping refused extras before the limit, and the limit it carries."""
     # systemd before 253 has no OOMPolicy for scopes; the kernel still enforces MemoryMax without it.
     extras = ["OOMPolicy=stop", *([f"MemorySwapMax={swap}"] if swap is not None else [])]
     tries = [*((limit, kept) for kept in extra_sets(extras)), (None, [])] if limit else [(None, [])]
     for applied, kept in tries:
-        scope = scope_prefix(pool, applied, kept)
+        scope = scope_prefix(pool, applied, kept, description)
         if scope_works(scope):
             return scope, applied
     return None, None
@@ -980,14 +1247,14 @@ def scope_works(scope: list[str]) -> bool:
 
 
 def low_priority(argv: list[str], pool: str, limit: int | None, sidecar: Path,
-                 swap: int | None = None) -> tuple[list[str], int | None]:
+                 swap: int | None = None, description: str = "gate run") -> tuple[list[str], int | None]:
     """On Linux, run argv in a transient scope (low CPU weight, optional memory limit) when the user manager
     allows it, under the gate's `inscope` wrapper, which records the scope's memory numbers in `sidecar`.
     Returns the argv to start and the memory limit actually applied."""
     if not LINUX:
         return argv, None
     launcher = shutil.which("systemd-run") and (SLICE_DIR / "gate.slice").is_file()
-    scope, applied = working_scope(pool, limit, swap) if launcher else (None, None)
+    scope, applied = working_scope(pool, limit, swap, description) if launcher else (None, None)
     if limit and not applied:
         print(f"gate: could not apply the {fmt_size(limit)} memory limit on {HOST}; running without it.", file=sys.stderr)
     if scope is None:
@@ -1018,7 +1285,6 @@ def install_slices() -> list[str]:
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 OOM_SCORE_ADJ = Path("/proc/self/oom_score_adj")
 PROC_SELF_CGROUP = Path("/proc/self/cgroup")
-PROC = Path("/proc")
 MEM_LOG_MAX = 4 * 2**20
 
 
@@ -1030,7 +1296,7 @@ def run_limit(cfg: dict, pool: str, requested: int | None) -> int | None:
 
 
 def own_cgroup() -> Path | None:
-    """This process's cgroup v2 directory, when it has the memory controller."""
+    """This process's cgroup v2 directory (the 0:: line), whether or not it has the memory controller."""
     try:
         lines = PROC_SELF_CGROUP.read_text().splitlines()
     except OSError:
@@ -1038,7 +1304,7 @@ def own_cgroup() -> Path | None:
     for line in lines:
         if line.startswith("0::"):
             path = CGROUP_ROOT / line[3:].strip().lstrip("/")
-            return path if (path / "memory.current").is_file() else None
+            return path if path.is_dir() else None
     return None
 
 
@@ -1049,28 +1315,13 @@ def cgroup_value(cgroup: Path, name: str) -> int | None:
         return None
 
 
-def oom_kills(cgroup: Path) -> int:
+def oom_kills(cgroup: Path) -> int | None:
+    """The scope's OOM kill count; None without the memory controller or with an unreadable memory.events."""
     try:
         lines = (cgroup / "memory.events").read_text().splitlines()
-    except OSError:
-        return 0
-    counts = dict(line.split(None, 1) for line in lines if " " in line)
-    return int(counts.get("oom_kill", 0))
-
-
-SECRET_WORD = r"(?:token|secret|key|passw(?:or)?d|auth|credential|cookie|session)"
-SECRETS = tuple((re.compile(pattern, re.IGNORECASE), shown) for pattern, shown in (
-    (r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@", r"\1***@"),
-    (r"(\bbearer\s+)\S+", r"\1***"),
-    (rf"((?<!\S)--?[\w-]*{SECRET_WORD}[\w-]*\s+)(?!-)\S+", r"\1***"),
-    (rf"({SECRET_WORD}[\w-]*=)\S+", r"\1***")))
-
-
-def redact(text: str) -> str:
-    """Hide the value of a secret-named option or variable, a Bearer token and a URL's password."""
-    for pattern, shown in SECRETS:
-        text = pattern.sub(shown, text)
-    return text
+        return int(dict(line.split(None, 1) for line in lines if " " in line).get("oom_kill", 0))
+    except (OSError, ValueError):
+        return None
 
 
 def gate_scope(cgroup: object) -> bool:
@@ -1083,32 +1334,44 @@ def gate_scope(cgroup: object) -> bool:
     return path.parent.name in SLICES and path.name.startswith("run-") and path.name.endswith(".scope")
 
 
-def scope_processes(cgroup: object) -> list[int]:
-    """The pids in a run's gate scope; none for any other cgroup or when cgroup.procs cannot be read."""
+SCOPE_DIRS_MAX = 64
+
+
+def scope_processes(cgroup: object) -> list[int] | None:
+    """The pids in a run's gate scope and in the cgroups below it, since cgroup.procs is not recursive (at most
+    SCOPE_DIRS_MAX directories are read). Any other cgroup, a scope that is gone and a garbled file give none.
+    None when a cgroup.procs could not be read for another reason, which may pass."""
     if not gate_scope(cgroup):
         return []
+    pids, dirs = [], collections.deque([Path(cgroup)])
+    seen = 0
     try:
-        return [int(pid) for pid in (Path(cgroup) / "cgroup.procs").read_text().split()]
-    except (OSError, TypeError, ValueError):
+        while dirs and seen < SCOPE_DIRS_MAX:
+            directory = dirs.popleft()
+            seen += 1
+            try:
+                pids += [int(pid) for pid in (directory / "cgroup.procs").read_text().split()]
+                with os.scandir(directory) as entries:
+                    dirs.extend(Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False))
+            except (FileNotFoundError, NotADirectoryError):
+                if seen == 1:
+                    return []
+    except ValueError:
         return []
+    except OSError:
+        return None
+    return pids
 
 
-def left_running(cgroup: Path) -> dict | None:
-    """The processes still in this wrapper's scope after its command exited (its children outlive it there):
-    how many, the first five pids and the command lines of those that have one (values that look secret hidden,
-    cut at 100 characters). None when there are none or cgroup.procs cannot be read. They are only named,
+def left_running(cgroup: object) -> dict | None:
+    """The processes in this run's scope at the moment its command exited (they outlive it there; some may be
+    exiting themselves): how many, the first five pids and summaries of the command lines of those that have one
+    (see proc_argv and summarize). None when there are none or the scope cannot be read. They are only named,
     never waited for or signalled."""
-    pids = [pid for pid in scope_processes(cgroup) if pid != os.getpid()]
+    pids = [pid for pid in scope_processes(cgroup) or () if pid != os.getpid()]
     if not pids:
         return None
-    commands = []
-    for pid in pids[:5]:
-        try:
-            argv = (PROC / str(pid) / "cmdline").read_bytes().rstrip(b"\0")
-        except OSError:
-            continue
-        if argv:
-            commands.append(redact(argv.replace(b"\0", b" ").decode(errors="replace"))[:100])
+    commands = [summarize(argv, "") for argv in map(proc_argv, pids[:5]) if argv]
     return {"count": len(pids), "pids": pids[:5], "commands": commands[:3]}
 
 
@@ -1155,9 +1418,11 @@ def inscope(args: argparse.Namespace) -> int:
     try:
         code = shell_code(run_forwarded(command, received, save, raise_oom_score))
     except OSError as exc:
-        print(f"gate: {exc}", file=sys.stderr)
-        code = 126 if isinstance(exc, PermissionError) else 127
-    left = left_running(cgroup) if cgroup else None
+        code = not_started(exc)
+    try:
+        left = left_running(cgroup) if cgroup else None
+    except Exception:
+        left = None
     # memory.peak needs Linux 5.19; on older kernels no peak is recorded.
     save(peak_bytes=cgroup_value(cgroup, "memory.peak") if cgroup else None,
          oom_kill=oom_kills(cgroup) if cgroup else None, **({"scope_left_running": left} if left else {}))
@@ -1169,19 +1434,21 @@ def lease_memory(lease: dict) -> int | None:
     if not LINUX:
         return None
     try:
-        cgroup = json.loads((STATE / "scopes" / f"{lease['pid']}.json").read_text()).get("cgroup")
-    except (OSError, ValueError):
+        found = json.loads((STATE / "scopes" / f"{lease['pid']}.json").read_text())
+    except (OSError, ValueError, RecursionError):  # JSON nested past the parser's depth raises RecursionError
         return None
-    return cgroup_value(Path(cgroup), "memory.current") if cgroup else None
+    cgroup = found.get("cgroup") if isinstance(found, dict) else None
+    return cgroup_value(Path(cgroup), "memory.current") if isinstance(cgroup, str) and cgroup else None
 
 
-def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float, limit: int | None,
+def finish_run(record: dict, sidecar: Path, code: int, started: float, limit: int | None,
                signal_from: list[dict] = (), caller_gone: bool = False) -> int:
     """Log one record for a run that used the scope wrapper, also when the wrapper died before writing its
-    numbers, and say when a process in the scope was killed for memory. Returns the run's own exit code."""
+    numbers, and say when a process in the scope was killed for memory or was left running. Returns the run's
+    own exit code, whatever fails after it is known."""
     try:
         result = json.loads(sidecar.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # JSON nested past the parser's depth raises RecursionError
         result = None
     try:
         sidecar.unlink(missing_ok=True)
@@ -1191,60 +1458,111 @@ def finish_run(record: dict, text: str, sidecar: Path, code: int, started: float
         result, lost = {}, "never_started"
     else:
         lost = None if "peak_bytes" in result else "killed"
-    entry = {**run_record(record, result, signal_from), "duration_s": round(time.time() - started, 1),
-             "exit": code, "limit_bytes": limit, **({"wrapper_lost": lost} if lost else {}),
-             **({"caller_gone": True} if caller_gone else {})}
+    if lost == "killed":
+        # The wrapper died without looking at its scope, and the command may still run there.
+        try:
+            left = left_running(result.get("cgroup"))
+        except Exception:
+            left = None
+        if left:
+            result["scope_left_running"] = left
     try:
+        entry = {**run_record(record, result, signal_from), "duration_s": round(time.time() - started, 1),
+                 "exit": code, "limit_bytes": limit, **({"wrapper_lost": lost} if lost else {}),
+                 **({"caller_gone": True} if caller_gone else {})}
         log_peak(entry)
-    except OSError:
-        pass
-    if result.get("oom_kill"):
+    except Exception:
+        return code
+    if entry["oom_kill"]:
         peak = entry["peak_bytes"]
         numbers = [*([f"peak {fmt_size(peak)}"] if peak is not None else []),
                    *([f"limit {fmt_size(limit)}"] if limit else [])]
-        shown = text.splitlines()[0] + (" ..." if "\n" in text else "")
         detail = f" ({', '.join(numbers)})" if numbers else ""
         try:
-            print(f"gate: a process in {shown} was killed for memory{detail}.", file=sys.stderr)
+            print(f"gate: a process in {record['summary']} was killed for memory{detail}.", file=sys.stderr)
         except Exception:
             pass
     left = entry.get("scope_left_running")
-    if left:
-        note_leftover(record, result.get("cgroup"))
-        more = left["count"] - len(left["pids"])
-        pids = ", ".join(map(str, left["pids"])) + (f" and {more} more" if more > 0 else "")
-        try:
-            print(f"gate: {left['count']} process(es) from this run are still running in its scope after the "
-                  f"command exited: {pids}; they are not stopped.", file=sys.stderr)
-        except Exception:
-            pass
+    try:
+        if left:
+            note_leftover(record, result.get("cgroup"))
+            more = left["count"] - len(left["pids"])
+            pids = ", ".join(map(str, left["pids"])) + (f" and {more} more" if more > 0 else "")
+            moment = "its wrapper was killed" if lost else "the command exited"
+            print(f"gate: {left['count']} process(es) from this run were still running in its scope at the moment "
+                  f"{moment} (some may have been exiting): {pids}; they are not stopped.", file=sys.stderr)
+    except Exception:
+        pass
     return code
 
 
+SIGNAL_NAMES = frozenset(member.name for member in signal.Signals)
+ERROR_NAMES = frozenset(name for name, value in vars(builtins).items()
+                        if isinstance(value, type) and issubclass(value, BaseException))
+
+
+def stored_error(value: object) -> dict | None:
+    """An error as stored: a builtin exception's type name (else "other") and its errno, never its message."""
+    if not isinstance(value, dict):
+        return None
+    name, errno = value.get("type"), value.get("errno")
+    return {"type": name if isinstance(name, str) and name in ERROR_NAMES else "other",
+            "errno": errno if type(errno) is int else None}
+
+
+def error_of(exc: BaseException) -> dict:
+    return stored_error({"type": type(exc).__name__, "errno": getattr(exc, "errno", None)})
+
+
+def stored_sender(sent: object, layer: str) -> dict | None:
+    """A signal sender as stored, rebuilt from fixed keys: a known signal name (else "?"), int ids, a comm in
+    PROGRAMS (else "other") and errors per stored_error. Any other key is dropped."""
+    if not isinstance(sent, dict):
+        return None
+    name, comm = sent.get("signal"), sent.get("comm")
+    entry = {"layer": layer, "signal": name if isinstance(name, str) and name in SIGNAL_NAMES else "?"}
+    entry.update({key: sent[key] if type(sent[key]) is int else None
+                  for key in ("pid", "uid", "si_code") if key in sent})
+    if "comm" in sent:
+        entry["comm"] = None if comm is None else comm if isinstance(comm, str) and comm in PROGRAMS else "other"
+    entry.update({key: stored_error(sent[key]) for key in ("sender_error", "forward_error") if key in sent})
+    return entry
+
+
+def stored_leftovers(left: object, cgroup: object) -> dict | None:
+    """A scope's leftovers as stored: a positive count, int pids and summaries that pass listed (else "other");
+    None for any other shape or a cgroup that is not a gate scope."""
+    if not (isinstance(left, dict) and type(left.get("count")) is int and left["count"] > 0
+            and isinstance(left.get("pids"), list) and gate_scope(cgroup)):
+        return None
+    commands = left.get("commands") if isinstance(left.get("commands"), list) else []
+    return {"count": left["count"], "pids": [pid for pid in left["pids"] if type(pid) is int][:5],
+            "commands": [command if listed(command) else "other" for command in commands][:3]}
+
+
 def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
-    """The record fields a run's lease, its wrapper's scope file and the gate's own senders give. A scope-file
-    field of the wrong shape counts as missing, as do leftovers of a cgroup that is not a gate scope."""
-    peak = result.get("peak_bytes")
-    left = result.get("scope_left_running")
-    listed = result.get("signal_from")
-    senders = [{"layer": "gate", **sent} for sent in signal_from]
+    """The record fields a run's lease, its wrapper's scope file and the gate's own senders give, rebuilt from
+    fixed keys and listed words (see stored_sender and stored_leftovers). A scope-file field of the wrong shape
+    counts as missing."""
+    peak, oom_kill = result.get("peak_bytes"), result.get("oom_kill")
+    left = stored_leftovers(result.get("scope_left_running"), result.get("cgroup"))
+    from_wrapper = result.get("signal_from")
+    senders = [entry for entry in (stored_sender(sent, "gate") for sent in signal_from) if entry]
     # The wrapper also names the copy of each signal the gate forwarded to it. Drop one such copy per signal the
     # gate named; a gate forwarding with handlers names none, and then the copy is the only trace of the signal.
-    unnamed = collections.Counter(sent.get("signal") for sent in signal_from)
-    for sent in listed if isinstance(listed, list) else []:
-        if not isinstance(sent, dict):
+    unnamed = collections.Counter(sent["signal"] for sent in senders)
+    for sent in from_wrapper if isinstance(from_wrapper, list) else []:
+        entry = stored_sender(sent, "wrapper")
+        if not entry:
             continue
-        if sent.get("pid") == lease.get("pid") and unnamed[sent.get("signal")]:
-            unnamed[sent.get("signal")] -= 1
+        if entry.get("pid") == lease.get("pid") and unnamed[entry["signal"]]:
+            unnamed[entry["signal"]] -= 1
         else:
-            senders.append({"layer": "wrapper", **sent})
-    return {"ts": time.time(), "host": HOST, "pool": lease.get("pool"), "terminal": lease.get("terminal"),
-            "cwd": lease.get("cwd"), "command": lease.get("command"),
-            "peak_bytes": peak if type(peak) is int else None, "oom_kill": result.get("oom_kill"),
-            **({"signal_from": senders} if senders else {}),
-            **({"scope_left_running": left} if isinstance(left, dict) and type(left.get("count")) is int
-               and left["count"] > 0 and isinstance(left.get("pids"), list)
-               and gate_scope(result.get("cgroup")) else {})}
+            senders.append(entry)
+    return {"ts": time.time(), "host": HOST, "pool": lease.get("pool"), "terminal": terminal_id(lease.get("terminal")),
+            "cwd": lease.get("cwd"), "summary": summary_of(lease),
+            "peak_bytes": peak if type(peak) is int else None, "oom_kill": oom_kill if type(oom_kill) is int else None,
+            **({"signal_from": senders} if senders else {}), **({"scope_left_running": left} if left else {})}
 
 
 def log_lost_gate(lease: dict) -> None:
@@ -1263,7 +1581,7 @@ def log_lost_gate(lease: dict) -> None:
                       "gate_lost": True})
             if scope_processes(result.get("cgroup")):
                 note_leftover(lease, result.get("cgroup"))
-    except (OSError, ValueError):
+    except Exception:  # every admission reclaims leases, so a scope file of any shape must not stop it
         pass
     try:
         claimed.unlink()
@@ -1277,24 +1595,28 @@ def note_leftover(lease: dict, cgroup: object) -> None:
         return
     try:
         write_json(STATE / "leftovers" / f"{Path(cgroup).name}.json",
-                   {"cgroup": cgroup, "terminal": lease.get("terminal"), "name": lease.get("name"),
-                    "command": lease.get("command"), "started": lease.get("started"), "ended": time.time()})
+                   {"cgroup": cgroup, "terminal": terminal_id(lease.get("terminal")), "name": lease.get("name"),
+                    "summary": summary_of(lease), "started": lease.get("started"),
+                    "ended": time.time()})
     except OSError:
         pass
 
 
 def leftover_scopes() -> list[dict]:
-    """The noted scopes that still have processes, with their count. A note whose scope is empty, gone,
-    unreadable or not a gate scope is removed; concurrent callers may remove the same one."""
+    """The noted scopes that still have processes, with their count (None while the scope cannot be read). A note
+    that cannot be parsed, or whose scope is empty, gone or not a gate scope, is removed; concurrent callers may
+    remove the same one."""
     found = []
     for path in sorted((STATE / "leftovers").glob("*.json")):
         try:
             note = json.loads(path.read_text())
         except (OSError, ValueError):
             note = None
-        count = len(scope_processes(note.get("cgroup"))) if isinstance(note, dict) else 0
-        if count:
-            found.append({**note, "processes": count})
+        pids = scope_processes(note.get("cgroup")) if isinstance(note, dict) else []
+        if pids is None or pids:
+            kept = {key: value for key, value in note.items() if key != "command"}
+            found.append({**kept, "terminal": terminal_id(note.get("terminal")), "summary": summary_of(note),
+                          "processes": len(pids) if pids else None})
             continue
         try:
             path.unlink(missing_ok=True)
@@ -1305,17 +1627,27 @@ def leftover_scopes() -> list[dict]:
 
 def leftover_lines(left: list[dict]) -> list[str]:
     now = time.time()
-    return [f"  {note.get('terminal') or '?':<6} {str(note.get('name'))[:28]:<28} {age(now - note['ended']):>6} "
-            f"{note['processes']} process{'' if note['processes'] == 1 else 'es'}  {str(note.get('command'))[:70]}"
-            for note in left]
+    lines = []
+    for note in left:
+        ended, count = note.get("ended"), note["processes"]
+        since = age(now - ended) if type(ended) in (int, float) else "?"
+        lines.append(f"  {str(note.get('terminal') or '?'):<6} {str(note.get('name'))[:28]:<28} {since:>6} "
+                     f"{'?' if count is None else count} process{'' if count == 1 else 'es'}  "
+                     f"{note['summary'][:70]}")
+    return lines
 
 
 def log_peak(entry: dict) -> None:
     """Append one JSON line to memory.jsonl; past MEM_LOG_MAX bytes the older half is dropped."""
     path = STATE / "memory.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as stream:
+    private_dir(path.parent)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "a+") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            if os.fstat(stream.fileno()).st_mode & 0o077:
+                os.fchmod(stream.fileno(), 0o600)  # one created by an older gate; it names commands and paths
+        except OSError:
+            pass
         stream.write(json.dumps(entry) + "\n")
         stream.flush()
         if stream.tell() > MEM_LOG_MAX:
@@ -1341,8 +1673,8 @@ def mem_report(args: argparse.Namespace) -> int:
             entry = json.loads(line)
         except ValueError:
             continue
-        if isinstance(entry.get("peak_bytes"), int):
-            groups.setdefault((entry.get("cwd", ""), entry.get("command", "")), []).append(entry)
+        if isinstance(entry, dict) and isinstance(entry.get("peak_bytes"), int):
+            groups.setdefault((entry.get("cwd", ""), summary_of(entry)), []).append(entry)
     if not groups:
         print(f"No memory peaks logged on {HOST} yet. Gated runs record one each on Linux, in {STATE}/memory.jsonl.")
         return 0
@@ -1351,7 +1683,7 @@ def mem_report(args: argparse.Namespace) -> int:
         peaks = sorted(entry["peak_bytes"] for entry in entries)
         killed = sum(1 for entry in entries if entry.get("oom_kill"))
         rows.append((percentile(peaks, 0.95), percentile(peaks, 0.5), peaks[-1], len(peaks), killed, cwd, command))
-    print(f"Memory peaks of gated runs on {HOST} (runs, p50, p95, max, directory, command):")
+    print(f"Memory peaks of gated runs on {HOST} (runs, p50, p95, max, directory, command summary):")
     for p95, p50, top, count, killed, cwd, command in sorted(rows, reverse=True)[:args.top]:
         note = f"  [{killed} OOM-killed]" if killed else ""
         where = cwd.replace(str(HOME), "~", 1) if cwd.startswith(str(HOME)) else cwd
@@ -1376,6 +1708,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
                 os.environ["GATE_WAIT_SINCE"] = repr(record["started"])
+                touch(record.get("command_file"))  # the exec drops its flock; this keeps a sweep off it meanwhile
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             if OFF.exists():
                 print("gate: the gate was turned off; running now.", file=sys.stderr)
@@ -1389,10 +1722,18 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
-        print(refusal(pool, reasons, record["command"], cfg, WAIT_LONGER), file=sys.stderr)
+        print(refusal(pool, reasons, "", cfg, WAIT_LONGER), file=sys.stderr)
         return None
     finally:
         marker.unlink(missing_ok=True)
+
+
+def touch(path: str | None) -> None:
+    try:
+        if path:
+            os.utime(path)
+    except OSError:
+        pass
 
 
 def installed_version() -> tuple[int, int] | None:
@@ -1431,24 +1772,43 @@ def check_spawn(args: argparse.Namespace) -> int:
 
 def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
+    if not JOB_NAME.fullmatch(args.name) or not command:
         sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
     if held_by_ancestor():
         argv = command_argv(command)
-        os.execvp(argv[0], argv)
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as error:
+            return not_started(error)
     cfg = settings()
     impossible = None if OFF.exists() else never_fits(cfg, "job", args.mem)
     if impossible:
         print(impossible, file=sys.stderr)
         return REFUSED
     mem = ["--mem", str(args.mem)] if args.mem else []
+    # The command goes to the inner run in a private file, not in its argv, which systemd stores as the unit's
+    # ExecStart and journald attaches (_CMDLINE) to every line the job prints. The inner run deletes it when done.
+    private_dir(STATE / "jobs")
+    sweep_command_files()
+    fd, command_file = tempfile.mkstemp(prefix=f"{args.name}.", suffix=".cmd", dir=STATE / "jobs")
+    with os.fdopen(fd, "w") as stream:
+        json.dump(command, stream)
     inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, *mem,
-             "--", *command]
+             "--command-file", command_file]
+    try:
+        return start_job(args, cfg, inner)
+    except BaseException:
+        Path(command_file).unlink(missing_ok=True)
+        raise
+
+
+def start_job(args: argparse.Namespace, cfg: dict, inner: list[str]) -> int:
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
+        who = terminal_id(os.environ.get("HC_TERMINAL_ID"))
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
-                        "--slice=gate-background.slice",
-                        "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
+                        f"--description={description('job')}",
+                        "--slice=gate-background.slice", "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={who}",
                         "--", *inner], check=True)
         # Requested only: the inner run confirms "memory limit ... applied" in the journal, or warns.
         limit = run_limit(cfg, "job", args.mem)
@@ -1458,8 +1818,9 @@ def job(args: argparse.Namespace) -> int:
               f"Follow:  journalctl --user -u {unit} -f\nStop:    systemctl --user stop {unit}")
         return 0
     log = STATE / "jobs" / f"{args.name}.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("ab") as stream:
+    private_dir(log.parent)
+    with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as stream:
+        os.fchmod(stream.fileno(), 0o600)  # one created by an older gate
         process = subprocess.Popen(["nice", "-n", "10", *inner], stdout=stream, stderr=stream,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
     print(f"Started job {args.name} (pid {process.pid}) at low priority. It waits for the background slot.\n"
@@ -1536,7 +1897,7 @@ Memory (Linux only; macOS ignores all of it), in `~/.config/resource-gate/config
 
 - `"mem_enforce": false` (the default) applies no memory limit anywhere. Set it back to false to stop the `gate job` limit (`mem.job`, default 8G, OOMPolicy=stop, MemorySwapMax `mem.swap_max` 1G) and `--mem` limits; runs already started keep theirs.
 - `"mem": {"admit_gb": {"heavy": 0, "job": 0}}` turns off the free-memory reserve checked before admitting a run (the smaller of 4 / 8 GB and 12.5% / 25% of RAM).
-- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory, read by `gate mem-report`); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
+- `~/.local/state/resource-gate/memory.jsonl` holds one line per finished gated run (peak memory and a summary of the command: its program and verb only if they are in the gate's fixed word lists, else `other`, and a count of the other arguments, never their values; read by `gate mem-report`; mode 0600); it is trimmed at 4 MB and safe to delete. `scopes/` beside it holds per-run scratch files.
 
 Each config file it changed was copied once, before the first change, to `<file>.before-resource-gate`.
 Leases and the kill switch live in `~/.local/state/resource-gate/` and `~/.config/resource-gate/`.
@@ -1623,6 +1984,10 @@ def install(args: argparse.Namespace) -> int:
     HOOK.write_text(hook_script(f"{shlex.quote(sys.executable)} {shlex.quote(str(INSTALLED))} hook"))
     HOOK.chmod(0o755)
     UNDO.write_text(UNDO_TEXT)
+    private_dir(STATE)
+    for path in (STATE, *STATE.iterdir()):  # older gates created these 0755
+        if path.is_dir() and not path.is_symlink():
+            path.chmod(0o700)
     slices = install_slices()
     claude, codex = config_dirs()
     changed = [str(d / "settings.json") for d in claude if d.is_dir() and edit_hooks(d / "settings.json", True)]
@@ -1649,6 +2014,7 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--mem", type=mem_request, help="memory to reserve before starting; also a hard limit when mem_enforce is on")
+    p.add_argument("--command-file", help=argparse.SUPPRESS)  # internal: how gate job passes its command
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("job")
