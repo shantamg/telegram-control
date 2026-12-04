@@ -3048,6 +3048,34 @@ gets `STALE_LINK`; `desk`'s renewal and session start do not yet call
 `link`/`handover` (workflow-design); hq-bot has no receiver config, so its
 leads (HQ, Tooling) cannot link until the hub moves there.
 
+**Explicit lead-topic calls from `desk`.** `desk` renews and starts leads
+from outside the agent, so it cannot pass the agent-ancestry check
+(`agent_process` with a caller). Two calls name the terminal instead:
+`link --lead --terminal tN` and `handover --from tOld --to tNew`. For these
+only, the CLI inspects the named terminal with `same_user=True` instead of
+`from_agent=True`: the terminal's root process and its agent must run as the
+caller's Unix uid (`ps -o uid=`). Nothing else is relaxed: the request still
+carries the inspected `target_id`, and the receiver inspects the new terminal
+and the previous holder itself and checks `role=lead` and the same desk, as
+above. Every other command, and `link` without `--lead`, refuses `--terminal`
+before inspecting anything. On a host with neither a relay hub nor a
+`controller.sqlite3` in the Telegram config folder (hq-bot today), `link
+--lead` and `handover` print `Telegram is not configured on this host;
+nothing to do` and exit 0, so `desk renew` does not fail there. An older
+build rejects `--terminal`/`--to` in argparse (exit 2); handling that is
+`desk`'s concern.
+
+Verified with unit tests: explicit link (through a hub and locally) and
+handover never call `current_terminal_address` and inspect with
+`same_user=True`, the receiver still inspects the previous holder; a worker
+terminal, a lead of another desk (both as `--from` holder and as `--to`) are
+refused; `--terminal` on `link` without `--lead`, `text`, `unlink`, `reply`,
+`teardown` is refused, and a malformed address too; the four lead calls exit 0
+with the one-line message and send nothing when Telegram is not configured;
+`same_user_processes` refuses another uid or a vanished process, and
+`inspect_terminal(same_user=True)` refuses such a terminal without a caller
+check. Nothing was run against a real receiver.
+
 Verified with unit tests only (`tests/test_herdr_telegram.py`,
 `HerdrLeadTopicTests`): labels parsed and carried through `inspect` and
 `peer_terminal`, an older peer stays ordinary; a lead link creates the

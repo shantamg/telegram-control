@@ -1537,3 +1537,107 @@ class HerdrLeadTopicTests(unittest.TestCase):
                 self.assertEqual(handoff.main(), 1)
             call.assert_not_called()
             self.assertIn(message, stderr.getvalue())
+
+    def run_cli(self, argv, *, config=None, config_dir=None):
+        """main() with the caller outside any agent: current_terminal_address must not be asked."""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(handoff, "relay_configuration", return_value=config if config is not None else self.config
+                          ), patch.object(handoff.bridge, "CONFIG_DIR", config_dir or self.root), patch.object(
+            handoff, "current_terminal_address", side_effect=AssertionError("ancestry path used")
+        ), patch.object(handoff, "relay_call", return_value={"topic": "tooling-lead", "url": "u", "lead": True}
+                        ) as call, patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+            handoff.bridge, "api_call", side_effect=lambda token, method, **params: (
+                {"type": "supergroup", "is_forum": True} if method == "getChat"
+                else {"message_thread_id": next(self.threads)}
+            ),
+        ), patch("sys.argv", ["herdr-telegram", *argv]), patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+            code = handoff.main()
+        return code, stdout.getvalue(), stderr.getvalue(), call
+
+    def test_explicit_lead_link_and_handover_skip_the_agent_ancestry_check(self):
+        lead = self.lead("t1", "one", created=1)
+        calls = []
+        real = self.inspect
+
+        def inspect(address, **options):
+            calls.append((address, options))
+            return real(address)
+
+        with patch.object(handoff, "inspect_terminal", side_effect=inspect):
+            code, out, err, call = self.run_cli(["link", "--lead", "--terminal", "t1"], config={"hub": "tc-hub"})
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(calls, [("t1", {"same_user": True})])
+            sent = call.call_args.args[1]
+            self.assertEqual((sent["lead"], sent["target_id"], sent["name"]), (True, lead.target_id, "tooling-lead"))
+            self.assertNotIn("terminal", sent)
+            # Locally the receiver links the lead topic itself.
+            code, out, err, _ = self.run_cli(["link", "--lead", "--terminal", "t1"])
+            self.assertEqual((code, err), (0, ""))
+            self.assertTrue(json.loads(out)["lead"])
+            binding_id = self.lead_binding_id()
+            new = self.lead("t2", "two", created=2)
+            calls.clear()
+            code, out, err, _ = self.run_cli(["handover", "--from", "t1", "--to", "t2"])
+            self.assertEqual((code, err), (0, ""))
+            # The caller inspects the new lead; the receiver then checks the holder itself.
+            self.assertEqual(calls, [("t2", {"same_user": True}), ("t1", {})])
+            self.assertEqual(json.loads(out)["handover"], "moved")
+            self.assertEqual(self.binding(binding_id).target_id, new.target_id)
+
+    def test_explicit_path_still_checks_desk_labels_and_is_refused_elsewhere(self):
+        self.lead("t1", "one", created=1)
+        self.assertEqual(self.run_cli(["link", "--lead", "--terminal", "t1"])[0], 0)
+        self.lead("t2", "w", role="worker", created=2)
+        self.lead("t3", "three", desk=self.root / "desks" / "other", created=3)
+        self.store.ensure_surface_binding(-1003, "task", "Other", "herdr", "t3:three", 6)
+        self.lead("t4", "four", created=4)
+        for argv, message in (
+            (["link", "--lead", "--terminal", "t2"], "not a desk lead"),
+            (["handover", "--from", "t1", "--to", "t2"], "Only a desk lead"),
+            # t4 is a lead of this desk; t3's topic belongs to another desk.
+            (["handover", "--from", "t3", "--to", "t4"], "lead topic is"),
+            (["link", "--terminal", "t1", "--name", "x"], "only for the lead-topic actions"),
+            (["text", "--key", "k", "--terminal", "t1"], "only for the lead-topic actions"),
+            (["unlink", "--terminal", "t1"], "only for the lead-topic actions"),
+            (["reply", "abc", "--terminal", "t1"], "only for the lead-topic actions"),
+            (["teardown", "--terminal", "t1"], "only for the lead-topic actions"),
+            (["link", "--lead", "--terminal", "../t1"], "Name the terminal"),
+        ):
+            code, out, err, call = self.run_cli(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn(message, err, argv)
+        # Another desk's lead taking over this desk's topic: the receiver's own check refuses it.
+        self.store.connection.execute("DELETE FROM controller_state WHERE key GLOB 'herdr-lead:*'")
+        code, out, err, _ = self.run_cli(["handover", "--from", "t1", "--to", "t3"])
+        self.assertEqual(code, 1)
+        self.assertIn("not a lead of this desk", err)
+
+    def test_lead_actions_do_nothing_on_a_host_without_telegram(self):
+        empty = self.root / "no-telegram"
+        with patch.object(handoff, "inspect_terminal", side_effect=AssertionError("inspected")):
+            for argv in (["link", "--lead", "--terminal", "t1"], ["link", "--lead"],
+                         ["handover", "--from", "t1", "--to", "t2"], ["handover", "--from", "t1"]):
+                code, out, err, call = self.run_cli(argv, config_dir=empty)
+                self.assertEqual((code, out, err), (0, handoff.NOT_CONFIGURED + "\n", ""), argv)
+                call.assert_not_called()
+            # Anything else still needs Telegram and still refuses --terminal.
+            code, _, err, _ = self.run_cli(["unlink", "--terminal", "t1"], config_dir=empty)
+            self.assertEqual(code, 1)
+            self.assertIn("only for the lead-topic actions", err)
+
+    def test_same_user_check_on_the_terminals_processes(self):
+        self.assertTrue(handoff.same_user_processes(os.getpid(), os.getppid()))
+        with patch.object(handoff.subprocess, "check_output", return_value=f"{os.getuid() + 1}\n{os.getuid()}\n"):
+            self.assertFalse(handoff.same_user_processes(1, 2))
+        with patch.object(handoff.subprocess, "check_output", return_value=f"{os.getuid()}\n"):
+            self.assertFalse(handoff.same_user_processes(1, 2))  # one process is gone
+        row = {
+            "address": "t1", "state": "live", "pid": os.getpid(), "created_ms": 9,
+            "cwd": str(self.root), "status": {"app": "claude-code", "state": "idle"}, "labels": {},
+        }
+        with patch.object(handoff, "hc", return_value=row), patch.object(
+            handoff, "agent_process", return_value=os.getpid()
+        ) as agent, patch.object(handoff, "same_user_processes", return_value=False):
+            with self.assertRaisesRegex(StoreError, "does not run as this user"):
+                REAL_INSPECT("t1", same_user=True)
+        self.assertIsNone(agent.call_args.kwargs["caller"])
