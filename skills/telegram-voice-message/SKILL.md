@@ -16,6 +16,16 @@ EOF
 Choose a stable lowercase key describing this distinct message. Repeating the
 same key and content is idempotent.
 
-Use this only inside a Telegram Control-managed turn. Keep the message short
-and never include secrets or unreviewed sensitive data. Voice text is synthesized
-on the Telegram Control host. Continue to provide the normal final response.
+This command works only inside a Telegram Control-managed turn. In a Herdr
+session linked to a Telegram topic, use `herdr-telegram voice`, the
+herdr-telegram-handoff skill's standalone command, instead:
+
+```bash
+herdr-telegram voice --key standalone-completion <<'EOF'
+The requested work is finished and verified.
+EOF
+```
+
+Keep the message short and never include secrets or unreviewed sensitive data.
+Voice text is synthesized on the Telegram Control host. Continue to provide the
+normal final response.

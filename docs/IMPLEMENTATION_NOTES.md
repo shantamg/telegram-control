@@ -2783,3 +2783,23 @@ Verified on the Mac with Codex 0.172, in throwaway homes that had their own
   `modified`.
 - A second install changed nothing. Uninstall removed the hook and the
   trust record, and `hooks/list` then listed no hooks.
+
+## The voice skill names the Herdr route
+
+`skills/telegram-voice-message/SKILL.md` now reads like
+`telegram-text-update`: it keeps the managed-turn `agent_telegram.py voice`
+command, whose `{{TELEGRAM_CONTROL_ROOT}}` placeholder stays in the source and
+is rendered by `install_managed_skills`, and says that a Herdr session linked
+to a topic uses `herdr-telegram voice` from the herdr-telegram-handoff skill.
+The managed-turn command fails outside a managed turn, and the skill used to
+give no other route.
+
+A Mac copy of this skill was found holding the placeholder literally. The
+installer cannot leave one, so the copy came from elsewhere; the repair there
+is by hand. To keep the source side honest, `tests/test_durable_store.py`
+installs the repository's real `skills/` into a temporary home and asserts that
+no installed file of any managed skill contains `{{`, that every
+`skills/*/SKILL.md` carrying a placeholder is in `MANAGED_SHARED_SKILLS`, and
+that the installed voice skill names both `agent_telegram.py voice` and
+`herdr-telegram voice`. Verified with the durable-store module and the full
+suite under `gate run`.
