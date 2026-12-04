@@ -155,7 +155,10 @@ the bot or delete the group in Telegram after cleanup finishes.
   ending the terminal. Closing a client window leaves the topic in place.
   `herdr-telegram unlink` closes the session's own topic and keeps its
   history; on the receiver, `herdr-telegram prune` closes the topics of
-  sessions that have ended.
+  sessions that have ended. A desk lead (a terminal `desk` labels
+  `role=lead`) gets one durable topic for its desk: the desk's next lead
+  session takes it over on `link` or `herdr-telegram handover --from tN`,
+  `unlink` keeps it, and `prune` closes it only when the desk is gone.
   Typed messages in two-way topics receive a queued receipt that updates on
   delivery and becomes the answer. Use `/status` for the terminal address.
 - Optional detached workers use tmux for work that must outlive one turn. The

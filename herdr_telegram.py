@@ -74,9 +74,18 @@ class Terminal:
     status: str
     # The Herdr space the session runs in (labels `space` or `agent.space_name`).
     space: str | None = None
+    # The desk labels `desk` sets on the terminal: its desk folder and role,
+    # and the session's name. A lead binding is keyed by machine and desk.
+    desk: str | None = None
+    role: str | None = None
+    name: str | None = None
+    created_ms: int | None = None
 
 
 SPACE_NAME_LIMIT = 64
+DESK_PATH_LIMIT = 1024
+ROLE = re.compile(r"[a-z][a-z-]{0,31}")
+LEAD_STATE = "herdr-lead:"
 
 
 def space_name(value: object) -> str | None:
@@ -88,6 +97,50 @@ def space_name(value: object) -> str | None:
 
 def terminal_space(labels: dict) -> str | None:
     return space_name(labels.get("space")) or space_name(labels.get("agent.space_name"))
+
+
+def desk_path(value: object) -> str | None:
+    """An absolute desk folder from a label or a request; anything else is None."""
+    if not isinstance(value, str) or not value.startswith("/") or len(value) > DESK_PATH_LIMIT:
+        return None
+    if any(ord(char) < 32 for char in value) or ".." in Path(value).parts:
+        return None
+    return str(Path(value))
+
+
+def desk_labels(row: dict, labels: dict) -> dict:
+    """The desk identity Herdr carries for a terminal: desk, role and session name."""
+    role = labels.get("role")
+    where = labels.get("where")
+    named = space_name(row.get("name")) or (
+        space_name(where.rpartition(" / ")[2]) if isinstance(where, str) else None
+    )
+    created = row.get("created_ms")
+    return {
+        "desk": desk_path(labels.get("desk")),
+        "role": role if isinstance(role, str) and ROLE.fullmatch(role) else None,
+        "name": named,
+        "created_ms": created if isinstance(created, int) and not isinstance(created, bool) else None,
+    }
+
+
+def is_lead(terminal: Terminal) -> bool:
+    return terminal.role == "lead" and terminal.desk is not None
+
+
+def terminal_machine(terminal_address: str) -> str:
+    """The peer machine of a receiver-side address, or "" for the receiver's own."""
+    machine, separator, _ = terminal_address.partition("/")
+    return machine if separator else ""
+
+
+def lead_key(terminal: Terminal) -> str:
+    return f"{LEAD_STATE}{terminal_machine(terminal.address)}:{terminal.desk}"
+
+
+def lead_topic_name(terminal: Terminal) -> str:
+    name = terminal.name or Path(terminal.desk or "/desk").name or "desk"
+    return name if "lead" in name.casefold() else f"{name} (lead)"
 
 
 def hc(*args: str, timeout: int = 8) -> dict:
@@ -252,7 +305,10 @@ def inspect_terminal(address: str, *, from_agent: bool = False) -> Terminal:
     cwd = (row.get("foreground") or {}).get("cwd") or row.get("cwd")
     if not cwd or not Path(cwd).is_absolute():
         raise StoreError("The Herdr terminal's working directory is unavailable.")
-    return Terminal(address, f"{address}:{digest}", Path(cwd), status["state"], terminal_space(labels))
+    return Terminal(
+        address, f"{address}:{digest}", Path(cwd), status["state"], terminal_space(labels),
+        **desk_labels(row, labels),
+    )
 
 
 def relay_configuration() -> dict:
@@ -292,10 +348,13 @@ def peer_terminal(machine: str, address: str) -> Terminal:
     row = relay_call(peers[machine]["ssh"], {"action": "inspect", "address": address}, timeout=20)
     if row["address"] != address or not row["target_id"].startswith(f"{address}:"):
         raise StoreError(STALE_LINK)
-    # An older peer's inspect has no space; the receiver then routes as before.
+    # An older peer's inspect has no space and no desk labels; the receiver
+    # then routes as before and treats the session as an ordinary one.
     return Terminal(
         f"{machine}/{address}", f"{machine}/{row['target_id']}", Path(row["cwd"]), row["status"],
         space_name(row.get("space")),
+        **desk_labels({"name": row.get("name"), "created_ms": row.get("created_ms")},
+                      {"desk": row.get("desk"), "role": row.get("role")}),
     )
 
 
@@ -458,7 +517,7 @@ def outbound_topic_name(name: str, peer: str) -> str:
 
 def link_topic(
     store: DurableStore, terminal: Terminal, title: str, group: str | None, *,
-    outbound_only: bool = False, default_group: str | None = None,
+    outbound_only: bool = False, default_group: str | None = None, lead_desk: str | None = None,
 ) -> SurfaceBinding:
     name = " ".join(title.split())
     if not name or len(name) > TOPIC_NAME_LIMIT:
@@ -528,6 +587,10 @@ def link_topic(
                     "This topic receives photos and voice notes from your running Herdr agent."
                     if outbound_only else
                     "This topic is linked to your running Herdr agent. Send a message or a voice note to continue the conversation."
+                ) + (
+                    f" It is the lead topic of the desk {lead_desk}: it stays when the session ends, "
+                    "and the desk's next lead session takes it over."
+                    if lead_desk else ""
                 ),
             },
         )
@@ -602,17 +665,213 @@ def close_topic(store: DurableStore, binding: SurfaceBinding) -> bool:
 
 
 def unlink_topic(store: DurableStore, terminal: Terminal) -> dict:
-    """Close the calling session's own topic. Nothing is deleted, so no confirmation."""
+    """Close the calling session's own topic. Nothing is deleted, so no confirmation.
+
+    A desk lead's topic is kept: it belongs to the desk, and the desk's next
+    lead session takes it over. prune closes it once the desk is gone.
+    """
     rows = store.connection.execute(
         "SELECT binding_id FROM surface_bindings WHERE target_type = ? AND target_id = ? AND state = 'active'",
         (TARGET_TYPE, terminal.target_id),
     ).fetchall()
-    revoked = []
+    leads = lead_states(store)
+    revoked, kept = [], []
     for row in rows:
         binding = store.resolve_surface_binding_by_id(row["binding_id"])
-        if binding is not None and close_topic(store, binding):
+        if binding is None:
+            continue
+        if binding.binding_id in leads:
+            kept.append(binding.binding_id)
+        elif close_topic(store, binding):
             revoked.append(binding.binding_id)
-    return {"unlink": "closed" if revoked else "not linked", "revoked": revoked}
+    if kept and not revoked:
+        return {
+            "unlink": "kept", "revoked": [], "kept": kept,
+            "reason": "This is the desk's lead topic; the desk's next lead session takes it over.",
+        }
+    result = {"unlink": "closed" if revoked else "not linked", "revoked": revoked}
+    return {**result, "kept": kept} if kept else result
+
+
+def lead_states(store: DurableStore) -> dict[int, dict]:
+    """Lead bindings by binding id: {"machine", "desk", "lead"} from controller_state."""
+    leads = {}
+    for row in store.connection.execute(
+        "SELECT key, value FROM controller_state WHERE key GLOB ?", (f"{LEAD_STATE}*",)
+    ):
+        try:
+            value = json.loads(row["value"])
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("binding_id"), int):
+            leads[value["binding_id"]] = value
+    return leads
+
+
+def record_lead(store: DurableStore, terminal: Terminal, binding: SurfaceBinding) -> None:
+    value = json.dumps({
+        "binding_id": binding.binding_id,
+        "machine": terminal_machine(terminal.address),
+        "desk": terminal.desk,
+        "lead": terminal.name,
+    })
+    store.connection.execute(
+        """
+        INSERT INTO controller_state (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (lead_key(terminal), value, time.time()),
+    )
+
+
+def active_lead_binding(store: DurableStore, terminal: Terminal) -> SurfaceBinding | None:
+    state = read_state(store, lead_key(terminal))
+    if not state or not isinstance(state.get("binding_id"), int):
+        return None
+    binding = store.resolve_surface_binding_by_id(state["binding_id"])
+    if binding is None or binding.state != "active" or binding.target_type != TARGET_TYPE:
+        return None
+    return binding
+
+
+def link_lead_topic(
+    store: DurableStore, terminal: Terminal, title: str | None, group: str | None, *,
+    default_group: str | None = None,
+) -> SurfaceBinding:
+    """Find or create the desk lead's topic, keyed by machine and desk, not by process.
+
+    A lead session that already has its desk's topic gets it back. A new lead
+    session for the desk takes the topic over from the previous one. A desk
+    with no live lead topic gets a new one in the group for its space; a topic
+    this session linked before becomes the desk's lead topic.
+    """
+    if not is_lead(terminal):
+        raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+    binding = active_lead_binding(store, terminal)
+    if binding is not None:
+        if binding.target_id != terminal.target_id:
+            binding = take_over_lead_topic(store, binding, terminal)
+        return binding
+    binding = find_linked_topic(store, terminal) or link_topic(
+        store, terminal, title or lead_topic_name(terminal), group,
+        default_group=default_group, lead_desk=terminal.desk,
+    )
+    record_lead(store, terminal, binding)
+    return binding
+
+
+def take_over_lead_topic(store: DurableStore, binding: SurfaceBinding, terminal: Terminal) -> SurfaceBinding:
+    """Move a lead binding to this terminal. The receiver checks both terminals itself.
+
+    `terminal` was inspected by the receiver (locally or through the peer's
+    relay). The session holding the topic is checked here too: it may have
+    ended, or be an older session of the same desk; a newer lead keeps it.
+    """
+    if not is_lead(terminal):
+        raise StoreError("Only a desk lead session can take over a lead topic.")
+    other = find_linked_topic(store, terminal)
+    if other is not None and other.binding_id != binding.binding_id:
+        raise StoreError(
+            f"This session already has the topic {other.display_name!r}. "
+            "Run herdr-telegram unlink first, then link again."
+        )
+    holder = binding.target_id.split(":", 1)[0]
+    try:
+        previous = linked_terminal(binding)
+    except StoreError as exc:
+        if str(exc) != STALE_LINK:
+            raise StoreError(f"Could not check terminal {holder}, which holds the lead topic. Try again.") from None
+        previous = None
+    if previous is not None and previous.desk == terminal.desk and previous.role == "lead" and (
+        previous.created_ms or 0) > (terminal.created_ms or 0):
+        raise StoreError(f"A newer lead session of this desk ({holder}) holds the lead topic.")
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        moved = store.connection.execute(
+            """
+            UPDATE surface_bindings SET target_id = ?, updated_at = ?
+            WHERE binding_id = ? AND target_type = ? AND target_id = ? AND state = 'active'
+            """,
+            (terminal.target_id, time.time(), binding.binding_id, TARGET_TYPE, binding.target_id),
+        ).rowcount
+        if not moved:
+            raise StoreError("The lead topic changed meanwhile. Try again.")
+        marker = hashlib.sha256(terminal.target_id.encode()).hexdigest()[:16]
+        store.enqueue_api_call(
+            f"herdr-topic:{binding.binding_id}:lead:{marker}",
+            "sendMessage",
+            {
+                "chat_id": binding.chat_id,
+                "message_thread_id": binding.message_thread_id,
+                "text": f"The desk's lead session is now Herdr terminal {terminal.address}"
+                + (f" ({terminal.name})" if terminal.name else "") + ". Messages here go to it.",
+            },
+        )
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return store.resolve_surface_binding_by_id(binding.binding_id)
+
+
+def hand_over_topic(store: DurableStore, terminal: Terminal, previous: str) -> SurfaceBinding:
+    """Move the lead topic of terminal `previous` (same machine) to this lead session."""
+    if not isinstance(previous, str) or not ADDRESS.fullmatch(previous):
+        raise StoreError("Name the previous lead's terminal as tN.")
+    machine = terminal_machine(terminal.address)
+    old_address = f"{machine}/{previous}" if machine else previous
+    if old_address == terminal.address:
+        raise StoreError("Name the previous lead's terminal, not this one.")
+    if not is_lead(terminal):
+        raise StoreError("Only a desk lead session can take over a lead topic.")
+    rows = store.connection.execute(
+        """
+        SELECT binding_id FROM surface_bindings
+        WHERE target_type = ? AND state = 'active' AND substr(target_id, 1, length(?) + 1) = ? || ':'
+        ORDER BY binding_id
+        """,
+        (TARGET_TYPE, old_address, old_address),
+    ).fetchall()
+    if not rows:
+        raise StoreError(f"No Telegram topic is linked to terminal {old_address}.")
+    if len(rows) > 1:
+        raise StoreError(f"Terminal {old_address} has more than one topic; link with --lead instead.")
+    binding = store.resolve_surface_binding_by_id(rows[0]["binding_id"])
+    current = active_lead_binding(store, terminal)
+    if current is not None and current.binding_id != binding.binding_id:
+        raise StoreError(f"The desk's lead topic is {current.display_name!r}, not the topic of {old_address}.")
+    if current is None:
+        # Not yet this desk's lead topic: the receiver checks that the session
+        # holding it is a live lead of the same desk before moving it.
+        try:
+            holder = linked_terminal(binding)
+        except StoreError as exc:
+            if str(exc) == STALE_LINK:
+                raise StoreError(
+                    f"Terminal {old_address} ended, so it cannot be checked as this desk's lead. "
+                    "Link with --lead to open the desk's topic."
+                ) from None
+            raise
+        if holder.role != "lead" or holder.desk != terminal.desk:
+            raise StoreError(f"Terminal {old_address} is not a lead of this desk.")
+    binding = take_over_lead_topic(store, binding, terminal)
+    record_lead(store, terminal, binding)
+    return binding
+
+
+def desk_exists(machine: str, desk: str) -> bool | None:
+    """Whether a desk folder still holds DESK.md on its machine; None when it cannot be told."""
+    if not machine:
+        return (Path(desk) / "DESK.md").is_file()
+    peer = relay_configuration().get("peers", {}).get(machine)
+    if not isinstance(peer, dict) or peer.get("outbound_only") is True or not peer.get("ssh"):
+        return None
+    try:
+        answer = relay_call(peer["ssh"], {"action": "desk", "desk": desk}, timeout=20)
+    except (StoreError, OSError, subprocess.SubprocessError):
+        return None
+    exists = answer.get("exists")
+    return exists if isinstance(exists, bool) else None
 
 
 def binding_liveness(binding: SurfaceBinding) -> tuple[str, str]:
@@ -679,11 +938,22 @@ def prune_topics(
         (TARGET_TYPE, address, address, address),
     ).fetchall()
     checked, closing = [], []
+    leads = lead_states(store)
     for row in rows:
         binding = store.resolve_surface_binding_by_id(row["binding_id"])
         if binding is None:
             continue
-        if outbound_topic(binding):
+        lead = leads.get(binding.binding_id)
+        if lead is not None and isinstance(lead.get("desk"), str):
+            # A desk's lead topic outlives its sessions; it closes with the desk.
+            exists = desk_exists(str(lead.get("machine") or ""), lead["desk"])
+            verdict = "gone" if exists is False else "unknown"
+            reason = {
+                True: "lead topic; the desk exists",
+                False: "lead topic; the desk was removed",
+                None: "lead topic; the desk could not be checked",
+            }[exists]
+        elif outbound_topic(binding):
             idle = (now - last_post(store, binding)) / 86400
             verdict = "gone" if idle >= outbound_idle_days else "unknown"
             reason = f"outbound-only; last post {idle:.1f} days ago"
@@ -1181,11 +1451,31 @@ def handle_action(
     """`default_group` comes from the receiver's peer config, never from the request."""
     action = request["action"]
     if action == "link":
+        if outbound_only and request.get("lead"):
+            raise StoreError(
+                "Lead topics need a host the receiver can check; this outbound-only session can only post."
+            )
+        # The desk labels come from the receiver's own inspect, never from the request.
+        if is_lead(terminal) and not outbound_only:
+            binding = link_lead_topic(
+                store, terminal, request.get("name"), request.get("group"), default_group=default_group,
+            )
+            return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding), "lead": True}
+        if request.get("lead"):
+            raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
         binding = link_topic(
             store, terminal, request["name"], request.get("group"),
             outbound_only=outbound_only, default_group=default_group,
         )
         return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding)}
+    if action == "handover":
+        if outbound_only:
+            raise StoreError("Lead topics need a host the receiver can check.")
+        binding = hand_over_topic(store, terminal, request.get("previous"))
+        return {
+            "topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding),
+            "lead": True, "handover": "moved",
+        }
     if action == "reply":
         answer = request["text"]
         if not answer or len(answer) > 40_000:
@@ -1292,6 +1582,13 @@ def serve_relay(peer: str | None) -> dict:
     request = json.loads(raw)
     if not isinstance(request, dict):
         raise StoreError("The Herdr relay request is invalid.")
+    if peer is None and request.get("action") == "desk":
+        # The receiver asks whether a lead topic's desk still exists. Only
+        # the folder's DESK.md is looked at; nothing else is read or returned.
+        desk = desk_path(request.get("desk"))
+        if desk is None:
+            raise StoreError("Name a desk as an absolute folder.")
+        return {"exists": (Path(desk) / "DESK.md").is_file()}
     action, address = request["action"], request["address"]
     if action != "photo" and len(raw) > RELAY_TEXT_LIMIT:
         raise StoreError("The Herdr relay request exceeds the size limit.")
@@ -1304,6 +1601,10 @@ def serve_relay(peer: str | None) -> dict:
                 "cwd": str(terminal.cwd),
                 "status": terminal.status,
                 "space": terminal.space,
+                "desk": terminal.desk,
+                "role": terminal.role,
+                "name": terminal.name,
+                "created_ms": terminal.created_ms,
             }
         if action != "deliver" or terminal.target_id != request.get("target_id"):
             raise StoreError(STALE_LINK)
@@ -1353,8 +1654,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     link = commands.add_parser("link", help="Create or reopen this Herdr agent's Telegram topic.")
-    link.add_argument("--name", required=True)
+    link.add_argument("--name", help="Topic name. Optional for a desk lead, whose topic is named after it.")
     link.add_argument("--group")
+    link.add_argument("--lead", action="store_true",
+                      help="Require the desk's lead topic (automatic in a terminal labelled role=lead).")
+    handover = commands.add_parser(
+        "handover", help="As a desk's new lead, take over the lead topic of the previous lead's terminal.")
+    handover.add_argument("--from", dest="previous", required=True, metavar="tN")
     reply = commands.add_parser("reply", help="Post the response for one linked Telegram turn.")
     reply.add_argument("ticket")
     voice = commands.add_parser("voice", help="Send a voice note to this Herdr agent's linked topic.")
@@ -1389,6 +1695,15 @@ def main() -> int:
         terminal = inspect_terminal(current_terminal_address(), from_agent=True)
         request = {key: value for key, value in vars(args).items() if key != "command"}
         request["action"] = args.command
+        if args.command == "link":
+            if args.lead and not is_lead(terminal):
+                raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+            if not args.name and not is_lead(terminal):
+                raise StoreError("Pass --name for the topic.")
+            # An older hub requires a name and links an ordinary topic.
+            request["name"] = args.name or lead_topic_name(terminal)
+        elif args.command == "handover" and not is_lead(terminal):
+            raise StoreError("Only a desk lead session can take over a lead topic.")
         if args.command in {"reply", "voice", "text", "ask"}:
             request["text"] = sys.stdin.read(TEXT_LIMIT + 1).strip()
         elif args.command == "photo":
@@ -1407,10 +1722,17 @@ def main() -> int:
                         "The Telegram hub runs an older Telegram Control without unlink. "
                         "The topic stays open until the hub is updated and prunes it."
                     ) from None
+                if args.command == "handover" and str(exc).startswith(OLD_HUB_REFUSALS):
+                    raise StoreError(
+                        "The Telegram hub runs an older Telegram Control without lead topics. "
+                        "Nothing was moved."
+                    ) from None
                 raise
         else:
             with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
                 result = handle_action(store, terminal, request)
+        if args.command == "link" and is_lead(terminal) and not result.get("lead"):
+            result["note"] = "The Telegram hub has no lead topics yet: this is an ordinary topic."
         if args.command == "end-session" and args.confirm is not None:
             result = finish_session_teardown(terminal, result)
         print(json.dumps(result))

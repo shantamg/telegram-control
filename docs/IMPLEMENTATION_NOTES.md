@@ -2980,3 +2980,87 @@ Verified with `tests.test_herdr_telegram`: an outbound link's topic name is
 128-character name is cut to fit the suffix exactly; an oversized peer key
 falls back; a two-way link of 128 characters keeps its name and the two-way
 intro.
+
+## Desk leads keep one durable topic
+
+The owner wants every desk lead reachable from Telegram through one topic in
+the group for its project, kept across the lead's restarts. A binding's
+target id is tied to one process, so before this change every resume,
+`/clear` or desk renewal left the lead with a dead topic and a new one.
+
+**Identity.** `inspect_terminal` now reads the labels `desk` sets on a
+terminal: `desk` (an absolute folder; relative paths, `..` and control
+characters are dropped), `role` (`[a-z][a-z-]{0,31}`), the session name
+(Herdr's `name`, else the part of `where` after " / ") and `created_ms`. The
+relay's `inspect` returns them and `peer_terminal` reads them, so for a
+two-way peer they come from the receiver's own inspect; an older peer
+returns none and its sessions stay ordinary. `outbound_terminal` sets none:
+the receiver cannot check an outbound host, so a Mac lead links an ordinary
+"posts only" topic, and `link --lead` or `handover` from it is refused.
+
+**Binding.** A lead's binding is an ordinary Herdr `surface_bindings` row
+plus a `controller_state` row `herdr-lead:<machine>:<desk>` (machine "" on
+the receiver itself) holding `{binding_id, machine, desk, lead}`. No schema
+changed and nothing a running daemon reads changed shape: older code sees a
+normal Herdr binding and ignores the new state key (only
+`herdr-voice-pending:*` is enumerated elsewhere).
+
+**`link`** in a lead terminal (automatic for `role=lead`; `--lead` makes it
+an error otherwise) goes through `link_lead_topic`: an active lead binding
+already on this target is returned; one on another target is taken over;
+otherwise a topic this session already had becomes the lead topic, or a new
+one is created (name defaults to the lead's name, "(lead)" appended unless it
+says lead; group as for any link). The CLI fills the default name itself, so
+an older hub, which requires one, links an ordinary topic and the CLI adds a
+`note` saying so.
+
+**Takeover** (`take_over_lead_topic`) rewrites the row's `target_id` in one
+guarded `UPDATE` (exact old target, `state = 'active'`) and queues one line,
+`herdr-topic:<binding>:lead:<sha256(new target)[:16]>`, naming the new
+terminal. The topic, its history and the binding id stay. Before moving, the
+receiver checks the terminal that holds it: ended or changed is fine; a live
+lead of the same desk with a later `created_ms` keeps it ("A newer lead
+session of this desk … holds the lead topic"), so an old session cannot take
+it back from a renewal; a check that fails for another reason refuses. A
+session that already has a different topic is refused until it unlinks.
+
+**`handover --from tN`** names the previous lead's terminal on the caller's
+machine. Its single active binding moves to the caller when it is already
+this desk's lead topic, or, for a topic linked before lead topics existed,
+when the receiver finds that terminal live and labelled a lead of the same
+desk. An ended terminal holding an ordinary topic cannot be checked and is
+refused. A hub without `handover` gives its usual refusal, which the CLI turns
+into "The Telegram hub runs an older Telegram Control without lead topics.
+Nothing was moved."
+
+**`unlink`** keeps a lead binding (`"unlink": "kept"`), closing any other
+binding of the session as before. **`prune`** does not check a lead
+binding's terminal; it asks whether the desk still exists: on the receiver
+`<desk>/DESK.md`, on a two-way peer the new relay action `desk`, which
+answers `{"exists": bool}` for an absolute folder and reads nothing else.
+Only "does not exist" closes it; an older peer (which refuses the action), an
+unreachable one, or an unconfigured one keeps it. Owner's ad-hoc topics,
+`teardown` and `/teardown` are unchanged; a deleted lead topic leaves a
+revoked binding, and the desk's next lead link opens a new one.
+
+Not done here: the owner writing into a lead topic while no lead runs still
+gets `STALE_LINK`; `desk`'s renewal and session start do not yet call
+`link`/`handover` (workflow-design); hq-bot has no receiver config, so its
+leads (HQ, Tooling) cannot link until the hub moves there.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrLeadTopicTests`): labels parsed and carried through `inspect` and
+`peer_terminal`, an older peer stays ordinary; a lead link creates the
+topic in the space's group and re-linking reuses it, another desk gets its
+own; a resumed session and a renewal take the topic over, an older session
+cannot take it back; `handover` moves an ordinary topic from a live lead of
+the same desk and refuses a worker, another desk's terminal, an ended
+terminal and bad addresses; `unlink` keeps a lead topic and still closes a
+worker's; `prune` keeps a lead topic while `DESK.md` exists and closes it
+once removed, after which the next lead gets a new topic; a peer desk is
+checked through the relay and kept when the peer is old or unreachable; the
+relay `desk` action answers only for absolute folders; a peer lead is keyed
+by its machine; outbound and worker sessions cannot claim a lead topic; the
+CLI defaults the lead's name, adds the older-hub note, and refuses `--lead`,
+a missing `--name` and `handover` outside a lead. Nothing was run against a
+real receiver.

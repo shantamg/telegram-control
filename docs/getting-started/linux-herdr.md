@@ -143,6 +143,21 @@ Linking, text, voice notes, photos and unlink work, as posts the host sends
 over its own outbound connection. For a conversation on the go, run the work
 in a session on a two-way host instead.
 
+### Desk lead topics
+
+A Herdr terminal that `desk` labels `role=lead` with a `desk` folder links
+the desk's **lead topic**: one durable topic per desk, in the group mapped to
+its space. The receiver keys it by the peer machine and the desk folder
+(`controller_state` key `herdr-lead:<machine>:<desk>`), not by the agent
+process, so a restart, resume, `/clear` or renewal keeps the topic: the next
+lead session of that desk takes the binding over on `link`, or with
+`herdr-telegram handover --from tN`. The receiver reads the desk labels
+through its own `inspect` of the terminal, never from the request. `unlink`
+from a lead keeps the topic; `prune` closes it only when the desk's `DESK.md`
+is gone, which it asks the peer through the relay's `desk` action (an older
+peer, or one it cannot reach, keeps the topic). Outbound-only hosts cannot
+hold a lead topic.
+
 ## Roll out the same commands across the fleet
 
 Install Herdr Core and a Codex CLI that supports `--no-daemon` on each host.

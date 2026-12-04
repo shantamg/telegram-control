@@ -1216,3 +1216,324 @@ class HerdrSpaceGroupTests(unittest.TestCase):
             "address": "t1", "target_id": "t1:x", "cwd": "/srv", "status": "idle",
         }):
             self.assertIsNone(handoff.peer_terminal("peer", "t1").space)
+
+
+REAL_INSPECT = handoff.inspect_terminal
+
+
+class HerdrLeadTopicTests(unittest.TestCase):
+    """Lead topics: one durable topic per desk lead, keyed by machine and desk."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = DurableStore(self.root / "controller.sqlite3")
+        self.addCleanup(self.store.close)
+        for folder in ("lovely", "tc"):
+            (self.root / folder).mkdir()
+        self.store.authorize_and_bind_forum_workspace(
+            chat_id=-1001, display_name="Lovely", project_path=str(self.root / "lovely"),
+        )
+        self.store.authorize_and_bind_forum_workspace(
+            chat_id=-1003, display_name="Telegram Control", project_path=str(self.root / "tc"),
+        )
+        self.desk = self.root / "desks" / "tooling"
+        self.desk.mkdir(parents=True)
+        (self.desk / "DESK.md").write_text("# desk\n")
+        self.config = {
+            "spaces": {"Tooling": "Telegram Control"},
+            "peers": {
+                "peer": {"ssh": "tc-peer", "group": "Lovely"},
+                "mac": {"outbound_only": True, "group": "Lovely"},
+            },
+        }
+        relay = patch.object(handoff, "relay_configuration", side_effect=lambda: self.config)
+        relay.start()
+        self.addCleanup(relay.stop)
+        git = patch.object(handoff, "git_common_dir", return_value=None)
+        git.start()
+        self.addCleanup(git.stop)
+        self.live = {}
+        inspect = patch.object(handoff, "inspect_terminal", side_effect=self.inspect)
+        inspect.start()
+        self.addCleanup(inspect.stop)
+        self.threads = iter(range(7, 100))
+
+    def inspect(self, address, **_):
+        if address not in self.live:
+            raise StoreError(handoff.STALE_LINK)
+        return self.live[address]
+
+    def lead(self, address, session, *, created=1, desk=None, role="lead", name="tooling-lead"):
+        terminal = handoff.Terminal(
+            address, f"{address}:{session}", self.root, "idle", "Tooling",
+            desk=str(desk or self.desk), role=role, name=name, created_ms=created,
+        )
+        self.live[address] = terminal
+        return terminal
+
+    def end(self, terminal):
+        self.live.pop(terminal.address, None)
+
+    def link(self, terminal, request=None):
+        with patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+            handoff.bridge, "api_call", side_effect=lambda token, method, **params: (
+                {"type": "supergroup", "is_forum": True} if method == "getChat"
+                else {"message_thread_id": next(self.threads)}
+            ),
+        ) as api:
+            result = handoff.handle_action(self.store, terminal, {"action": "link", **(request or {})})
+        return result, [call.args[1] for call in api.call_args_list]
+
+    def binding(self, binding_id):
+        return self.store.resolve_surface_binding_by_id(binding_id)
+
+    def lead_binding_id(self):
+        return next(iter(handoff.lead_states(self.store)))
+
+    def texts(self):
+        return [
+            json.loads(row["params_json"]).get("text", row["method"])
+            for row in self.store.connection.execute(
+                "SELECT method, params_json FROM outbox_messages ORDER BY message_id"
+            )
+        ]
+
+    def test_desk_labels_come_from_herdr_and_the_peer_inspect(self):
+        labels = {"desk": "/home/u/desks/tooling", "role": "lead", "where": "Tooling / tooling-lead"}
+        self.assertEqual(
+            handoff.desk_labels({"created_ms": 5}, labels),
+            {"desk": "/home/u/desks/tooling", "role": "lead", "name": "tooling-lead", "created_ms": 5},
+        )
+        self.assertEqual(handoff.desk_labels({"name": "own"}, labels)["name"], "own")
+        for bad in ("relative/desk", "/home/u/../etc", "/a\nb", 3):
+            self.assertIsNone(handoff.desk_labels({}, {"desk": bad})["desk"])
+        self.assertIsNone(handoff.desk_labels({}, {"role": "Lead; rm"})["role"])
+        row = {
+            "address": "t1", "state": "live", "pid": os.getpid(), "created_ms": 9, "name": "tooling-lead",
+            "cwd": str(self.root), "status": {"app": "claude-code", "state": "idle"},
+            "labels": {"space": "Tooling", "desk": str(self.desk), "role": "lead"},
+        }
+        with patch.object(handoff, "inspect_terminal", REAL_INSPECT), patch.object(
+            handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}]
+        ), patch.object(
+            handoff, "agent_process", return_value=os.getpid()
+        ), patch.object(handoff, "provider_session_id", return_value=None), patch.dict(
+            os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}
+        ), patch("sys.stdin", io.StringIO(json.dumps({"action": "inspect", "address": "t1"}))):
+            answer = handoff.serve_relay(None)
+        self.assertEqual(
+            {key: answer[key] for key in ("desk", "role", "name", "created_ms")},
+            {"desk": str(self.desk), "role": "lead", "name": "tooling-lead", "created_ms": 9},
+        )
+        with patch.object(handoff, "relay_call", return_value={**answer, "target_id": "t1:x"}):
+            peer = handoff.peer_terminal("peer", "t1")
+        self.assertEqual((peer.desk, peer.role, peer.created_ms), (str(self.desk), "lead", 9))
+        self.assertEqual(handoff.lead_key(peer), f"herdr-lead:peer:{self.desk}")
+        # An older peer's inspect carries no desk labels: an ordinary session.
+        with patch.object(
+            handoff, "relay_call", return_value={"address": "t1", "target_id": "t1:x", "cwd": "/", "status": "idle"}
+        ):
+            self.assertFalse(handoff.is_lead(handoff.peer_terminal("peer", "t1")))
+
+    def test_a_lead_link_finds_or_creates_the_desks_topic_in_its_spaces_group(self):
+        first = self.lead("t1", "one")
+        result, methods = self.link(first)
+        self.assertEqual(methods, ["getChat", "createForumTopic"])
+        self.assertTrue(result["lead"])
+        binding = self.binding(self.lead_binding_id())
+        self.assertEqual((binding.chat_id, binding.display_name), (-1003, "tooling-lead"))
+        self.assertIn("lead topic of the desk", self.texts()[0])
+        state = handoff.read_state(self.store, f"herdr-lead::{self.desk}")
+        self.assertEqual(state, {"binding_id": binding.binding_id, "machine": "", "desk": str(self.desk),
+                                 "lead": "tooling-lead"})
+        again, methods = self.link(first)
+        self.assertEqual((methods, again["topic"]), ([], "tooling-lead"))
+        # Another desk's lead gets its own topic.
+        other_desk = self.root / "desks" / "hq"
+        other = self.lead("t2", "two", desk=other_desk, name="hq")
+        _, methods = self.link(other)
+        self.assertEqual(methods, ["getChat", "createForumTopic"])
+        self.assertEqual(len(handoff.lead_states(self.store)), 2)
+        self.assertEqual(self.binding(max(handoff.lead_states(self.store))).display_name, "hq (lead)")
+
+    def test_a_new_lead_session_takes_over_the_topic_after_restart_resume_or_clear(self):
+        old = self.lead("t1", "one", created=1)
+        self.link(old)
+        binding_id = self.lead_binding_id()
+        self.end(old)
+        # A resumed session in the same terminal is a new process: a new target id.
+        renewed = self.lead("t1", "resumed", created=2)
+        result, methods = self.link(renewed)
+        self.assertEqual(methods, [])
+        moved = self.binding(binding_id)
+        self.assertEqual((moved.state, moved.target_id), ("active", "t1:resumed"))
+        self.assertEqual(handoff.find_linked_topic(self.store, renewed).binding_id, binding_id)
+        self.assertIn("lead session is now Herdr terminal t1", self.texts()[-1])
+        # A renewal in a new terminal while the old one still runs: the newer one takes it.
+        newest = self.lead("t9", "renewal", created=3)
+        self.link(newest)
+        self.assertEqual(self.binding(binding_id).target_id, "t9:renewal")
+        # The older, still-running session cannot take it back.
+        with self.assertRaisesRegex(StoreError, "newer lead session of this desk"):
+            self.link(renewed)
+        self.assertEqual(self.binding(binding_id).target_id, "t9:renewal")
+        self.assertEqual(len(handoff.lead_states(self.store)), 1)
+
+    def test_handover_moves_the_binding_after_checking_both_terminals(self):
+        old = self.lead("t1", "one", created=1)
+        # A topic linked before lead topics existed: an ordinary binding.
+        self.store.ensure_surface_binding(-1003, "task", "Tooling lead", "herdr", old.target_id, 5)
+        new = self.lead("t2", "two", created=2)
+        result = handoff.handle_action(self.store, new, {"action": "handover", "previous": "t1"})
+        self.assertEqual((result["handover"], result["topic"]), ("moved", "Tooling lead"))
+        binding_id = self.lead_binding_id()
+        self.assertEqual(self.binding(binding_id).target_id, "t2:two")
+        # A worker of the same desk cannot take a lead topic.
+        worker = self.lead("t3", "three", role="worker", created=3)
+        with self.assertRaisesRegex(StoreError, "Only a desk lead"):
+            handoff.handle_action(self.store, worker, {"action": "handover", "previous": "t2"})
+        # An ordinary topic of a session that is not this desk's lead is refused.
+        stranger = self.lead("t4", "four", desk=self.root / "desks" / "other", created=4)
+        self.store.ensure_surface_binding(-1003, "task", "Other", "herdr", stranger.target_id, 6)
+        latest = self.lead("t5", "five", created=5)
+        with self.assertRaisesRegex(StoreError, "lead topic is 'Tooling lead'"):
+            handoff.handle_action(self.store, latest, {"action": "handover", "previous": "t4"})
+        self.store.connection.execute("DELETE FROM controller_state WHERE key GLOB 'herdr-lead:*'")
+        with self.assertRaisesRegex(StoreError, "not a lead of this desk"):
+            handoff.handle_action(self.store, latest, {"action": "handover", "previous": "t4"})
+        # An ended session cannot be checked, so an ordinary topic is not taken from it.
+        self.end(stranger)
+        with self.assertRaisesRegex(StoreError, "ended, so it cannot be checked"):
+            handoff.handle_action(self.store, latest, {"action": "handover", "previous": "t4"})
+        for bad in ("t5", "../t1", None):
+            with self.assertRaises(StoreError):
+                handoff.handle_action(self.store, latest, {"action": "handover", "previous": bad})
+
+    def test_unlink_by_a_lead_keeps_the_topic_and_by_others_closes_it(self):
+        lead = self.lead("t1", "one")
+        self.link(lead)
+        binding_id = self.lead_binding_id()
+        result = handoff.handle_action(self.store, lead, {"action": "unlink"})
+        self.assertEqual((result["unlink"], result["kept"]), ("kept", [binding_id]))
+        self.assertEqual(self.binding(binding_id).state, "active")
+        worker = handoff.Terminal("t2", "t2:w", self.root, "idle", "Tooling", desk=str(self.desk), role="worker")
+        self.live["t2"] = worker
+        self.link(worker, {"name": "Worker"})
+        closed = handoff.handle_action(self.store, worker, {"action": "unlink"})
+        self.assertEqual(closed["unlink"], "closed")
+        self.assertNotIn("kept", closed)
+
+    def test_prune_skips_a_lead_topic_while_its_desk_exists(self):
+        lead = self.lead("t1", "one")
+        self.link(lead)
+        binding_id = self.lead_binding_id()
+        self.end(lead)
+        kept = handoff.prune_topics(self.store)
+        self.assertEqual(kept["revoked"], [])
+        self.assertEqual(kept["bindings"][0]["reason"], "lead topic; the desk exists")
+        (self.desk / "DESK.md").unlink()
+        closed = handoff.prune_topics(self.store)
+        self.assertEqual(closed["revoked"], [binding_id])
+        self.assertIsNone(self.binding(binding_id))  # only active bindings resolve
+        self.assertEqual(self.store.connection.execute(
+            "SELECT state FROM surface_bindings WHERE binding_id = ?", (binding_id,)).fetchone()["state"], "revoked")
+        # The desk's next lead gets a new topic once the old one was closed.
+        (self.desk / "DESK.md").write_text("# desk\n")
+        _, methods = self.link(self.lead("t2", "two", created=2))
+        self.assertEqual(methods, ["getChat", "createForumTopic"])
+
+    def test_prune_asks_the_peer_whether_a_remote_desk_exists(self):
+        binding = self.store.ensure_surface_binding(-1001, "task", "lovely-lead", "herdr", "peer/t3:" + "a" * 64, 9)
+        self.store.connection.execute(
+            "INSERT INTO controller_state (key, value, updated_at) VALUES (?, ?, 0)",
+            ("herdr-lead:peer:/home/ubuntu/desks/lovely/lovely", json.dumps(
+                {"binding_id": binding.binding_id, "machine": "peer",
+                 "desk": "/home/ubuntu/desks/lovely/lovely", "lead": "lovely-lead"})),
+        )
+        with patch.object(handoff, "relay_call", return_value={"exists": True}) as call:
+            self.assertEqual(handoff.prune_topics(self.store)["revoked"], [])
+        call.assert_called_once_with(
+            "tc-peer", {"action": "desk", "desk": "/home/ubuntu/desks/lovely/lovely"}, timeout=20,
+        )
+        # An older peer refuses the question, or the peer is unreachable: keep.
+        for failure in (StoreError("Run this from an agent in a local Herdr terminal."),
+                        handoff.subprocess.TimeoutExpired("ssh", 20)):
+            with patch.object(handoff, "relay_call", side_effect=failure):
+                result = handoff.prune_topics(self.store)
+            self.assertEqual(result["revoked"], [])
+            self.assertEqual(result["bindings"][0]["reason"], "lead topic; the desk could not be checked")
+        with patch.object(handoff, "relay_call", return_value={"exists": False}):
+            self.assertEqual(handoff.prune_topics(self.store)["revoked"], [binding.binding_id])
+
+    def test_relay_answers_whether_a_desk_exists_and_nothing_else(self):
+        def ask(desk):
+            with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch(
+                "sys.stdin", io.StringIO(json.dumps({"action": "desk", "desk": desk}))
+            ):
+                return handoff.serve_relay(None)
+        self.assertEqual(ask(str(self.desk)), {"exists": True})
+        self.assertEqual(ask(str(self.root)), {"exists": False})
+        for bad in ("relative", f"{self.desk}/../tooling", None):
+            with self.assertRaisesRegex(StoreError, "absolute folder"):
+                ask(bad)
+
+    def test_a_two_way_peer_lead_is_keyed_by_its_machine(self):
+        terminal = handoff.Terminal(
+            "peer/t3", "peer/t3:" + "b" * 64, Path("/home/ubuntu/lovely"), "idle", "Tooling",
+            desk="/home/ubuntu/desks/lovely/lovely", role="lead", name="lovely-lead", created_ms=1,
+        )
+        request = {"action": "link", "address": "t3", "target_id": "t3:" + "b" * 64, "name": "lovely-lead"}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch(
+            "sys.stdin", io.StringIO(json.dumps(request))
+        ), patch.object(handoff, "peer_terminal", return_value=terminal), patch.object(
+            handoff.bridge, "CONFIG_DIR", self.root
+        ), patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+            handoff.bridge, "api_call", side_effect=[{"type": "supergroup", "is_forum": True}, {"message_thread_id": 7}],
+        ):
+            result = handoff.serve_relay("peer")
+        self.assertTrue(result["lead"])
+        state = handoff.read_state(self.store, "herdr-lead:peer:/home/ubuntu/desks/lovely/lovely")
+        self.assertEqual(state["machine"], "peer")
+
+    def test_outbound_and_non_lead_sessions_cannot_claim_a_lead_topic(self):
+        mac = handoff.Terminal("mac/t1", "mac/t1:" + "a" * 64, Path("/"), "outbound-only")
+        with self.assertRaisesRegex(StoreError, "can only post"):
+            handoff.handle_action(self.store, mac, {"action": "link", "name": "x", "lead": True}, outbound_only=True)
+        with self.assertRaisesRegex(StoreError, "Lead topics need a host"):
+            handoff.handle_action(self.store, mac, {"action": "handover", "previous": "t2"}, outbound_only=True)
+        with self.assertRaisesRegex(StoreError, "supports linking"):
+            handoff.outbound_terminal("mac", {"action": "handover", "address": "t1", "target_id": "t1:" + "a" * 64},
+                                      "Lovely")
+        worker = self.lead("t2", "w", role="worker")
+        with self.assertRaisesRegex(StoreError, "not a desk lead"):
+            handoff.handle_action(self.store, worker, {"action": "link", "name": "x", "lead": True})
+        self.assertEqual(handoff.lead_states(self.store), {})
+
+    def test_cli_names_a_lead_topic_and_refuses_lead_for_others(self):
+        lead = self.lead("t1", "one")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(handoff, "relay_configuration", return_value={"hub": "tc-hub"}), patch.object(
+            handoff, "current_terminal_address", return_value="t1"
+        ), patch.object(handoff, "relay_call", return_value={"topic": "tooling-lead", "url": "u"}) as call, patch(
+            "sys.argv", ["herdr-telegram", "link", "--lead"]
+        ), patch("sys.stdout", stdout):
+            self.assertEqual(handoff.main(), 0)
+        sent = call.call_args.args[1]
+        self.assertEqual((sent["name"], sent["lead"], sent["target_id"]), ("tooling-lead", True, lead.target_id))
+        # An older hub links an ordinary topic; the agent is told.
+        self.assertIn("ordinary topic", json.loads(stdout.getvalue())["note"])
+        self.lead("t2", "w", role="worker")
+        for argv, message in (
+            (["herdr-telegram", "link", "--lead"], "not a desk lead"),
+            (["herdr-telegram", "link"], "Pass --name"),
+            (["herdr-telegram", "handover", "--from", "t1"], "Only a desk lead"),
+        ):
+            stderr = io.StringIO()
+            with patch.object(handoff, "relay_configuration", return_value={"hub": "tc-hub"}), patch.object(
+                handoff, "current_terminal_address", return_value="t2"
+            ), patch.object(handoff, "relay_call") as call, patch("sys.argv", argv), patch("sys.stderr", stderr):
+                self.assertEqual(handoff.main(), 1)
+            call.assert_not_called()
+            self.assertIn(message, stderr.getvalue())
