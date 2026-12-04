@@ -19,6 +19,33 @@ The command identifies the agent from the terminal environment, checks its proce
 
 Keep working in the current conversation. The Telegram topic routes text and transcribed voice notes back to this pane. A prompt delivered from the topic contains a reply command for that message. For a Telegram prompt, use its reply command once with the actual answer on stdin. An incoming voice note already receives a spoken answer. For typed input requesting audio, append `:voice` to the reply ticket. This completes the turn. Then give the same answer in Herdr. Report any delivery error in Herdr.
 
+## A desk lead's topic
+
+A session whose Herdr terminal carries the desk labels `role=lead` and `desk`
+(set by `desk`) gets its desk's lead topic from `link`, with or without
+`--lead`; `--name` is optional and defaults to the lead's name:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" link --lead
+```
+
+The topic belongs to the desk, not to this process. It survives a restart,
+resume, `/clear` or renewal: the desk's next lead session runs `link` and
+takes it over, and the topic gets one line naming the new terminal. A lead
+renewing into a new terminal can also move it explicitly, naming the previous
+lead's terminal on the same machine:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" handover --from t1b
+```
+
+The receiver checks both terminals itself; an older session cannot take the
+topic back from a newer lead. `unlink` from a lead keeps the topic open for
+the next lead, and `prune` closes it only once the desk is gone. A lead on an
+outbound-only host such as the Mac cannot have a lead topic: replies cannot
+reach it, so it links an ordinary "posts only" topic. If the result carries a
+`note` that the hub has no lead topics yet, it linked an ordinary topic.
+
 ## Send a text message from Herdr
 
 Use this for plans, status reports and anything the user should read. Open the
@@ -102,7 +129,8 @@ It posts "This session ended; the topic is closed." and closes the topic. The
 history stays and nothing is deleted, so no confirmation is needed. It touches
 only this session's own topic, and it works from outbound-only hosts such as
 the Mac. The command returns `closed` with the revoked binding id, or `not
-linked`. A later `link` opens a new topic. If it reports that the hub runs an
+linked`. A later `link` opens a new topic. A desk lead's `unlink` returns
+`kept`: its topic stays for the desk's next lead. If it reports that the hub runs an
 older Telegram Control, the topic stays open until the receiver closes it;
 nothing else is needed. Telegram is optional: report a failure in one line and
 carry on.
