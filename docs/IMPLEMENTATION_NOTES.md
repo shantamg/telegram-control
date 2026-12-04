@@ -2630,6 +2630,51 @@ directory: refusal with holders, `--wait` proceeding once a slot frees, a
 killed holder's lease reclaimed, kill switch, light commands never blocked,
 and a real `claude -p` run following the deny message to `gate run`.
 
+`gate run` also prints one stderr warning, suggesting a built app, when its
+command is a Playwright run aimed at a Vite dev server. On mmc-bot a dev-server
+page made Chrome hold about 1.6 GB of deleted temp files in `/tmp`, against
+5-7 MB for a built app, and the disk filled. `playwright test` is found
+directly, as `node node_modules/.bin/playwright`, as `node .../cli.js` of
+`playwright` or `@playwright/test`, as `playwright@<version>`, behind `npx`,
+`pnpm exec`, `env`, `cross-env`, `dotenv` or `xvfb-run`, after `cd`, inside
+`sh -c`, `concurrently`, `npm-run-all`, `run-p` or `run-s`, and through
+package-manager scripts or binaries (`pnpm playwright test`). The
+package-manager directory options `-C`, `--dir`, `--prefix` and `--cwd` count
+anywhere before `--`, so `npm run e2e --prefix apps/web` reads that package's
+scripts and config. `xvfb-run` is recognised only by this warning; the gate's
+own classification of a command is unchanged. The config is `--config`/`-c`
+(a file, or a directory holding `playwright.config.*`) or the
+`playwright.config.*` in the directory Playwright runs in. Like Playwright, it
+does not look in parent directories, so a root config is not blamed for a run
+from `packages/api`. `package.json` is still searched upward, as npm does. The
+run counts as aimed at a dev server when any quoted branch of a `webServer`
+`command` reaches `vite` (bare, `dev` or `serve`), `astro dev`, `nuxt dev`,
+`nuxi dev`, `remix vite:dev`, `react-router dev` or `svelte-kit dev`, or when the
+base URL (`PLAYWRIGHT_BASE_URL`, `BASE_URL`, config `baseURL`) is a local port
+that `/proc` shows a Vite dev process listening on. The command word is the
+first word after the dev server's options, skipping the values of options such
+as `--port`, `--host`, `-c`/`--config` and `--mode`, so `vite --port 4173
+preview` is a built app. It only warns. It prints after admission, just before
+the command starts, so a refusal or `--wait` retry prints nothing extra. Any
+error inside it is swallowed and the exit code is the command's. `gate off` and
+nested runs print nothing. `gate job` runs `gate run --wait --pool job`, so its
+warning goes to the job's journal or log, not the terminal that started it.
+Only regular files are read (a FIFO or `/dev/stdin` passed as `--config`
+would block), as UTF-8 with undecodable bytes replaced. Config reads stop at
+64 KB and `package.json` reads at 1 MB, each script expands once, and
+`/proc/*/fd` is walked only when a wanted port is listening. The config scan
+uses regular expressions, not a JavaScript lexer: an unclosed string ends at
+its line (a template literal at the end of the file), so every scan is linear
+and a 64 KB config of unclosed quotes takes milliseconds. Known gaps: a regex
+literal containing `//`, `/*` or a quote can hide or invent a comment or
+string; `command: devCommand` (a variable) is not resolved; `pnpm --filter`
+and `npm --workspace` would need workspace resolution and are not followed; a
+`webServer` `cwd`, a ternary split over lines, `start-server-and-test`,
+`concurrently`'s `npm:` shorthand and arguments passed to a script after `--`
+are ignored; `vite <root>` is not seen as the dev server; the base-URL check
+works only on Linux. Verified with `tests/test_resource_gate.py` on the Mac,
+including a fake `/proc` tree.
+
 ## Re-approving pstack's Codex hooks after plugin updates
 
 Codex pins a plugin hook's approval to two hashes in `config.toml` under
