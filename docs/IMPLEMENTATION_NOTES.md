@@ -2729,3 +2729,57 @@ A waiter touches its marker on every poll. Queue order skips any waiter whose
 marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
+
+## The gate's hook is approved in Codex at install
+
+Codex runs a hook from a home's `hooks.json` only when that home's
+`config.toml` has a table `[hooks.state."<hooks.json path>:<event>:<group>:<handler>"]`
+whose `trusted_hash` matches the handler. The hash is the sha256 of the
+normalized hook as sorted, compact JSON (`hook_hash` in
+`codex-rs/hooks/src/engine/discovery.rs`, the same as
+`deploy/codex-plugin-trust.py` and `desk install-hooks`). Codex writes the
+table when the owner approves a hook in its `/hooks` screen. Before this change
+`gate install` never wrote it, so on a new host every Codex session ran without
+the gate until the owner approved it by hand in each Codex home.
+
+`gate install` now writes that table for the gate's own `PreToolUse` entry in
+every Codex home it edits. The key uses the resolved path of `hooks.json`,
+because Codex resolves it too (`/tmp` became `/private/tmp` on the Mac). Rules:
+
+- Only an entry equal to the gate's entry is trusted, at its current position,
+  with handler index 0. No other hook is ever trusted.
+- A table at that key with another hash belongs to an earlier gate command at
+  the same position. It trusts nothing, so its `trusted_hash` is replaced and
+  its other lines, such as `enabled = true`, are kept.
+- A table at that key with `enabled = false` is left alone.
+- A table under the same `hooks.json` prefix that holds only the gate's
+  current hash, at another position, is removed. The gate's entry moved.
+- Every other table is left byte for byte.
+- The first change copies `config.toml` to `config.toml.before-resource-gate`.
+  The write is atomic and is skipped if Codex changed the file meanwhile.
+
+Codex keys trust by position, so the installer now replaces an existing gate
+entry in place. It used to remove the entry and append a new one at the end.
+On hq-bot, where `PreToolUse` holds the gate and then desk's lead guard, the
+old installer would move the gate to the end at the next deploy. Desk's
+approval at index 1 would then sit on the gate's position, and neither hook
+would be trusted.
+
+`gate uninstall` removes the tables that hold only the gate's current hash
+under each home's `hooks.json` prefix. It deletes `config.toml` if install
+created the file and nothing else was added to it since. A table that Codex
+also marked `enabled = true` is kept. It trusts no handler once the entry is
+gone.
+
+Verified on the Mac with Codex 0.172, in throwaway homes that had their own
+`HOME`, so no real gate was touched:
+
+- The app-server's `hooks/list` reported the gate's hook as `trusted` after
+  install. With main's installer it was `untrusted`.
+- `codex exec` asked to run `npm test` got the gate's denial, without any
+  approval by hand. With main's installer, `npm test` ran.
+- In a home shaped like hq-bot's, the branch installer kept both hooks
+  `trusted`. Main's installer left the other hook `untrusted` and the gate
+  `modified`.
+- A second install changed nothing. Uninstall removed the hook and the
+  trust record, and `hooks/list` then listed no hooks.
