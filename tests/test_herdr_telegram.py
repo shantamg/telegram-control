@@ -864,26 +864,6 @@ class HerdrPruneTests(unittest.TestCase):
         # The closing line goes out before the close.
         self.assertEqual(self.store.claim_outbox("sender").method, "sendMessage")
 
-    def test_prune_all_closes_every_topic_for_a_hub_cutover(self):
-        live = self.bind("t1:alive", 7)
-        peer = self.bind("peer/t4:" + "a" * 64, 8)
-        mac = self.bind("mac/t5:" + "b" * 64, 9)
-        handoff.reserve_state(self.store, "herdr-lead:local:/desks/x", {"binding_id": live.binding_id, "desk": "/desks/x"})
-        with patch.object(handoff, "inspect_terminal") as inspect, patch.object(handoff, "relay_call") as call:
-            preview = handoff.prune_topics(self.store, everything=True, dry_run=True)
-            self.assertEqual(preview["would_revoke"], [live.binding_id, peer.binding_id, mac.binding_id])
-            self.assertEqual(self.outbox(), [])
-            result = handoff.prune_topics(self.store, everything=True)
-        # Nothing is checked: the cutover closes them all, without asking any host.
-        inspect.assert_not_called()
-        call.assert_not_called()
-        self.assertEqual(result["revoked"], [live.binding_id, peer.binding_id, mac.binding_id])
-        self.assertEqual({self.state(b) for b in (live, peer, mac)}, {"revoked"})
-        methods = [method for _, method, _ in self.outbox()]
-        self.assertEqual(methods.count("closeForumTopic"), 3)
-        self.assertNotIn("deleteForumTopic", methods)
-        self.assertIn("new hub", self.outbox()[0][2]["text"])
-
     def test_prune_keeps_a_binding_it_cannot_check(self):
         unreachable = self.bind("peer/t4:" + "a" * 64, 7)
         unconfigured = self.bind("gone-peer/t5:" + "b" * 64, 8)

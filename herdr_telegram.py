@@ -23,6 +23,7 @@ import helper_paths
 import herdr_photos
 import telegram_bridge as bridge
 import telegram_formatting
+import topic_icons
 import voice_responses
 from durable_store import DurableStore, HerdrReceiptStage, StoreError, SurfaceBinding
 
@@ -49,10 +50,6 @@ AGENT_PROGRAMS = {"claude-code": "claude"}
 STALE_LINK = "The linked Herdr agent changed or closed. Ask the running agent to continue in Telegram again."
 SESSION_ID = re.compile(r"[0-9a-fA-F-]{36}")
 ENDED_TEXT = "This session ended; the topic is closed."
-CUTOVER_TEXT = (
-    "Telegram Control moved to a new hub; this topic is closed and its history kept. "
-    "Ask the session to link again for a new topic."
-)
 OUTBOUND_IDLE_DAYS = 7
 # What a hub without `unlink` answers: the generic refusal, or the outbound one.
 OLD_HUB_REFUSALS = ("Unsupported Herdr action.", "This outbound Herdr relay supports")
@@ -813,8 +810,21 @@ def link_topic(
         state = {"chat_id": chat_id, "name": name}
         if not reserve_state(store, key, state):
             raise StoreError("Another request is creating this Herdr topic. Try opening the link again shortly.")
+        workspace = store.resolve_forum_workspace(chat_id)
+        # The icon recorded before the hub cutover deleted this desk's or
+        # this name's old topic, if any (topic_icons.py).
+        icon = topic_icons.icon_for(
+            workspace.display_name if workspace else "", name,
+            machine=terminal_machine(terminal.address) or topic_icons.local_machine(), desk=lead_desk,
+        )
         try:
-            topic = bridge.api_call(token, "createForumTopic", chat_id=chat_id, name=name)
+            try:
+                topic = bridge.api_call(token, "createForumTopic", chat_id=chat_id, name=name, **icon)
+            except bridge.BridgeError as exc:
+                if not icon or bridge.is_retryable_telegram_error(exc):
+                    raise
+                # A bot may set only Telegram's topic-icon stickers; never fail a link over an icon.
+                topic = bridge.api_call(token, "createForumTopic", chat_id=chat_id, name=name)
         except bridge.BridgeError as exc:
             if not bridge.is_retryable_telegram_error(exc):
                 store.connection.execute("DELETE FROM controller_state WHERE key = ?", (key,))
@@ -888,7 +898,7 @@ def tear_down_topic(
         raise
 
 
-def close_topic(store: DurableStore, binding: SurfaceBinding, text: str = ENDED_TEXT) -> bool:
+def close_topic(store: DurableStore, binding: SurfaceBinding) -> bool:
     """Revoke the route, post one closing line and close the topic. History stays.
 
     Closing is undone with reopenForumTopic and setting the binding active
@@ -908,7 +918,7 @@ def close_topic(store: DurableStore, binding: SurfaceBinding, text: str = ENDED_
             prefix = f"herdr-topic:{binding.binding_id}"
             now = time.time()
             store.enqueue_api_call(
-                f"{prefix}:ended", "sendMessage", {**scope, "text": text},
+                f"{prefix}:ended", "sendMessage", {**scope, "text": ENDED_TEXT},
                 serialize_key=prefix, now=now,
             )
             # Queued a second later so the closing line is claimed first.
@@ -1171,12 +1181,8 @@ def last_post(store: DurableStore, binding: SurfaceBinding) -> float:
 def prune_topics(
     store: DurableStore, *, address: str | None = None, dry_run: bool = False,
     outbound_idle_days: float = OUTBOUND_IDLE_DAYS, now: float | None = None,
-    everything: bool = False,
 ) -> dict:
     """Close the topics of ended sessions, checked here on the receiver.
-
-    `everything` is the hub cutover's one pass: every active Herdr topic
-    closes, lead topics and live sessions included, with CUTOVER_TEXT.
 
     The caller's word is never used: each binding is checked against Herdr.
     Outbound-only peers cannot be checked, so their topics close only after
@@ -1206,9 +1212,7 @@ def prune_topics(
         if binding is None:
             continue
         lead = leads.get(binding.binding_id)
-        if everything:
-            verdict, reason = "gone", "hub cutover: every topic closes"
-        elif lead is not None and isinstance(lead.get("desk"), str):
+        if lead is not None and isinstance(lead.get("desk"), str):
             # A desk's lead topic outlives its sessions; it closes with the desk.
             exists = desk_exists(str(lead.get("machine") or ""), lead["desk"])
             verdict = "gone" if exists is False else "unknown"
@@ -1234,9 +1238,58 @@ def prune_topics(
             closing.append(binding)
     if dry_run:
         return {"dry_run": True, "would_revoke": [b.binding_id for b in closing], "revoked": [], "bindings": checked}
-    text = CUTOVER_TEXT if everything else ENDED_TEXT
-    revoked = [binding.binding_id for binding in closing if close_topic(store, binding, text)]
+    revoked = [binding.binding_id for binding in closing if close_topic(store, binding)]
     return {"dry_run": False, "revoked": revoked, "bindings": checked}
+
+
+def retire_topics(
+    store: DurableStore, icons: Path, *, dry_run: bool, machine: str | None = None,
+) -> dict:
+    """Hub cutover only: delete every topic this receiver knows, keeping a record of their icons.
+
+    The dry run writes the icon record (topic_icons.py) and lists every topic
+    with its icon. The real run refuses unless that record exists and covers
+    every topic still here, then revokes their bindings and queues
+    deleteForumTopic for each. It is never run by install or by any other command.
+    """
+    machine = machine or topic_icons.local_machine()
+    topics = topic_icons.collect_topics(store, machine=machine, spaces=space_groups())
+    listing = [
+        {key: topic.get(key) for key in (
+            "group", "thread_id", "name", "kind", "machine", "desk", "space",
+            "icon_custom_emoji_id", "icon_color", "icon_known",
+        )}
+        for topic in topics
+    ]
+    if dry_run:
+        topic_icons.write_record(icons, topics, machine=machine)
+        return {"dry_run": True, "icons": str(icons), "would_delete": listing}
+    record = topic_icons.read_record(icons)
+    if record is None:
+        raise StoreError(f"No icon record at {icons}. Run retire-topics --dry-run first.")
+    recorded = {(t.get("chat_id"), t.get("thread_id")) for t in record["topics"] if isinstance(t, dict)}
+    missing = [t for t in topics if (t["chat_id"], t["thread_id"]) not in recorded]
+    if missing:
+        raise StoreError(
+            f"{len(missing)} topic(s) appeared since the icon record was written. Run retire-topics --dry-run again."
+        )
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        for topic in topics:
+            store.connection.execute(
+                "UPDATE surface_bindings SET state = 'revoked', updated_at = ? "
+                "WHERE chat_id = ? AND message_thread_id = ? AND state = 'active'",
+                (time.time(), topic["chat_id"], topic["thread_id"]),
+            )
+            store.enqueue_api_call(
+                f"retire-topic:{topic['chat_id']}:{topic['thread_id']}", "deleteForumTopic",
+                {"chat_id": topic["chat_id"], "message_thread_id": topic["thread_id"]},
+            )
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return {"dry_run": False, "icons": str(icons), "deleted": listing}
 
 
 def preview_topic_teardown(store: DurableStore, terminal: Terminal) -> dict:
@@ -2024,10 +2077,16 @@ def main() -> int:
     prune = commands.add_parser("prune", help="On the receiver: close the topics of ended Herdr sessions.")
     prune.add_argument("--address", metavar="MACHINE/tN", help="Check only this terminal's bindings.")
     prune.add_argument("--dry-run", action="store_true", help="Report what would close; change nothing.")
-    prune.add_argument("--all", dest="everything", action="store_true",
-                       help="Hub cutover only: close every active Herdr topic, lead topics and live sessions too.")
     prune.add_argument("--outbound-idle-days", type=float, default=OUTBOUND_IDLE_DAYS,
                        help="Close outbound-only topics after this many days without a post.")
+    retire = commands.add_parser(
+        "retire-topics",
+        help="Hub cutover only, on the old receiver: record every topic's icon, then delete every topic.")
+    retire.add_argument("--icons", type=Path, help="Icon record to write (dry run) or require (default: topic-icons.json in the config folder).")
+    retire.add_argument("--machine", help="This receiver's machine name, for its own terminals (default: hostname).")
+    retire_mode = retire.add_mutually_exclusive_group(required=True)
+    retire_mode.add_argument("--dry-run", action="store_true", help="Write the icon record and list every topic; delete nothing.")
+    retire_mode.add_argument("--delete", action="store_true", help="Delete every topic listed by the dry run.")
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
     relay.add_argument("--peer")
     args = parser.parse_args()
@@ -2039,6 +2098,9 @@ def main() -> int:
             return 0
         if args.command == "prune":
             print(json.dumps(run_prune(args)))
+            return 0
+        if args.command == "retire-topics":
+            print(json.dumps(run_retire_topics(args), ensure_ascii=False))
             return 0
         if args.terminal is not None and not lead_action(args):
             raise StoreError(EXPLICIT_REFUSAL)
@@ -2119,7 +2181,19 @@ def run_prune(args: argparse.Namespace) -> dict:
     with DurableStore(database) as store:
         return prune_topics(
             store, address=args.address, dry_run=args.dry_run,
-            outbound_idle_days=args.outbound_idle_days, everything=getattr(args, "everything", False),
+            outbound_idle_days=args.outbound_idle_days,
+        )
+
+
+def run_retire_topics(args: argparse.Namespace) -> dict:
+    if hub_configured():
+        raise StoreError("Run retire-topics on the Telegram receiver; this host relays to a hub.")
+    database = bridge.CONFIG_DIR / "controller.sqlite3"
+    if not database.is_file():
+        raise StoreError("This host has no Telegram Control store; run retire-topics on the receiver.")
+    with DurableStore(database) as store:
+        return retire_topics(
+            store, args.icons or topic_icons.icons_path(), dry_run=args.dry_run, machine=args.machine,
         )
 
 
