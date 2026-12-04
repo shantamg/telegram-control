@@ -2535,7 +2535,7 @@ duplicate replies, exact-topic revocation and local session termination.
 A disposable sleep terminal on Core 0.1.22 also returned `finished` with the
 reason `killed` before its test record was removed.
 
-Herdr checks upstream main at most once per five minutes after a successful check. Pending receiver reloads and failed checks are retried on the next invocation. Removing .last-update-check in the install directory forces a refresh. Launch codex-review for a read-only shell or codex-writer from a linked feature worktree for workspace-write. These shell modes do not restrict independently authorized connectors. Herdr resume preserves the role. The tree reads full terminal records and matches spawn labels against older parents. A parent's creation timestamp distinguishes identical addresses on different machines for new cross-machine spawns.
+Herdr checks upstream main at most once per five minutes, whether the last check succeeded or failed. Pending receiver reloads are retried on the next invocation. Removing .last-update-check in the install directory forces a refresh. Launch codex-review for a read-only shell or codex-writer from a linked feature worktree for workspace-write. These shell modes do not restrict independently authorized connectors. Herdr resume preserves the role. The tree reads full terminal records and matches spawn labels against older parents. A parent's creation timestamp distinguishes identical addresses on different machines for new cross-machine spawns.
 
 ## Standalone Herdr text and button questions
 
@@ -3488,3 +3488,49 @@ Verified: `tests/test_herdr_spawn.py` now runs herdr-spawn with
 install's 0, `local_bin_first`, and a dispatched command that receives
 `~/.local/bin` first when it starts with `PATH=/usr/bin:/bin`. A real `check`
 on hq-bot reports `terminal_path.ok: true`.
+
+## Self-update stays quiet, borrows the installed release, leaves no downloads
+
+Akasha's availability timer on mmc-bot runs `herdr-telegram alert-owner` every
+five minutes, and its log showed `Cloning into
+'.../.download-*/checkout/vendor/ai-accounts'`. alert-owner fetches nothing
+itself. Every installed command goes through `deploy/herdr-run.py`, whose
+`refresh` checks origin main at most every five minutes and, when main has
+moved, clones the new release, ai-accounts submodule included, before it
+dispatches. The log line came from the update to cd4bc2f at 12:28 PST on
+2026-12-04. A clone happens once per new main, not on every call, and mmc-bot
+had no `.download-*` directories left (260 MB in the install directory, 24
+releases). What did need fixing:
+
+- git's progress went to the dispatched command's stderr, so the clone looked
+  like alert-owner's own output. `git()` now captures it and puts only the last
+  line in the "update check failed" message.
+- The new release was cloned from the network in full. It now clones with
+  `--reference-if-able` the installed release, and submodules borrow from that
+  release's own modules (`submodule.alternateLocation=superproject`,
+  `alternateErrorStrategy=info`, so a release without them falls back to a
+  plain clone). Before the rename, every repository is repacked and its
+  `objects/info/alternates` removed, so deleting an old release never breaks a
+  newer one.
+- A failed check was retried on every call, paying the network timeouts each
+  time. `.last-update-check` is now touched before the check, so a failure
+  waits out the same five minutes. A pending receiver reload still retries
+  on every call.
+- A download killed mid-clone (a timer's stop timeout, for example) left its
+  temporary directory behind. SIGTERM now unwinds through the
+  `TemporaryDirectory` during the update. Each check also removes `.download-*`
+  older than an hour, under the update lock, so only a dead updater's leftovers
+  match.
+
+Takes effect once a host self-updates. No reinstall and no restart.
+
+Verified: `tests/test_herdr_host.py`. The existing update test now asserts an
+empty stderr on the call that installs a new release, removal of a two-hour-old
+`.download-*` while a fresh one stays, and no retry on the call after a failed
+check. A new test builds an upstream with a real submodule. The update's stderr
+is empty, the new release's submodule is checked out, no `alternates` remain,
+and both repositories pass `git fsck` after the old release is deleted. Both
+tests fail against the previous `herdr-run.py`, one with the same `Submodule
+'vendor/ai-accounts' ... registered` text Akasha saw. A scratch run showed the
+superproject and the submodule both pointing at the installed release's
+objects before dissociation.

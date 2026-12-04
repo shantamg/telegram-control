@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -166,8 +167,17 @@ class HerdrHostInstallTest(unittest.TestCase):
                 return subprocess.run([str(binary / "herdr-telegram"), "new"], input="voice",
                                       text=True, capture_output=True, env=env, check=True)
 
-            self.assertEqual(invoke().stdout, "new voice\n")
+            stale, current = deploy / ".download-killed", deploy / ".download-running"
+            stale.mkdir()
+            current.mkdir()
+            os.utime(stale, (time.time() - 7200,) * 2)
+            first_call = invoke()
+            self.assertEqual(first_call.stdout, "new voice\n")
+            # The update's git output stays out of the dispatched command's stderr.
+            self.assertEqual(first_call.stderr, "")
             self.assertEqual((deploy / "app").resolve(), deploy / ("app-" + revision))
+            self.assertFalse(stale.exists())
+            self.assertTrue(current.exists())
             self.assertEqual(invoke().stderr, "")
             repo.rename(root / "offline")
             self.assertEqual(invoke().stderr, "")
@@ -175,6 +185,72 @@ class HerdrHostInstallTest(unittest.TestCase):
             result = invoke()
             self.assertEqual(result.stdout, "new voice\n")
             self.assertIn("Using the installed release", result.stderr)
+            # A failed check is not retried on the next call.
+            self.assertEqual(invoke().stderr, "")
+
+    def test_update_borrows_installed_submodules_and_keeps_releases_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "home"
+            deploy = home / ".local/share/telegram-control"
+            deploy.mkdir(parents=True)
+            binary = home / ".local/bin"
+            binary.mkdir(parents=True)
+            env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME="", XDG_DATA_HOME="",
+                       PATH=str(binary) + os.pathsep + os.environ["PATH"],
+                       GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="protocol.file.allow",
+                       GIT_CONFIG_VALUE_0="always", GIT_AUTHOR_NAME="Host test",
+                       GIT_AUTHOR_EMAIL="host@example.test", GIT_COMMITTER_NAME="Host test",
+                       GIT_COMMITTER_EMAIL="host@example.test")
+            for name, body in (("hc", "exit 0"), ("systemctl", "exit 1")):
+                (binary / name).write_text("#!/bin/sh\n" + body + "\n")
+                (binary / name).chmod(0o755)
+            codex = home / ".local/share/herdr-tools/bin/codex"
+            codex.parent.mkdir(parents=True)
+            codex.write_text("#!/bin/sh\necho --no-daemon\n")
+            codex.chmod(0o755)
+
+            def git(cwd, *args):
+                return subprocess.check_output(["git", *args], cwd=cwd, env=env, text=True,
+                                               stderr=subprocess.PIPE).strip()
+
+            accounts = root / "ai-accounts"
+            accounts.mkdir()
+            git(accounts, "init", "-b", "main")
+            (accounts / "README").write_text("accounts\n")
+            git(accounts, "add", ".")
+            git(accounts, "commit", "-m", "Accounts")
+            repo = root / "upstream"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            for folder in ("deploy", "skills"):
+                shutil.copytree(herdr_host.ROOT / folder, repo / folder)
+            (repo / "telegram_control.py").touch()
+            helper = repo / "herdr_telegram.py"
+            helper.write_text("print('old')\n")
+            git(repo, "submodule", "--quiet", "add", str(accounts), "vendor/ai-accounts")
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "First release")
+            first = deploy / "app-first"
+            git(root, "clone", "--quiet", "--recurse-submodules", str(repo), str(first))
+            subprocess.run([sys.executable, str(first / "deploy/herdr-host.py"), "install"],
+                           check=True, env=env, capture_output=True)
+            helper.write_text("print('new')\n")
+            git(repo, "commit", "-am", "Second release")
+            release = deploy / ("app-" + git(repo, "rev-parse", "HEAD"))
+
+            result = subprocess.run([str(binary / "herdr-telegram")], text=True,
+                                    capture_output=True, env=env, check=True)
+
+            self.assertEqual((result.stdout, result.stderr), ("new\n", ""))
+            self.assertEqual((deploy / "app").resolve(), release)
+            self.assertEqual((release / "vendor/ai-accounts/README").read_text(), "accounts\n")
+            self.assertEqual(list(deploy.glob(".download-*")), [])
+            self.assertEqual(list(release.glob(".git/**/objects/info/alternates")), [])
+            # The new release stands alone once the one it borrowed from is gone.
+            shutil.rmtree(first)
+            git(release, "fsck", "--no-progress")
+            git(release / "vendor/ai-accounts", "fsck", "--no-progress")
 
 
 class HerdrHostSkillCheckTest(unittest.TestCase):

@@ -3,27 +3,69 @@
 import fcntl
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
+# A download older than this was left by a killed updater: the lock is held while one runs.
+STALE_DOWNLOAD_SECONDS = 3600
+# Submodules borrow objects from the installed release's own submodules when it has them.
+BORROW_SUBMODULES = ("-c", "submodule.alternateLocation=superproject",
+                     "-c", "submodule.alternateErrorStrategy=info")
+
 
 def git(checkout, *args, timeout=30):
-    return subprocess.check_output(
-        ["git", "-C", str(checkout), *args], text=True, timeout=timeout,
+    """Run git quietly: its progress must not reach the stderr of the command being dispatched."""
+    result = subprocess.run(
+        ["git", "-C", str(checkout), *args], text=True, timeout=timeout, capture_output=True,
         stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    ).strip()
+    )
+    if result.returncode:
+        detail = (result.stderr.strip().splitlines() or ["no output"])[-1]
+        raise ValueError(f"git {args[0]} exited {result.returncode}: {detail}")
+    return result.stdout.strip()
+
+
+def remove_stale_downloads(deploy, now):
+    for directory in deploy.glob(".download-*"):
+        try:
+            if now - directory.lstat().st_mtime > STALE_DOWNLOAD_SECONDS:
+                shutil.rmtree(directory)
+        except OSError:
+            pass
+
+
+def download(deploy, app, origin, revision, release):
+    """Stage `revision` beside the installed release, fetching only what that release lacks."""
+    with tempfile.TemporaryDirectory(prefix=".download-", dir=deploy) as directory:
+        staged = Path(directory) / "checkout"
+        git(deploy, "clone", "--quiet", "--no-checkout", "--single-branch", "--branch", "main",
+            "--reference-if-able", str(app.resolve()), "--", origin, str(staged), timeout=120)
+        git(staged, "checkout", "--quiet", "--detach", revision)
+        git(staged, *BORROW_SUBMODULES, "submodule", "--quiet", "update", "--init", "--recursive",
+            timeout=120)
+        # Copy the borrowed objects in, so deleting an old release never breaks this one.
+        dissociate = 'git repack -a -d -q && rm -f "$(git rev-parse --git-path objects/info/alternates)"'
+        git(staged, "submodule", "--quiet", "foreach", "--recursive", dissociate, timeout=120)
+        git(staged, "repack", "-a", "-d", "-q", timeout=120)
+        (staged / ".git/objects/info/alternates").unlink(missing_ok=True)
+        staged.rename(release)
 
 
 def refresh(deploy):
     app = deploy / "app"
     with (deploy / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        remove_stale_downloads(deploy, time.time())
         checked = deploy / ".last-update-check"
         restart = deploy / ".receiver-reload-pending"
         if checked.exists() and not restart.exists() and 0 <= time.time() - checked.stat().st_mtime < 300:
             return
+        # A failed check waits out the same five minutes instead of retrying on every call.
+        checked.touch()
         remote = git(app, "ls-remote", "--exit-code", "origin", "refs/heads/main", timeout=8)
         revision, ref = remote.split()
         if ref != "refs/heads/main" or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
@@ -32,13 +74,7 @@ def refresh(deploy):
             release = deploy / ("app-" + revision)
             origin = git(app, "remote", "get-url", "origin")
             if not release.exists():
-                with tempfile.TemporaryDirectory(prefix=".download-", dir=deploy) as directory:
-                    staged = Path(directory) / "checkout"
-                    git(deploy, "clone", "--quiet", "--no-checkout", "--single-branch",
-                        "--branch", "main", "--", origin, str(staged), timeout=120)
-                    git(staged, "checkout", "--quiet", "--detach", revision)
-                    git(staged, "submodule", "update", "--init", "--recursive", timeout=120)
-                    staged.rename(release)
+                download(deploy, app, origin, revision, release)
             if git(release, "rev-parse", "HEAD") != revision:
                 raise ValueError("Versioned checkout has an unexpected revision")
             if sys.platform.startswith("linux") and subprocess.run(
@@ -58,7 +94,6 @@ def refresh(deploy):
                             "--reason", "Apply updated Herdr integration"],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             restart.unlink()
-        checked.touch()
 
 
 def local_bin_first(path, home):
@@ -76,10 +111,14 @@ def main():
     os.environ["PATH"] = local_bin_first(os.environ.get("PATH", os.defpath), Path.home())
     # Launchers call this script through the stable app symlink.
     deploy = Path(__file__).absolute().parents[2]
+    # A stopped job (a timer's timeout, say) unwinds, so its download directory is removed.
+    previous = signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     try:
         refresh(deploy)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"Herdr update check failed. Using the installed release. {exc}", file=sys.stderr)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     app = deploy / "app"
     name = sys.argv[1]
     if name in ("herdr-show", "herdr-spawn", "herdr-tree", "herdr-resume"):
