@@ -61,7 +61,44 @@ Put `{"hub":"receiver-ssh-alias"}` in the peer's
 ```
 
 The group is a default for links from that peer. Use an exact group name when
-the peer serves multiple projects. Start a session on the peer in Herdr and ask
+the peer serves multiple projects.
+
+### Route each Herdr space to its own group
+
+The receiver's `herdr-relay.json` may also map Herdr spaces to groups, so a
+session's topic opens in its space's group on every host:
+
+```json
+{
+  "spaces": {
+    "Tooling": "Telegram Control",
+    "Akasha": "Scheduler 4",
+    "Lovely": "Lovely"
+  },
+  "peers": {
+    "peer-name": {
+      "ssh": "peer-ssh-alias",
+      "script": "/absolute/peer/path/herdr_telegram.py",
+      "group": "Lovely"
+    },
+    "mac": {"outbound_only": true, "group": "Lovely", "groups": ["Telegram Control"]}
+  }
+}
+```
+
+Keys are Herdr space names (the terminal's `space` or `agent.space_name`
+label). Values are the display names of groups bound on the receiver. Bind
+each target group in Telegram first: add the bot as an admin that can manage
+topics and bind the group to Telegram Control. A mapped group that is not
+bound is skipped. A new link picks its group in this order: an explicit
+`--group`; the group mapped to the session's space; the bound group whose
+project path contains the session's working directory; the peer's `group`.
+The receiver reads a two-way peer's space itself, through the relay's
+`inspect`. Without a `spaces` key, or for a peer too old to report its space,
+links choose their group exactly as before. Existing topics stay in their
+group: Telegram cannot move a topic.
+
+Start a session on the peer in Herdr and ask
 it to continue in Telegram. The receiver checks the peer's live terminal and
 agent identity before linking, forwarding a turn, or accepting a reply.
 
@@ -77,8 +114,12 @@ its dedicated, restricted SSH key a peer entry with `"outbound_only": true`
 and a `group` naming its private forum. The receiver uses that key to
 identify the host. The host's launcher checks the agent locally, and the
 receiver sends photos and voice notes to that agent's exact active binding.
-New topics for this peer open in its configured group. These topics
-receive posts from Herdr. The conversation continues in Herdr itself.
+New topics for this peer open in its configured group. The receiver
+cannot check an outbound host's space, so a space it reports moves a topic
+only when the mapped group is on the peer's `groups` allow-list (the example
+above lets the Mac's Tooling sessions open in "Telegram Control"); otherwise
+the topic opens in `group`. An explicit `--group` must be `group` or on that
+list. These topics receive posts from Herdr. The conversation continues in Herdr itself.
 
 ## Roll out the same commands across the fleet
 

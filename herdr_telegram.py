@@ -72,6 +72,22 @@ class Terminal:
     target_id: str
     cwd: Path
     status: str
+    # The Herdr space the session runs in (labels `space` or `agent.space_name`).
+    space: str | None = None
+
+
+SPACE_NAME_LIMIT = 64
+
+
+def space_name(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    name = " ".join(value.split())
+    return name if 0 < len(name) <= SPACE_NAME_LIMIT else None
+
+
+def terminal_space(labels: dict) -> str | None:
+    return space_name(labels.get("space")) or space_name(labels.get("agent.space_name"))
 
 
 def hc(*args: str, timeout: int = 8) -> dict:
@@ -227,15 +243,16 @@ def inspect_terminal(address: str, *, from_agent: bool = False) -> Terminal:
     core_id = (hc("server", "status").get("core") or {}).get("id")
     if not core_id or not started:
         raise StoreError("Could not identify the running Herdr agent.")
+    labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
     identity = [
         core_id, address, row["created_ms"], pid, started, status["app"],
-        provider_session_id(pid, status["app"], row.get("labels") or {}),
+        provider_session_id(pid, status["app"], labels),
     ]
     digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     cwd = (row.get("foreground") or {}).get("cwd") or row.get("cwd")
     if not cwd or not Path(cwd).is_absolute():
         raise StoreError("The Herdr terminal's working directory is unavailable.")
-    return Terminal(address, f"{address}:{digest}", Path(cwd), status["state"])
+    return Terminal(address, f"{address}:{digest}", Path(cwd), status["state"], terminal_space(labels))
 
 
 def relay_configuration() -> dict:
@@ -275,7 +292,11 @@ def peer_terminal(machine: str, address: str) -> Terminal:
     row = relay_call(peers[machine]["ssh"], {"action": "inspect", "address": address}, timeout=20)
     if row["address"] != address or not row["target_id"].startswith(f"{address}:"):
         raise StoreError(STALE_LINK)
-    return Terminal(f"{machine}/{address}", f"{machine}/{row['target_id']}", Path(row["cwd"]), row["status"])
+    # An older peer's inspect has no space; the receiver then routes as before.
+    return Terminal(
+        f"{machine}/{address}", f"{machine}/{row['target_id']}", Path(row["cwd"]), row["status"],
+        space_name(row.get("space")),
+    )
 
 
 def linked_terminal(binding: SurfaceBinding) -> Terminal:
@@ -305,7 +326,41 @@ def git_common_dir(path: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def select_group(store: DurableStore, cwd: Path, name: str | None) -> int:
+def space_groups() -> dict | None:
+    """The receiver's `spaces` map (Herdr space -> group display name), if any."""
+    spaces = relay_configuration().get("spaces")
+    return spaces if isinstance(spaces, dict) else None
+
+
+def mapped_group(space: str | None) -> str | None:
+    spaces = space_groups()
+    if not space or spaces is None:
+        return None
+    group = spaces.get(space)
+    if group is None:
+        group = next(
+            (value for key, value in spaces.items()
+             if isinstance(key, str) and key.casefold() == space.casefold()),
+            None,
+        )
+    return group if isinstance(group, str) and group.strip() else None
+
+
+def routes_by_space(terminal: Terminal) -> bool:
+    """Space routing applies only when the receiver has a map and the session has a space."""
+    return bool(terminal.space) and space_groups() is not None
+
+
+def select_group(
+    store: DurableStore, cwd: Path, name: str | None, *,
+    space: str | None = None, default: str | None = None,
+) -> int:
+    """Choose the forum group for a new link.
+
+    Order: the exact `name`; then the group the receiver's `spaces` map gives
+    for `space`, when it is bound; then the workspace matching `cwd` (project
+    path, then git common dir); then the exact `default`, the peer's group.
+    """
     workspaces = store.connection.execute(
         """
         SELECT w.* FROM forum_workspaces AS w
@@ -316,9 +371,16 @@ def select_group(store: DurableStore, cwd: Path, name: str | None) -> int:
         ORDER BY w.display_name, w.chat_id
         """
     ).fetchall()
+    def named(group: str) -> list:
+        return [row for row in workspaces if group.casefold() == row["display_name"].casefold()]
+
     if name:
-        matches = [row for row in workspaces if name.casefold() == row["display_name"].casefold()]
+        matches = named(name)
     else:
+        mapped = mapped_group(space)
+        # A mapped group that is not bound here yet falls through to the old order.
+        if mapped and len(named(mapped)) == 1:
+            return int(named(mapped)[0]["chat_id"])
         cwd = cwd.resolve()
         containing = []
         for row in workspaces:
@@ -334,6 +396,8 @@ def select_group(store: DurableStore, cwd: Path, name: str | None) -> int:
                 row for row in workspaces
                 if common and git_common_dir(Path(row["project_path"])) == common
             ]
+        if not matches and default:
+            matches = named(default)
     if len(matches) == 1:
         return int(matches[0]["chat_id"])
     choices = ", ".join(row["display_name"] for row in matches or workspaces)
@@ -380,7 +444,7 @@ def find_linked_topic(store: DurableStore, terminal: Terminal) -> SurfaceBinding
 
 def link_topic(
     store: DurableStore, terminal: Terminal, title: str, group: str | None, *,
-    outbound_only: bool = False,
+    outbound_only: bool = False, default_group: str | None = None,
 ) -> SurfaceBinding:
     name = " ".join(title.split())
     if not name or len(name) > 128:
@@ -401,7 +465,9 @@ def link_topic(
         )
         state = None
     if state is None:
-        chat_id = select_group(store, terminal.cwd, group)
+        chat_id = select_group(
+            store, terminal.cwd, group, space=terminal.space, default=default_group,
+        )
         token = bridge.read_token()
         chat = bridge.api_call(token, "getChat", chat_id=chat_id)
         if (
@@ -1094,11 +1160,14 @@ def queue_photo(store: DurableStore, terminal: Terminal, request: dict) -> dict:
 
 def handle_action(
     store: DurableStore, terminal: Terminal, request: dict, *, outbound_only: bool = False,
+    default_group: str | None = None,
 ) -> dict:
+    """`default_group` comes from the receiver's peer config, never from the request."""
     action = request["action"]
     if action == "link":
         binding = link_topic(
-            store, terminal, request["name"], request.get("group"), outbound_only=outbound_only,
+            store, terminal, request["name"], request.get("group"),
+            outbound_only=outbound_only, default_group=default_group,
         )
         return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding)}
     if action == "reply":
@@ -1120,7 +1189,9 @@ def handle_action(
     if action not in {"teardown", "end-session"}:
         raise StoreError("Unsupported Herdr action.")
     if outbound_only and action == "end-session":
-        chat_id = select_group(store, terminal.cwd, request["group"])
+        chat_id = select_group(
+            store, terminal.cwd, request["group"], space=terminal.space, default=default_group,
+        )
         # Include revoked bindings so a confirmed, queued delete can be checked again.
         scope = store.connection.execute(
             "SELECT 1 FROM surface_bindings WHERE target_type = ? AND target_id = ? AND chat_id = ? "
@@ -1153,10 +1224,15 @@ def finish_session_teardown(terminal: Terminal, deletion: dict) -> dict:
     return {**deletion, "session": "ended"}
 
 
-def outbound_terminal(peer: str, request: dict, group: str | None) -> Terminal:
+def outbound_terminal(
+    peer: str, request: dict, group: str | None, groups: object = None,
+) -> Terminal:
     # The forced SSH command identifies the peer. Its local launcher checks
     # agent identity before sending. The receiver scopes posts to that exact
-    # agent's binding and new links to the group configured for this key.
+    # agent's binding and new links to the group configured for this key, or
+    # to a group on the key's `groups` allow-list. The receiver cannot inspect
+    # an outbound peer, so a claimed space counts only when its mapped group is
+    # on that list.
     action, address, identity = request["action"], request["address"], request.get("target_id")
     if action not in {"link", "photo", "voice", "text", "unlink", "end-session"}:
         raise StoreError(
@@ -1168,15 +1244,26 @@ def outbound_terminal(peer: str, request: dict, group: str | None) -> Terminal:
         or not isinstance(identity, str) or not re.fullmatch(rf"{address}:[a-f0-9]{{64}}", identity)
     ):
         raise StoreError(STALE_LINK)
+    allowed = [group] if group else []
+    if isinstance(groups, list):
+        allowed += [name for name in groups if isinstance(name, str) and name.strip()]
+    allowed_names = {name.casefold() for name in allowed}
+    space = None
     if action in {"link", "end-session"}:
         requested_group = request.get("group")
         if not group or (
             requested_group is not None
-            and (not isinstance(requested_group, str) or requested_group.casefold() != group.casefold())
+            and (not isinstance(requested_group, str) or requested_group.casefold() not in allowed_names)
         ):
             raise StoreError("Choose the Telegram group configured for this outbound Herdr peer.")
-        request["group"] = group
-    return Terminal(f"{peer}/{address}", f"{peer}/{identity}", Path("/"), "outbound-only")
+        claimed = space_name(request.get("space"))
+        mapped = mapped_group(claimed)
+        if requested_group is None and mapped and mapped.casefold() in allowed_names:
+            # select_group tries the mapped group, then the peer's group.
+            space, request["group"] = claimed, None
+        elif requested_group is None:
+            request["group"] = group
+    return Terminal(f"{peer}/{address}", f"{peer}/{identity}", Path("/"), "outbound-only", space)
 
 
 def serve_relay(peer: str | None) -> dict:
@@ -1200,6 +1287,7 @@ def serve_relay(peer: str | None) -> dict:
                 "target_id": terminal.target_id,
                 "cwd": str(terminal.cwd),
                 "status": terminal.status,
+                "space": terminal.space,
             }
         if action != "deliver" or terminal.target_id != request.get("target_id"):
             raise StoreError(STALE_LINK)
@@ -1208,7 +1296,7 @@ def serve_relay(peer: str | None) -> dict:
     peer_config = relay_configuration().get("peers", {}).get(peer, {})
     outbound_only = peer_config.get("outbound_only") is True
     if outbound_only:
-        terminal = outbound_terminal(peer, request, peer_config.get("group"))
+        terminal = outbound_terminal(peer, request, peer_config.get("group"), peer_config.get("groups"))
     else:
         try:
             terminal = peer_terminal(peer, address)
@@ -1221,10 +1309,15 @@ def serve_relay(peer: str | None) -> dict:
             return {"unlink": "closed" if pruned["revoked"] else "not linked", "revoked": pruned["revoked"]}
         if terminal.target_id != f"{peer}/{request['target_id']}":
             raise StoreError(STALE_LINK)
-        if action == "link" and not request.get("group"):
+        # The space came from the receiver's own inspect. Without a `spaces`
+        # map, or from an older peer, the peer's group stands in for --group.
+        if action == "link" and not request.get("group") and not routes_by_space(terminal):
             request["group"] = peer_config.get("group")
     with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
-        return handle_action(store, terminal, request, outbound_only=outbound_only)
+        return handle_action(
+            store, terminal, request, outbound_only=outbound_only,
+            default_group=peer_config.get("group"),
+        )
 
 
 def dispatch_installed_script(script: Path, command: str) -> None:
@@ -1287,6 +1380,9 @@ def main() -> int:
         hub = relay_configuration().get("hub")
         if hub:
             request.update(address=terminal.address, target_id=terminal.target_id)
+            if terminal.space:
+                # Older hubs ignore it; a two-way hub reads the space itself.
+                request["space"] = terminal.space
             try:
                 result = relay_call(hub, request, timeout=220)
             except StoreError as exc:

@@ -2896,3 +2896,58 @@ only its own binding and is idempotent; a two-way `unlink` of an ended
 session is checked by the receiver; both refusals of an older hub become the
 clean error; the CLI `prune` refuses on a host that relays to a hub. Nothing
 was run against a real receiver.
+
+## Herdr spaces choose the topic's group
+
+Every link used to open in the receiver's one bound group: `select_group`
+matched only an explicit name or the cwd, and the relay filled a missing
+group from the peer's `group` before `select_group` ran, so a peer never
+reached the cwd match at all. On 2026-12-04 all three peers named "Lovely".
+
+`Terminal.space` comes from the Herdr labels `space`, else
+`agent.space_name` (whitespace collapsed, 1 to 64 characters, else `None`).
+The relay's `inspect` returns it, and `peer_terminal` reads it, so the
+receiver learns a two-way peer's space itself. The receiver's
+`herdr-relay.json` may carry `"spaces": {"<space>": "<group display name>"}`
+(exact key first, then case-insensitive). `select_group(store, cwd, name, *,
+space, default)` tries, in order: the exact `name`; the mapped group, when
+exactly one bound group has that name (a mapped group not bound yet falls
+through); the cwd match (project path, then git common dir), as before; the
+exact `default`. Errors are unchanged.
+
+Space routing applies only when the receiver has a `spaces` dict **and** the
+session has a space (`routes_by_space`). Otherwise `serve_relay` still puts
+the peer's `group` into the request as before, so a hub without `spaces` and
+a peer that reports no space choose exactly as today. The peer default
+reaches `select_group` as `handle_action(default_group=...)`, a keyword the
+receiver fills from its own peer config; a request field of that name is
+ignored.
+
+Outbound-only peers cannot be inspected, so their space is a claim. The peer
+entry may list `"groups": [...]`. `outbound_terminal(peer, request, group,
+groups)` accepts an explicit group equal to `group` or on `groups`
+(case-insensitive). With no explicit group, a claimed `space` is honoured only
+if its mapped group is on that list: the terminal carries the space and the
+request's group is cleared, so `select_group` tries the mapped group, then
+`group`. Otherwise the group is forced to `group` as before. `end-session`
+resolves its scope the same way, so it finds a topic opened in a mapped
+group. The CLI on a host with a `hub` now sends `space` with each request;
+older hubs ignore unknown fields, and a two-way hub uses its own `inspect`.
+The Mac's `mac-relay-entry.py` (outside the repo) must pass `space` for Mac
+sessions to use a mapped group. Mixed versions: an old peer's `inspect` lacks
+`space` (routes as before); an old receiver ignores `space` in requests and in
+`inspect` replies. No schema, card kind or worker-side code changed.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrSpaceGroupTests`): labels give the space; `inspect` returns it and
+`peer_terminal` reads it; space Akasha maps to "Scheduler 4" over a matching
+cwd and the peer default, and an explicit `--group` still wins; `link_topic`
+creates the topic in the mapped group; an unmapped space (or a mapped group
+not bound) falls back to the cwd, then to the peer default; an outbound peer
+cannot claim a group outside `groups`, cannot pass `default_group`, and with
+only `group` keeps today's behaviour; outbound `end-session` finds the topic
+in its mapped group; a hub without `spaces` and a peer that sends no space
+choose as before. Nothing was run against a real receiver. To deploy: bind
+the target groups in Telegram, then add `spaces` (and the Mac's `groups`) to
+the receiver's `herdr-relay.json`, keeping a `.before-spaces` copy; undo by
+restoring it.
