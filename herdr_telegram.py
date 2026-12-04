@@ -21,6 +21,7 @@ import time
 import detached_worker
 import helper_paths
 import herdr_photos
+import owner_alert
 import telegram_bridge as bridge
 import telegram_formatting
 import topic_icons
@@ -1965,7 +1966,7 @@ def serve_relay(peer: str | None) -> dict | None:
 
 
 # Peer actions that name no terminal, by action name: handler(peer, request).
-# The owner-alert branch (tooling/owner-alert) belongs here, so an alert from a
+# owner-alert (registered below serve_owner_alert) is one, so an alert from a
 # pull peer reaches it through `watch` exactly as a pushed one does.
 PEER_REQUEST_HANDLERS: dict = {}
 
@@ -2008,6 +2009,34 @@ def serve_peer_request(peer: str, request: dict, *, size: int = 0) -> dict:
             store, terminal, request, outbound_only=outbound_only,
             default_group=peer_config.get("group"),
         )
+
+
+def serve_owner_alert(peer: str | None, request: dict) -> dict:
+    """A peer's unattended job alerts the owner: one plain message, owner's private chat only."""
+    if peer is None:
+        raise StoreError("Owner alerts are sent from a peer to the receiver, not the other way.")
+    if peer not in relay_configuration().get("peers", {}):
+        raise StoreError("This Herdr relay peer is not configured on the receiver.")
+    with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+        return owner_alert.queue_owner_alert(store, bridge.load_config(), peer, request)
+
+
+def send_owner_alert(request: dict) -> dict:
+    """Deliver through the relay hub (pushed, or spooled for a pull hub), or queue locally on the receiver."""
+    if hub_configured():
+        return hub_call(request, timeout=40)
+    try:
+        config = bridge.load_config()
+    except bridge.BridgeError:
+        raise owner_alert.NotConfigured(
+            "Telegram is not configured here: no receiver pairing and no relay hub in herdr-relay.json."
+        ) from None
+    with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+        return owner_alert.queue_owner_alert(store, config, owner_alert.local_source(), request)
+
+
+# Pushed over a peer's relay key or pulled by `watch`, an alert is served the same way.
+PEER_REQUEST_HANDLERS["owner-alert"] = serve_owner_alert
 
 
 def dispatch_installed_script(script: Path, command: str) -> None:
@@ -2087,9 +2116,16 @@ def main() -> int:
     retire_mode = retire.add_mutually_exclusive_group(required=True)
     retire_mode.add_argument("--dry-run", action="store_true", help="Write the icon record and list every topic; delete nothing.")
     retire_mode.add_argument("--delete", action="store_true", help="Delete every topic listed by the dry run.")
+    alert = commands.add_parser(
+        "alert-owner",
+        help="From an unattended job: message only the owner when a watched state changes.",
+    )
+    owner_alert.add_arguments(alert)
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
     relay.add_argument("--peer")
     args = parser.parse_args()
+    if args.command == "alert-owner":
+        return owner_alert.run(args, send_owner_alert)
     try:
         if args.command == "relay":
             result = serve_relay(args.peer)

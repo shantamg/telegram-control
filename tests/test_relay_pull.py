@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import herdr_telegram as handoff
+import owner_alert
 import relay_poll
 from durable_store import DurableStore, StoreError
 
@@ -352,6 +353,51 @@ class HubPollTests(PullRelayCase):
                 old_peer_backoff=0.01, sessions=1,
             )
         self.assertIn("no watch yet", log.call_args[0][1])
+
+    def test_a_pull_peers_alert_owner_is_spooled_and_delivered(self):
+        # One process plays both sides: the peer spools (hub_mode pull) and the
+        # hub serves mmc-bot's alert through watch into its own outbox.
+        self.relay_config({"hub_mode": "pull", "peers": {"mmc-bot": {"ssh": "tc-mmc", "pull": True}}})
+        outcome = {}
+
+        def job():
+            outcome["text"] = owner_alert.alert(
+                "site", "down", "reservations site is down", send=handoff.send_owner_alert,
+                directory=self.root / "alerts",
+            )
+
+        stop = threading.Event()
+        poller = threading.Thread(target=relay_poll.watch_peer, args=("mmc-bot", "tc-mmc"), kwargs={
+            "stop": stop, "connect": lambda alias: self.peer_process(),
+        })
+        with patch.object(handoff.bridge, "load_config", return_value={"chat_id": 4242, "owner_user_id": 4242}):
+            caller = threading.Thread(target=job)
+            caller.start()
+            poller.start()
+            try:
+                caller.join(40)
+            finally:
+                stop.set()
+                poller.join(30)
+        self.assertEqual(outcome["text"], "site down: down queued")
+        with DurableStore(self.config / "controller.sqlite3") as store:
+            rows = store.connection.execute(
+                "SELECT operation_id, params_json FROM outbox_messages WHERE operation_id GLOB 'owner-alert:*'"
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["operation_id"].startswith("owner-alert:mmc-bot:site:"))
+        params = json.loads(rows[0]["params_json"])
+        self.assertEqual(params["chat_id"], 4242)
+        self.assertIn("reservations site is down", params["text"])
+        self.assertEqual(handoff.pending_requests(), [])
+
+    def test_a_pull_peers_alert_with_no_hub_is_queued_not_failed(self):
+        self.relay_config({"hub_mode": "pull"})
+        with patch.object(handoff, "PULL_WAIT", 0.3):
+            text = owner_alert.alert("site", "down", "x", send=handoff.send_owner_alert, directory=self.root / "alerts")
+        self.assertEqual(text, "site down: down queued for the hub")
+        [entry] = handoff.pending_requests()
+        self.assertEqual(entry["request"]["action"], "owner-alert")
 
     def wait_for(self, condition, seconds: float = 30) -> None:
         deadline = time.monotonic() + seconds

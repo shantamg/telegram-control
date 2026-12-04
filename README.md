@@ -164,6 +164,10 @@ the bot or delete the group in Telegram after cleanup finishes.
   [linux-herdr](docs/getting-started/linux-herdr.md)).
   Typed messages in two-way topics receive a queued receipt that updates on
   delivery and becomes the answer. Use `/status` for the terminal address.
+- An unattended job (a systemd timer, cron) can alert only the owner, in the
+  bot's private chat, when a check goes down, stays down, or recovers:
+  `herdr-telegram alert-owner --key KEY --state down|up`. See
+  [owner alerts](docs/guides/owner-alerts.md).
 - Optional detached workers use tmux for work that must outlive one turn. The
   parent starts and briefs a worker, then finishes instead of polling its tmux
   pane. After a reboot, Telegram Control resumes the exact provider session and
@@ -246,6 +250,7 @@ policy. In particular:
 - [Telegram group and topic setup](docs/getting-started/telegram-group.md)
 - [Providers and optional capabilities](docs/guides/providers-and-capabilities.md)
 - [Customization](docs/guides/customization.md)
+- [Owner alerts from unattended jobs](docs/guides/owner-alerts.md)
 - [Security model](docs/reference/security.md)
 - [Telegram message style](docs/TELEGRAM_MESSAGE_STYLE.md)
 - [GitHub maintainer setup](docs/contributing/maintainer-setup.md)
@@ -266,7 +271,7 @@ policy. In particular:
 | Help, formatting, inventory, and voice UI | `telegram_help.py`, `telegram_formatting.py`, `workspace_catalog.py`, `voice_settings.py`, `voice_responses.py` |
 | Optional Control router | `router_contract.py`, `router_eval.py`, `discovery.py` |
 | Agent-scoped Telegram capabilities | `agent_telegram.py`, `skills/` |
-| Herdr topics across hosts: links, posts, relay, pull relay | `herdr_telegram.py`, `relay_poll.py` (`deploy/telegram-relay-poll.service`), [hub cutover runbook](docs/guides/hub-cutover.md) |
+| Herdr topics across hosts: links, posts, relay, pull relay, topic icons | `herdr_telegram.py`, `relay_poll.py`, `topic_icons.py` (`deploy/telegram-relay-poll.service`), [hub cutover runbook](docs/guides/hub-cutover.md) |
 | Per-host admission gate for heavy agent work (`gate`) | `deploy/resource-gate.py`, installed by `deploy/herdr-host.py install` |
 | Default Telegram group artwork | `assets/telegram-control-group-icon.png` |
 | Tests and exact mechanism history | `tests/`, `docs/IMPLEMENTATION_NOTES.md` |

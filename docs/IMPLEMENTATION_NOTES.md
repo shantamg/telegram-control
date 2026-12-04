@@ -3055,23 +3055,51 @@ again on the next session. The keyed actions (`text`, `voice`, `photo`
 with their keys; `link` reusing the active binding) are idempotent; a
 `reply` would be queued again.
 
-**alert-owner (tooling/owner-alert) is not in this base.** The hook is
-`PEER_REQUEST_HANDLERS`: on rebase, its `serve_owner_alert` registers as
-`PEER_REQUEST_HANDLERS["owner-alert"]` instead of the early branch in
-`serve_relay`, and `send_owner_alert` must call `hub_call(request,
-timeout=40)` when `hub_configured()` instead of reading `hub` itself, or a
-pull peer falls through to "not configured".
+**alert-owner (merged from tooling/owner-alert, #50).** `serve_owner_alert`
+is registered as `PEER_REQUEST_HANDLERS["owner-alert"]`, so a pushed alert
+and one pulled by `watch` are served by the same code with the peer name the
+hub supplies. `send_owner_alert` calls `hub_call(request, timeout=40)`
+whenever `hub_configured()`: a pull peer spools the alert and, if the hub
+has not answered in 30 s, `alert()` records it as sent with the outcome
+`queued for the hub`; its event id makes the receiver's
+`owner-alert:<source>:<key>:<event>` operation deliver it once. The peer's
+forced command now refuses an `owner-alert` sent into it with the generic
+"supports only …" (the #50 test asserting its own wording was updated).
 
-**`prune --all`.** For the one-pass cutover (owner, 2026-12-04: start fresh),
-`prune_topics(everything=True)` closes every active Herdr binding, lead
-topics and live sessions included, without checking any host, with the line
-`CUTOVER_TEXT`. Same close as prune (revoke, one line, `closeForumTopic`;
-never delete), and `--dry-run` lists `would_revoke`.
+**Hub cutover: delete every topic, keep the icons** (owner, 2026-12-04:
+fresh start, option B). `herdr-telegram retire-topics --dry-run` (in
+`topic_icons.py` and `retire_topics`) lists every topic the receiver knows
+in its active bound groups: every `surface_bindings` thread above 1 in any
+state, plus threads seen only in `telegram_updates` (topics made by hand),
+minus those whose `deleteForumTopic` the outbox already sent. The Bot API
+cannot read a topic's icon, so the icon comes from the receiver's stored
+updates: `forum_topic_created` (on the service message, or as
+`reply_to_message` of ordinary messages in the topic) gives name,
+`icon_color` and `icon_custom_emoji_id`; the latest `forum_topic_edited`
+wins for the emoji (`""` = removed) and name. A topic with no such message
+is `icon_known: false`. Each entry also has `kind` (`lead` from the
+`herdr-lead:*` rows, `herdr`, or `other`), `machine` (the peer, or
+`--machine`/the hostname for the receiver's own terminals), `desk`, and
+`space` (inverse of the receiver's `spaces` map). The dry run writes this to
+`topic-icons.json` (0600) and queues nothing. `--delete` refuses without
+that record or if a topic appeared since, then in one transaction revokes
+every active binding on those threads and queues `deleteForumTopic` as
+`retire-topic:<chat>:<thread>` (plain outbox calls the running sender
+already handles; a missing topic converges). It is its own command: no
+install or other command runs it. Group photos are not touched.
+
+On the new hub, `link_topic` passes `topic_icons.icon_for(group, name,
+machine, desk)` to `createForumTopic`: a lead topic takes the recorded lead
+icon of the same desk (same machine first, else the only one), any topic the
+recorded icon of the same name in the same group. If Telegram rejects the
+icon (a bot may only use the forum-topic icon stickers; `icon_color` is one
+of six values), the topic is created without it. This replaces the earlier
+`prune --all` (close), which is gone.
 
 Runbook: [docs/guides/hub-cutover.md](guides/hub-cutover.md).
 
-Verified with unit tests (`tests/test_relay_pull.py`, 21; `HerdrPruneTests`
-gains `prune --all`): no hub returns `queued` within the wait, exit 0, the
+Verified with unit tests (`tests/test_relay_pull.py`, 23;
+`tests/test_topic_icons.py`, 10): no hub returns `queued` within the wait, exit 0, the
 request kept; an answer reaches the waiting caller and is cleaned up; an
 error answer raises; a duplicate, unknown, collected or malformed answer is
 ignored or refused; the sweep; push unchanged without `hub_mode`; prune
@@ -3083,5 +3111,134 @@ peers marked pull with a valid alias; a repeated request runs once per peer;
 errors become error answers; the handler hook; against real peer processes,
 five requests answered in order, a session killed mid-request resumes
 without loss or a second run, a crashed caller's request answered once over
-two sessions, an older peer recognised and backed off. Nothing was run
+two sessions, an older peer recognised and backed off; a pull peer's
+`alert-owner` spooled, collected by a real watch session and queued once to
+the owner's chat on the hub, and with no hub reported `queued for the hub`.
+Icons: the latest edit wins and an empty edit clears; lead, Herdr and
+hand-made topics are listed with icons, space and desk, already-deleted and
+unbound-group topics left out, unseen ones `icon_known: false`; the dry run
+writes a 0600 record and queues nothing; `--delete` refuses without the
+record or with a new topic, then revokes and queues one delete per topic;
+refused on a relaying host and absent from `herdr-host.py`; `icon_for`
+matches a lead by desk and a topic by group and name; a link passes the icon
+to `createForumTopic` and retries without it when Telegram rejects it. Nothing was run
 against a real hub, peer or Telegram.
+
+## The gate's hook is approved in Codex at install
+
+Codex runs a hook from a home's `hooks.json` only when that home's
+`config.toml` has a table `[hooks.state."<hooks.json path>:<event>:<group>:<handler>"]`
+whose `trusted_hash` matches the handler. The hash is the sha256 of the
+normalized hook as sorted, compact JSON (`hook_hash` in
+`codex-rs/hooks/src/engine/discovery.rs`, the same as
+`deploy/codex-plugin-trust.py` and `desk install-hooks`). Codex writes the
+table when the owner approves a hook in its `/hooks` screen. Before this change
+`gate install` never wrote it, so on a new host every Codex session ran without
+the gate until the owner approved it by hand in each Codex home.
+
+`gate install` now writes that table for the gate's own `PreToolUse` entry in
+every Codex home it edits. The key uses the resolved path of `hooks.json`,
+because Codex resolves it too (`/tmp` became `/private/tmp` on the Mac). Rules:
+
+- Only an entry equal to the gate's entry is trusted, at its current position,
+  with handler index 0. No other hook is ever trusted.
+- A table at that key with another hash belongs to an earlier gate command at
+  the same position. It trusts nothing, so its `trusted_hash` is replaced and
+  its other lines, such as `enabled = true`, are kept.
+- A table at that key with `enabled = false` is left alone.
+- A table under the same `hooks.json` prefix that holds only the gate's
+  current hash, at another position, is removed. The gate's entry moved.
+- Every other table is left byte for byte.
+- The first change copies `config.toml` to `config.toml.before-resource-gate`.
+  The write is atomic and is skipped if Codex changed the file meanwhile.
+
+Codex keys trust by position, so the installer now replaces an existing gate
+entry in place. It used to remove the entry and append a new one at the end.
+On hq-bot, where `PreToolUse` holds the gate and then desk's lead guard, the
+old installer would move the gate to the end at the next deploy. Desk's
+approval at index 1 would then sit on the gate's position, and neither hook
+would be trusted.
+
+`gate uninstall` removes the tables that hold only the gate's current hash
+under each home's `hooks.json` prefix. It deletes `config.toml` if install
+created the file and nothing else was added to it since. A table that Codex
+also marked `enabled = true` is kept. It trusts no handler once the entry is
+gone.
+
+Verified on the Mac with Codex 0.172, in throwaway homes that had their own
+`HOME`, so no real gate was touched:
+
+- The app-server's `hooks/list` reported the gate's hook as `trusted` after
+  install. With main's installer it was `untrusted`.
+- `codex exec` asked to run `npm test` got the gate's denial, without any
+  approval by hand. With main's installer, `npm test` ran.
+- In a home shaped like hq-bot's, the branch installer kept both hooks
+  `trusted`. Main's installer left the other hook `untrusted` and the gate
+  `modified`.
+- A second install changed nothing. Uninstall removed the hook and the
+  trust record, and `hooks/list` then listed no hooks.
+
+## Owner alerts from unattended jobs (December 2026)
+
+Every `herdr-telegram` command needed a live Herdr agent, so a systemd timer
+could not tell the owner a website was down (the 2026-12-03 reservations
+outage went unnoticed for 6 h 20 min). `herdr-telegram alert-owner --key K
+--state down|up [--text T] [--remind-minutes N]` (`owner_alert.py`) is
+dispatched before `main` inspects a terminal, so it needs none.
+
+**Sender.** One JSON record per key under
+`$XDG_STATE_HOME/telegram-control/owner-alerts/` (default
+`~/.local/state/…`), updated under an `flock` on `.lock`. `transition`
+starts a new record on each state change and `due` decides what to send:
+an un-notified `down` sends the down alert, a notified `down` sends a
+reminder once `last_sent` is `--remind-minutes` old, an un-notified `up`
+that follows a notified outage sends the recovery with
+`since - down_since`. A first `up`, or an `up` after an outage the owner
+never heard about, is recorded as already notified. The record keeps the
+last hour of send times across changes, so a flapping key stays limited (6
+per key per hour); `.overall.json` limits all keys to 20 per hour. A
+message that is limited or fails is not marked notified and is retried on
+the next run. Each message gets an event id stored in the record before
+sending and reused on retries.
+
+**Transport.** With `hub` in `herdr-relay.json` (or `hub_mode: pull`, see
+the pull relay notes), `send_owner_alert` calls `hub_call(…, timeout=40)` with `{"action":"owner-alert","key","event","text"}`.
+Without a hub but with a paired `config.json`, the host is the receiver and
+the message is queued locally under the short hostname. Otherwise it raises
+`NotConfigured`.
+
+**Receiver.** `serve_relay` handles `owner-alert` before it reads
+`address`, so the action needs no terminal. `serve_owner_alert` refuses
+the hub→peer direction (no `--peer`) and peers not in `peers`.
+`queue_owner_alert` accepts exactly the four keys, a key matching the
+text-key pattern and an event id of `[a-z0-9-]{1,40}`, and sends to
+`config["chat_id"]` only if it is positive and equals `owner_user_id`
+(a private chat with the owner, never a group). It cleans the text
+(printable characters only, no bidi overrides, whitespace collapsed),
+prefixes the authenticated peer name, caps it at 1,000 characters, sends
+no `parse_mode`, and disables link previews. Operation id
+`owner-alert:<peer>:<key>:<event>` makes a retry a no-op. A
+`controller_state` row `owner-alert-rate:<peer>` caps each peer at 30 per
+hour. Opening the action to outbound-only peers does not change
+`outbound_terminal`'s list: the other actions still go through it.
+
+**Failure semantics.** `owner_alert.run` catches everything and exits 0
+with one `alert-owner: …` line on stderr. Only argparse errors (bad key,
+state, missing flag, non-positive interval) exit 2.
+
+**Mixed versions.** No schema change, no new card kind and no worker-side
+code: the receiver handles the action in the per-call relay process, and
+the outbox carries an ordinary `sendMessage`. An older receiver fails the
+request with a `KeyError` on `address`; the sender logs it, keeps the alert
+pending and retries each run until the receiver is updated.
+
+**Example.** `docs/examples/owner-alert/` has `owner-alert-check KEY
+COMMAND...` (exit 0 is up; the last five output lines become the detail)
+and a 60 s user service and timer. `docs/guides/owner-alerts.md` explains
+installation. Verified with `tests/test_owner_alert.py`: change-only
+alerts, reminder spacing and its option, recovery duration, no recovery
+for an unreported outage, retry with the same event id, per-key and
+overall limits, text cleaning and caps, the receiver's owner-only chat and
+field allow-list, peer relay from two-way and outbound-only peers, refusal
+of unknown peers and the hub direction, and the not-configured exit 0 via
+a real subprocess.

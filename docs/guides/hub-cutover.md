@@ -2,13 +2,20 @@
 
 This runbook moves the single Telegram Control receiver (the hub: it holds the
 bot token and polls Telegram) from lovely-bot to hq-bot, and starts the topics
-fresh. It is one cutover, not a staged migration. Owner decision, 2026-12-04:
-roll everything out at once; every existing Telegram topic is closed, and
-every session links again in the new system.
+fresh. It is one cutover, not a staged migration. Owner decisions,
+2026-12-04: roll everything out at once and start fresh; old topics are
+**deleted** (option B), and "I do want to keep the icons that we've set up."
 
-- Every Herdr topic on the old hub is **closed in one pass**, not deleted:
-  history stays, and Telegram's `reopenForumTopic` (or the topic menu's
-  "Reopen topic") undoes it.
+- **Icons first.** Before anything is deleted, every topic's icon
+  (`icon_custom_emoji_id`, `icon_color`) is written to `topic-icons.json`
+  with what the topic was: its group, the space that group maps to, and for
+  a desk lead topic its machine and desk. New lead topics and topics with the
+  same name in the same group get those icons back. Group photos are not
+  touched.
+- **Every topic the old hub knows is deleted in one explicit step**
+  (`herdr-telegram retire-topics --delete`), after a dry run that lists each
+  one with its icon. Deletion removes the history and cannot be undone. It is
+  its own command: no install, update or other command runs it.
 - The old store is **archived, not migrated**. No binding, lead record or
   queued message moves to hq-bot.
 - After the switch, every desk lead links its lead topic again, and any other
@@ -37,7 +44,8 @@ the owner's on the Mac).
 
 ## Before the window
 
-1. **Code.** The pull relay (`tooling/telegram-hub-pull`), unlink and prune
+1. **Code.** The pull relay with topic retirement and alert-owner
+   (`tooling/telegram-hub-pull`, which includes #50), unlink and prune
    (`tooling/telegram-unlink`), space groups (`tooling/telegram-space-groups`),
    and lead topics (`tooling/telegram-lead-topics`, `-lead-explicit`) are merged
    into `main`. Every host runs that release:
@@ -79,10 +87,15 @@ the owner's on the Mac).
 
 Run these before the window. Each only reads, or runs in a temp folder.
 
-1. **The old hub's close list (HQ, on lovely-bot).**
-   `herdr-telegram prune --all --dry-run` prints every active Herdr topic as
-   `would_revoke`, with names. Nothing is queued. Keep the output: it is the
-   rollback list.
+1. **The delete list and the icon record (HQ, on lovely-bot).**
+   `herdr-telegram retire-topics --dry-run --machine lovely-bot > ~/retire-dry-run.json`
+   writes `~/.config/telegram-bridge/topic-icons.json` and prints
+   `would_delete`: every topic with group, name, kind (`lead`, `herdr`,
+   `other`), machine, desk, space, `icon_custom_emoji_id`, `icon_color` and
+   `icon_known`. Nothing is queued. The owner reads the list. A topic whose
+   icon the receiver never saw (`icon_known: false`) is one the owner may
+   want to note by hand; Telegram offers no call that reads an icon, so the
+   record comes from the service messages the receiver stored.
 2. **Watch reachability (HQ, on hq-bot), per bot peer:**
 
    ```sh
@@ -102,23 +115,27 @@ Run these before the window. Each only reads, or runs in a temp folder.
 ## The cutover, in order
 
 Tell the owner not to type in any topic from step 1 until step 8.
+Every step is a separate, explicit action; none of them runs from an install.
 
-1. **Close every old topic in one pass (HQ, owner OK, on lovely-bot).**
-   `herdr-telegram prune --all > ~/telegram-cutover-closed.json`. Every active
-   Herdr binding is revoked, and each topic gets one line ("Telegram Control
-   moved to a new hub; this topic is closed and its history kept. Ask the
-   session to link again for a new topic.") and is closed. Nothing is deleted.
-   Topics that are not Herdr topics (if the dry run's store had any) are left;
-   the owner closes them by hand in Telegram.
+1. **Record icons, then delete every old topic (HQ, owner's explicit OK, on
+   lovely-bot).** Run the dry run again so the record is current
+   (`retire-topics --dry-run --machine lovely-bot`), keep a copy of
+   `topic-icons.json` outside the config folder, then
+   `herdr-telegram retire-topics --delete > ~/retire-deleted.json`. It refuses
+   if the record is missing or a topic appeared since the dry run. Every
+   binding on those topics is revoked and one `deleteForumTopic` is queued per
+   topic; lovely-bot's running sender sends them.
 2. **Drain, then stop lovely-bot's receiver (HQ).** Wait until
    `python3 ~/.local/share/telegram-control/app/telegram_control.py status`
-   shows the outbox empty (the closing lines and closes have gone out) and no
+   shows the outbox empty (every `deleteForumTopic` has gone out) and no
    leased inbox, router, agent or outbox work. Then
    `systemctl --user disable --now telegram-control.service`. This is the one
    intended direct stop: the receiver is being retired, and nothing is in
    flight once drained.
 3. **Archive lovely-bot's store (HQ).** Move, do not delete:
    `mv ~/.config/telegram-bridge ~/.config/telegram-bridge.before-hq-$(date +%F)`.
+   Copy `topic-icons.json` from the archive to hq-bot's
+   `~/.config/telegram-bridge/topic-icons.json` (HQ, through `hc`).
    Then recreate `~/.config/telegram-bridge/` holding only the peer config of
    step 5. The archive keeps the token copy, store and old relay config for
    rollback; remove the token from it only after the cutover is confirmed.
@@ -129,7 +146,8 @@ Tell the owner not to type in any topic from step 1 until step 8.
    else handles it. Then `systemctl --user enable --now telegram-control.service`
    and, with hq-bot's `herdr-relay.json` from "Before the window",
    `systemctl --user enable --now telegram-relay-poll.service` (copied from
-   `deploy/`). hq-bot starts with a fresh store: no topics, no bindings.
+   `deploy/`). hq-bot starts with a fresh store: no topics, no bindings, and
+   the icon record in its config folder.
 5. **Peers switch to pull (HQ).** On mmc-bot and lovely-bot, keep a copy and
    write the pull config:
 
@@ -159,7 +177,11 @@ Tell the owner not to type in any topic from step 1 until step 8.
      reply reaches the session. From the Mac, one `link` and one `text` arrive
      in a "· mac, posts only" topic.
    - Every desk lead runs `herdr-telegram link --lead` (or `desk` does it at
-     its next lead start). Any other session links when it next wants a topic.
+     its next lead start); its topic opens with the icon recorded for its
+     desk. Any other session links when it next wants a topic; one with the
+     same name in the same group gets its old icon. If Telegram refuses an
+     icon (a bot may only use Telegram's forum-topic icon set), the topic
+     opens without it and the owner can set it by hand.
    - Close the check topics with `herdr-telegram unlink`.
 
 ## Rollback to lovely-bot
@@ -174,11 +196,10 @@ Possible at any step, and after the cutover until the archive is cleared.
    `herdr-relay.json.before-hq`. On the Mac (owner), point the alias back at
    lovely-bot.
 3. `systemctl --user enable --now telegram-control.service` on lovely-bot.
-4. Reopen the old topics if wanted: the binding ids are in
-   `~/telegram-cutover-closed.json` (`revoked`). On lovely-bot, with the
-   owner's OK: `UPDATE surface_bindings SET state='active' WHERE binding_id IN (…)`,
-   and reopen each topic in Telegram (topic menu → Reopen topic) or through
-   `reopenForumTopic`.
+4. The deleted topics do not come back: deletion is final in Telegram.
+   Sessions on lovely-bot link again; with `topic-icons.json` in lovely-bot's
+   restored config folder, they get the recorded icons too. Rolling back
+   before step 1 loses nothing.
 5. Requests a pull peer spooled while hq-bot was the hub and that were never
    answered stay in `~/.config/telegram-bridge/relay-spool/` on that peer; with
    push restored nothing reads them, and they expire after a day. Delete the
@@ -194,5 +215,6 @@ Possible at any step, and after the cutover until the archive is cleared.
 | Dropped SSH session mid-request | The peer streams every unanswered request again on the next session; the hub answers a repeat from its `herdr-pull:<peer>:<id>` record instead of running it twice |
 | A peer's relay asked for something other than `inspect`, `deliver`, `desk`, `watch`, `answer` | Refused before anything is read ("supports only …"). Inside a `watch` session only `answer` lines are accepted |
 | Older hub, new Mac or peer posting through push | Unchanged |
-| `alert-owner` from unattended jobs (tooling/owner-alert) | Travels through the same path once that branch is rebased: on a pull peer its request is spooled and watched like any other, and the hub serves it from `PEER_REQUEST_HANDLERS["owner-alert"]` |
+| `alert-owner` from unattended jobs | Merged into this branch. On a pull peer the alert is spooled and collected like any other request; if the hub has not answered in 30 s the job prints `queued for the hub` and exits 0, and the event id keeps it to one message when the hub collects it |
+| Old hub sending the deletes | `deleteForumTopic` is a plain outbox call the running sender already handles; a topic already gone counts as deleted |
 | Poller and controller | Separate units. Installing, restarting or stopping `telegram-relay-poll.service` never touches the controller or turns in flight. No schema change; the poller's records are ordinary `controller_state` rows that older code ignores |

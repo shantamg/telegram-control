@@ -13,6 +13,7 @@ Start with the path that matches what you are trying to do.
 - [Choose providers and optional capabilities](guides/providers-and-capabilities.md)
 - [Customize prompts, defaults, and status presentation](guides/customization.md)
 - [Move the Telegram hub to another host in one cutover](guides/hub-cutover.md)
+- [Alert only the owner from an unattended job](guides/owner-alerts.md)
 
 ## Reference
 
