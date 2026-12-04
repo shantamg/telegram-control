@@ -2,12 +2,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 GATE = Path(__file__).resolve().parents[1] / "deploy/resource-gate.py"
 SPEC = importlib.util.spec_from_file_location("resource_gate", GATE)
@@ -463,6 +465,179 @@ class CodexTrustTest(unittest.TestCase):
         self.assertFalse((self.account / "config.toml").exists())  # install created it, so it goes
         self.assertEqual(json.loads((self.codex / "hooks.json").read_text())["hooks"]["PreToolUse"], [self.OTHER])
         self.assertEqual(self.gate("uninstall")["removed_hooks_from"], [])
+
+
+FAKE_HC = r'''#!/usr/bin/env python3
+"""hc for tests: `machine ls` from $FAKE_HC_MACHINES; `exec --on M` runs locally with HOME=$FAKE_HC_ROOT/m/M."""
+import json, os, subprocess, sys
+args = sys.argv[1:]
+if args[:2] == ["machine", "ls"]:
+    names = [m for m in os.environ.get("FAKE_HC_MACHINES", "").split(",") if m]
+    print(json.dumps({"machines": [{"name": m, "state": "connected"} for m in names]}))
+    sys.exit(0)
+args, on, piped = args[1:], None, False
+while args and args[0] != "--":
+    arg = args.pop(0)
+    if arg == "--on":
+        on = args.pop(0)
+    elif arg in ("--timeout", "--cwd", "--env"):
+        args.pop(0)
+    elif arg == "-i":
+        piped = True
+if on in os.environ.get("FAKE_HC_DOWN", "").split(","):
+    sys.exit("hc: machine is not connected")
+home = os.path.join(os.environ["FAKE_HC_ROOT"], "m", on)
+env = {**os.environ, "HOME": home}
+sys.exit(subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL).returncode)
+'''
+
+
+class RemoteRunTest(unittest.TestCase):
+    """`gate run --remote` against machines faked by an hc that runs `exec --on M` here, with M's own HOME."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.root)])
+        self.local = self.home(self.root / "local", heavy_slots=1)
+        hc = self.local / ".local/bin/hc"
+        hc.write_text(FAKE_HC)
+        hc.chmod(0o755)
+        self.bots = {"bot-a": self.home(self.root / "m/bot-a", heavy_slots=1),
+                     "bot-b": self.home(self.root / "m/bot-b", heavy_slots=3)}
+        self.repo = self.root / "work/telegram-control"
+        self.repo.mkdir(parents=True)
+        git = lambda *a: subprocess.run(["git", "-C", str(self.repo), *a], check=True, capture_output=True)
+        git("init", "-q")
+        git("remote", "add", "origin", "https://github.com/someone/telegram-control.git")
+        (self.repo / ".gitignore").write_text("*.log\n")
+        (self.repo / "committed.txt").write_text("old\n")
+        (self.repo / "gone.txt").write_text("gone\n")
+        (self.repo / "sub").mkdir()
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+        (self.repo / "committed.txt").write_text("changed\n")
+        (self.repo / "gone.txt").unlink()
+        (self.repo / "new.txt").write_text("new\n")
+        (self.repo / "ignored.log").write_text("ignored\n")
+        self.env = {key: value for key, value in os.environ.items()
+                    if key not in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", gate.NESTED)}
+        self.env.update(HOME=str(self.local), FAKE_HC_ROOT=str(self.root), FAKE_HC_MACHINES="bot-a,bot-b",
+                        GATE_REMOTE_SANDBOX="env", GATE_REMOTE_LAUNCH="direct", SECRET_TOKEN="leaked-secret")
+
+    def home(self, path: Path, heavy_slots: int) -> Path:
+        (path / ".local/bin").mkdir(parents=True)
+        (path / ".config/resource-gate").mkdir(parents=True)
+        (path / ".config/resource-gate/config.json").write_text(json.dumps({**RELAXED, "heavy_slots": heavy_slots}))
+        wrapper = path / ".local/bin/gate"
+        wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {GATE} "$@"\n')
+        wrapper.chmod(0o755)
+        return path
+
+    def gate(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(GATE), "run", *args], cwd=self.repo, env={**self.env, **env},
+                              capture_output=True, text=True, timeout=60)
+
+    def leftovers(self, bot: str) -> list[str]:
+        return sorted(path.name for path in (self.bots[bot] / ".cache/gate-remote").glob("*"))
+
+    def test_auto_ships_the_working_tree_to_the_freest_machine_and_returns_its_exit_code(self):
+        stale = self.bots["bot-b"] / ".cache/gate-remote/20200101T000000-deadbeef"
+        (stale / "work").mkdir(parents=True)
+        os.utime(stale, (0, 0))
+        state = self.bots["bot-b"] / ".local/state/resource-gate/heavy-1.json"
+        done = self.gate("--remote", "auto", f"cat committed.txt new.txt; ls; cat {state}; exit 3")
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertIn("running on bot-b: 3 free heavy slot(s) of 3", done.stderr)
+        self.assertIn("changed\nnew\n", done.stdout)
+        listed = done.stdout.split("new\n", 1)[1]
+        self.assertNotIn("ignored.log", listed)
+        self.assertNotIn("gone.txt", listed)
+        lease = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual((lease["source"], lease["name"]), (f"{gate.HOST}:{self.repo}", f"telegram-control@{gate.HOST}"))
+        self.assertEqual(self.leftovers("bot-b"), [])  # its own run dir and the stale one
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_the_command_sees_a_clean_environment(self):
+        done = self.gate("--remote", "bot-a", "--", "env")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("leaked-secret", done.stdout)
+        found = dict(line.split("=", 1) for line in done.stdout.splitlines())
+        self.assertLessEqual(set(found), {"PATH", "HOME", "TMPDIR", "LANG", "PWD", "OLDPWD", "SHLVL", "_"})
+        self.assertEqual(found["PATH"], gate.REMOTE_PATH)
+        self.assertTrue(found["HOME"].startswith(str(self.bots["bot-a"] / ".cache/gate-remote/")))
+
+    def test_no_reachable_machine_falls_back_to_the_local_gate(self):
+        for env in ({"FAKE_HC_MACHINES": ""}, {"FAKE_HC_DOWN": "bot-a,bot-b"}):
+            with self.subTest(env=env):
+                done = self.gate("--remote", "auto", "echo here; exit 4", **env)
+                self.assertEqual((done.returncode, done.stdout), (4, "here\n"), done.stderr)
+                self.assertIn(f"running on {gate.HOST}'s gate instead", done.stderr)
+        done = self.gate("--remote", "bot-a", "exit 5", FAKE_HC_DOWN="bot-a")
+        self.assertEqual(done.returncode, 5)
+
+    def test_only_tooling_repos_may_run_remotely(self):
+        subprocess.run(["git", "-C", str(self.repo), "remote", "set-url", "origin", "git@github.com:x/private-app.git"], check=True)
+        done = self.gate("--remote", "bot-a", "true")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("only for the tooling repos", done.stderr)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_time_limit_ends_the_run_and_cleans_up(self):
+        done = self.gate("--remote", "bot-a", "--time-limit", "0.03", "sleep 30")
+        self.assertEqual(done.returncode, 124, done.stderr)
+        self.assertIn("time limit of 1s", done.stdout)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_a_remote_refusal_is_relayed(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**OVERLOADED, "heavy_slots": 1}))
+        done = self.gate("--remote", "bot-a", "true")
+        self.assertEqual(done.returncode, gate.REFUSED)
+        self.assertIn("heavy work refused", done.stdout)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_killing_the_caller_stops_the_remote_command_and_cleans_up(self):
+        caller = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo $$; exec sleep 60"],
+                                  cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pid = int(caller.stdout.readline())
+        self.assertTrue(gate.alive(pid))
+        caller.send_signal(signal.SIGTERM)
+        self.assertEqual(caller.wait(timeout=40), 128 + signal.SIGTERM)
+        caller.stdout.close()
+        caller.stderr.close()
+        deadline = time.time() + 10
+        while gate.alive(pid) and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(gate.alive(pid))
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+
+class SandboxTest(unittest.TestCase):
+    def test_bwrap_shows_only_usr_some_of_etc_and_the_scratch_dir(self):
+        work = Path("/scratch/run")
+        with unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"), \
+                unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
+            argv = gate.sandbox_argv(work, work / "tree", net=False)
+            networked = gate.sandbox_argv(work, work / "tree", net=True)
+        binds = [argv[i + 1] for i, arg in enumerate(argv) if arg in ("--bind", "--ro-bind", "--ro-bind-try")]
+        self.assertEqual(binds, ["/usr", *(f"/etc/{name}" for name in gate.SANDBOX_ETC), str(work)])
+        for flag in ("--unshare-all", "--clearenv", "--die-with-parent"):
+            self.assertIn(flag, argv)
+        self.assertNotIn("--share-net", argv)
+        self.assertIn("--share-net", networked)
+        env = {argv[i + 1]: argv[i + 2] for i, arg in enumerate(argv) if arg == "--setenv"}
+        self.assertEqual(env["HOME"], "/scratch/run/home")
+
+    @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and gate.sandbox_works(), "needs a working bwrap")
+    def test_bwrap_hides_home_and_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "tree").mkdir()
+            script = ("import os, socket\nprint(os.path.exists(%r))\n"
+                      "try:\n    socket.create_connection(('1.1.1.1', 53), 2)\nexcept OSError:\n    print('offline')") % str(Path.home())
+            out = subprocess.run([*gate.sandbox_argv(work, work / "tree", net=False), "python3", "-c", script],
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual((out.returncode, out.stdout), (0, "False\noffline\n"), out.stderr)
 
 
 if __name__ == "__main__":

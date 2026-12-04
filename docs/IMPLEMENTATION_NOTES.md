@@ -3534,3 +3534,89 @@ tests fail against the previous `herdr-run.py`, one with the same `Submodule
 'vendor/ai-accounts' ... registered` text Akasha saw. A scratch run showed the
 superproject and the submodule both pointing at the installed release's
 objects before dissociation.
+
+## Remote test runs: `gate run --remote` (December 2026)
+
+hq-bot has one heavy slot, and test runs queued on it for most of a busy day,
+while mmc-bot (8 CPUs, 4 heavy slots) and lovely-bot (8 CPUs, 2) sat idle. The
+owner allowed agents to run tests on other machines.
+
+`gate run --remote auto|<machine> [--wait] [--net] [--time-limit MIN] CMD`, run
+inside a git worktree, ships the working tree to another machine over `hc exec`
+and runs CMD there, in that host's own gate:
+
+- **What is shipped:** every file `git ls-files --cached --others
+  --exclude-standard` lists that exists: HEAD plus uncommitted edits and new
+  files, without ignored files, deletions applied, no `.git`. It goes as a
+  tar.gz in chunks of 6 MB, because `hc exec -i` takes at most 8 MB.
+- **Which repos:** only those whose remote URL names one of `remote_repos`
+  (default: workflow-desks, telegram-control, resource-guard, herdr-flow,
+  limits-dashboard); anything else exits 1 before contacting a machine.
+- **Which machine:** `auto` probes every connected `hc machine` in parallel
+  and picks the most free heavy slots (slots minus holders and waiters, 0 when
+  overloaded), then the most CPUs. A machine without a working sandbox or an
+  installed gate is unusable. With no usable machine, the run falls back to the
+  local gate, with a note on stderr; a named machine that is down falls back
+  the same way.
+- **The other side is this same file.** Each run uploads the caller's
+  `resource-gate.py` to `~/.cache/gate-remote/<run id>/gate.py` and drives it
+  with `remote-side start|exec|poll|stop|clean`, so the remote code always
+  matches the caller, whatever gate version the host has installed. `start`
+  extracts the tree (tarfile's `data` filter), then starts the runner as a
+  transient `systemd-run --user` service in `gate-background.slice` with
+  `Nice=10`, `RuntimeMaxSec` (time limit + one hour of queueing) and
+  `ExecStopPost=rm -rf <work dir>`.
+- **Inside that host's gate:** the runner calls the host's
+  `~/.local/bin/gate run --pool heavy --name <repo>@<caller host>`, so slots,
+  refusal (exit 75, relayed) and `--wait` queueing are the host's own. The
+  lease records `source` (`<caller host>:<worktree>`) and the user's command
+  once the host runs this version; older hosts show the name only.
+- **Output and exit code:** `hc exec` buffers output and stops at 600 s, so
+  the caller polls (`remote-side poll <offset>`, 0.2–1 s) and prints the log as
+  it grows. The exit code is the command's; 124 is the time limit (default 30
+  minutes, `remote_time_limit_minutes`), 137 a runner that died without one.
+- **Cleanup:** the runner removes the work dir in `finally`; the service's
+  `ExecStopPost` removes it if the runner was killed; the caller removes the
+  whole run dir after the last poll; every `start` sweeps run dirs older than
+  two hours whose runner is gone. SIGINT, SIGTERM or SIGHUP to the caller stop
+  the remote run (SIGTERM down the chain, `bwrap --die-with-parent`), clean up
+  and exit 128+signal.
+
+### The sandbox
+
+The bots host production desks and credentials, so the command runs in
+`bwrap` with `--unshare-all` (no network unless `--net`), `--clearenv` with
+only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<run>/work/home`,
+`TMPDIR=/tmp` and `LANG`, `/usr` read-only, a private `/tmp`, `/proc` and
+`/dev`, the run's work dir, and only these `/etc` entries: passwd, group,
+hosts, resolv.conf, nsswitch.conf, localtime, ssl, ca-certificates,
+alternatives, ld.so.*, os-release, mime.types. Nothing else of `/home`, `/etc`,
+`/run` or `/var` exists inside. Without a working `bwrap` a host refuses remote
+runs (`GATE_REMOTE_SANDBOX=env`, a clean environment only, exists for tests).
+
+Probed read-only on mmc-bot and lovely-bot (Ubuntu 24.04, kernel 7.0,
+systemd 255), as the unprivileged `ubuntu` user through `hc exec`:
+
+- `kernel.apparmor_restrict_unprivileged_userns=1`: plain `unshare --user`
+  fails (`write /proc/self/uid_map: Operation not permitted`).
+- `systemd-run --user -p ProtectHome=tmpfs -p PrivateNetwork=yes` starts but
+  enforces neither: `~/.aws` stayed visible and the network open. The user
+  manager cannot make the namespaces, and says nothing.
+- `bwrap` (`/usr/bin/bwrap`, allowed by AppArmor's `bwrap-userns` profile)
+  works. Seen from inside a real run on both bots: environment `HOME LANG
+  PATH PWD TMPDIR`; `/home/ubuntu/.aws`, `.ssh`, `.config`,
+  `/etc/environment` and lovely-bot's world-readable
+  `/etc/lovely-bot-autonomy-broker.env` absent; network unreachable;
+  `CapEff 0`, `NoNewPrivs 1`, `nice 10`; no `/run`.
+- hq-bot has no `bwrap`, so it cannot be a remote target until it is installed.
+
+Verified: `tests/test_resource_gate.py` (`RemoteRunTest`, `SandboxTest`) with
+a fake `hc` that runs `exec --on M` locally under M's own HOME: the shipped tree
+(edits in, deletions and ignored files out), auto choosing the freest machine,
+the lease's source, exit codes, a relayed refusal, the time limit, the clean
+environment, fallback with no machine or every machine down, the repo
+restriction, the stale-dir sweep, and SIGTERM to the caller stopping the remote
+command and leaving no run dir. Real runs: `gate run --remote mmc-bot` and
+`--remote lovely-bot` of `python3 -c 'print(1)'` printed 1 and exited 0; SIGINT
+to a remote `sleep 40` on mmc-bot exited 130 and left no process, run dir or
+unit; workflow-desks' desk suite (437 tests) passed remotely on mmc-bot.
