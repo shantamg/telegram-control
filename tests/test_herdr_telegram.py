@@ -994,3 +994,191 @@ class HerdrPruneTests(unittest.TestCase):
             self.assertEqual(handoff.main(), 1)
         self.assertIn("Run prune on the Telegram receiver", stderr.getvalue())
         self.assertEqual(self.state(gone), "active")
+
+
+class HerdrSpaceGroupTests(unittest.TestCase):
+    """Defect 1: a new link opens in the group mapped to its Herdr space."""
+
+    SPACES = {"Tooling": "Telegram Control", "Akasha": "Scheduler 4", "Lovely": "Lovely"}
+    IDENTITY = "t1:" + "a" * 64
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = DurableStore(self.root / "controller.sqlite3")
+        self.addCleanup(self.store.close)
+        self.chats = {}
+        for chat_id, name in [(-1001, "Lovely"), (-1002, "Scheduler 4"), (-1003, "Telegram Control")]:
+            path = self.root / name.replace(" ", "-").lower()
+            path.mkdir()
+            self.chats[name] = chat_id
+            self.store.authorize_and_bind_forum_workspace(
+                chat_id=chat_id, display_name=name, project_path=str(path),
+            )
+        self.elsewhere = self.root / "elsewhere"
+        self.elsewhere.mkdir()
+        self.config = {"peers": {
+            "peer": {"ssh": "tc-peer", "group": "Lovely"},
+            "mac": {"outbound_only": True, "group": "Lovely", "groups": ["Telegram Control"]},
+        }}
+        relay = patch.object(handoff, "relay_configuration", side_effect=lambda: self.config)
+        relay.start()
+        self.addCleanup(relay.stop)
+        # git is not needed: no test path is in a repository shared with a group.
+        git = patch.object(handoff, "git_common_dir", return_value=None)
+        git.start()
+        self.addCleanup(git.stop)
+
+    def with_spaces(self):
+        self.config = dict(self.config, spaces=dict(self.SPACES))
+
+    def chat(self, name):
+        return self.chats[name]
+
+    def relay_link(self, peer, request, terminal=None):
+        """Serve a link request; return the chat id link_topic would create the topic in."""
+        chosen = {}
+
+        def link(store, terminal, title, group, **kwargs):
+            chosen["chat_id"] = handoff.select_group(
+                store, terminal.cwd, group, space=terminal.space, default=kwargs.get("default_group"),
+            )
+            chosen["terminal"] = terminal
+            raise StoreError("stop")
+
+        request = {"action": "link", "name": "Topic", **request}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch(
+            "sys.stdin", io.StringIO(json.dumps(request))
+        ), patch.object(handoff, "link_topic", side_effect=link), patch.object(
+            handoff, "peer_terminal", return_value=terminal
+        ), patch.object(handoff.bridge, "CONFIG_DIR", self.root):
+            with self.assertRaisesRegex(StoreError, "stop"):
+                handoff.serve_relay(peer)
+        return chosen["chat_id"]
+
+    def peer(self, space, cwd=None):
+        return handoff.Terminal(
+            "peer/t1", "peer/t1:agent-one", cwd or self.elsewhere, "idle", space,
+        )
+
+    def test_space_comes_from_the_herdr_labels(self):
+        self.assertEqual(handoff.terminal_space({"space": "Akasha"}), "Akasha")
+        self.assertEqual(handoff.terminal_space({"agent.space_name": "Tooling"}), "Tooling")
+        self.assertEqual(handoff.terminal_space({"space": "", "agent.space_name": "Life"}), "Life")
+        self.assertIsNone(handoff.terminal_space({}))
+        self.assertIsNone(handoff.terminal_space({"space": 3}))
+
+    def test_inspect_returns_the_space(self):
+        row = {
+            "address": "t1", "state": "live", "pid": os.getpid(), "created_ms": 1,
+            "cwd": str(self.root), "status": {"app": "claude-code", "state": "idle"},
+            "labels": {"space": "Akasha", "agent.space_name": "Akasha"},
+        }
+        with patch.object(handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}]), patch.object(
+            handoff, "agent_process", return_value=os.getpid()
+        ), patch.object(handoff, "provider_session_id", return_value=None), patch.dict(
+            os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}
+        ), patch("sys.stdin", io.StringIO(json.dumps({"action": "inspect", "address": "t1"}))):
+            self.assertEqual(handoff.serve_relay(None)["space"], "Akasha")
+        with patch.object(handoff, "relay_call", return_value={
+            "address": "t1", "target_id": "t1:x", "cwd": "/srv", "status": "idle", "space": "Akasha",
+        }):
+            self.assertEqual(handoff.peer_terminal("peer", "t1").space, "Akasha")
+
+    def test_space_akasha_maps_to_scheduler_4(self):
+        self.with_spaces()
+        # The peer's cwd matches the Lovely group, and the peer default is Lovely: the map wins.
+        terminal = self.peer("Akasha", cwd=self.root / "lovely")
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"}, terminal),
+                         self.chat("Scheduler 4"))
+        local = handoff.Terminal("t1", "t1:x", self.elsewhere, "idle", "Akasha")
+        self.assertEqual(handoff.select_group(self.store, local.cwd, None, space=local.space),
+                         self.chat("Scheduler 4"))
+        # An explicit --group still wins over the map.
+        self.assertEqual(
+            self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one", "group": "Lovely"}, terminal),
+            self.chat("Lovely"),
+        )
+
+    def test_link_topic_creates_the_topic_in_the_mapped_group(self):
+        self.with_spaces()
+        terminal = handoff.Terminal("t1", "t1:x", self.root / "lovely", "idle", "Akasha")
+        with patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+            handoff.bridge, "api_call", side_effect=[
+                {"type": "supergroup", "is_forum": True}, {"message_thread_id": 7},
+            ],
+        ) as api:
+            binding = handoff.link_topic(self.store, terminal, "Plates", None, default_group="Lovely")
+        self.assertEqual(binding.chat_id, self.chat("Scheduler 4"))
+        self.assertEqual(api.call_args_list[1].kwargs["chat_id"], self.chat("Scheduler 4"))
+
+    def test_unmapped_space_falls_back_to_cwd_then_to_the_peer_default(self):
+        self.with_spaces()
+        in_project = self.peer("Life", cwd=self.root / "telegram-control" / "sub")
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"}, in_project),
+                         self.chat("Telegram Control"))
+        nowhere = self.peer("Life")
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"}, nowhere),
+                         self.chat("Lovely"))
+        # A mapped group that is not bound on the receiver falls back the same way.
+        self.config["spaces"]["Life"] = "Life"
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"}, nowhere),
+                         self.chat("Lovely"))
+
+    def test_outbound_peer_cannot_claim_a_group_outside_its_allow_list(self):
+        self.with_spaces()
+        base = {"address": "t1", "target_id": self.IDENTITY}
+        # Tooling maps to Telegram Control, which is on the Mac's allow-list.
+        self.assertEqual(self.relay_link("mac", dict(base, space="Tooling")), self.chat("Telegram Control"))
+        # Akasha maps to Scheduler 4, which is not: the claim is ignored.
+        self.assertEqual(self.relay_link("mac", dict(base, space="Akasha")), self.chat("Lovely"))
+        with self.assertRaisesRegex(StoreError, "configured for this outbound Herdr peer"):
+            handoff.outbound_terminal("mac", dict(base, action="link", group="Scheduler 4"), "Lovely",
+                                      ["Telegram Control"])
+        # A peer with only `group` keeps today's behaviour: a claim moves nothing.
+        self.config["peers"]["mac"].pop("groups")
+        self.assertEqual(self.relay_link("mac", dict(base, space="Tooling")), self.chat("Lovely"))
+        # default_group never comes from the request.
+        self.assertEqual(self.relay_link("mac", dict(base, space="Akasha", default_group="Scheduler 4")),
+                         self.chat("Lovely"))
+
+    def test_outbound_end_session_finds_a_topic_in_its_mapped_group(self):
+        self.with_spaces()
+        binding = self.store.ensure_surface_binding(
+            self.chat("Telegram Control"), "task", "Mac topic", "herdr", "mac/" + self.IDENTITY, 9,
+        )
+        request = {"action": "end-session", "address": "t1", "target_id": self.IDENTITY, "space": "Tooling"}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch(
+            "sys.stdin", io.StringIO(json.dumps(request))
+        ), patch.object(handoff.bridge, "CONFIG_DIR", self.root):
+            self.assertEqual(handoff.serve_relay("mac")["confirmation_id"], binding.binding_id)
+
+    def test_hub_without_spaces_behaves_exactly_as_today(self):
+        # No `spaces` key: the space is ignored and the peer's group stands in for --group,
+        # even when the peer's cwd matches another bound group.
+        terminal = self.peer("Akasha", cwd=self.root / "telegram-control")
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"}, terminal),
+                         self.chat("Lovely"))
+        self.assertEqual(
+            self.relay_link("mac", {"address": "t1", "target_id": self.IDENTITY, "space": "Tooling"}),
+            self.chat("Lovely"),
+        )
+        local = handoff.Terminal("t1", "t1:x", self.root / "scheduler-4", "idle", "Tooling")
+        self.assertEqual(handoff.select_group(self.store, local.cwd, None, space=local.space),
+                         self.chat("Scheduler 4"))
+        with self.assertRaisesRegex(StoreError, "No private group matches"):
+            handoff.select_group(self.store, self.elsewhere, None, space="Tooling")
+
+    def test_peer_that_sends_no_space_behaves_as_today(self):
+        self.with_spaces()
+        terminal = self.peer(None, cwd=self.root / "telegram-control")
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"}, terminal),
+                         self.chat("Lovely"))
+        self.assertEqual(self.relay_link("mac", {"address": "t1", "target_id": self.IDENTITY}),
+                         self.chat("Lovely"))
+        # An older peer's inspect has no space field.
+        with patch.object(handoff, "relay_call", return_value={
+            "address": "t1", "target_id": "t1:x", "cwd": "/srv", "status": "idle",
+        }):
+            self.assertIsNone(handoff.peer_terminal("peer", "t1").space)
