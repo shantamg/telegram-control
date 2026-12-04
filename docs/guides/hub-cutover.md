@@ -47,6 +47,7 @@ the owner's on the Mac).
 1. **Code.** The pull relay with topic retirement and alert-owner
    (`tooling/telegram-hub-pull`, which includes #50), unlink and prune
    (`tooling/telegram-unlink`), space groups (`tooling/telegram-space-groups`),
+   desk groups (`tooling/telegram-desk-groups`),
    and lead topics (`tooling/telegram-lead-topics`, `-lead-explicit`) are merged
    into `main`. Every host runs that release:
    `python3 ~/.local/share/telegram-control/app/deploy/herdr-host.py check --compare-branch main`
@@ -69,6 +70,15 @@ the owner's on the Mac).
 
    ```json
    {
+     "desk_groups": {
+       "hq-bot:/home/ubuntu/desks/hq":                     "HQ",
+       "hq-bot:/home/ubuntu/desks/tooling":                "Telegram Control",
+       "lovely-bot:/home/ubuntu/desks/lovely/lovely":      "Lovely",
+       "lovely-bot:/home/ubuntu/desks/lovely/metrics-lab": "Lovely",
+       "mmc-bot:/home/ubuntu/desks/akasha/scheduler4":     "Scheduler 4",
+       "mmc-bot:/home/ubuntu/desks/mmc/reservations":      "Reservations",
+       "mmc-bot:/home/ubuntu/desks/mmc/water":             "Water"
+     },
      "spaces": {"Tooling": "Telegram Control", "Akasha": "Scheduler 4",
                 "Lovely": "Lovely", "Life": "Life", "MMC": "Reservations"},
      "peers": {
@@ -82,6 +92,24 @@ the owner's on the Mac).
    lovely-bot was the receiver, so it has no peer key toward a hub yet: it
    becomes a peer here like mmc-bot. slam-bot is left out unless it is
    reachable from hq-bot.
+
+   `desk_groups` gives each desk its own group (owner decisions
+   `tc-water-group`, one group per MMC project, and `tc-hq-group`, HQ gets
+   its own). It is checked first for a desk's lead topic and for any session
+   whose terminal carries that desk's `desk` label; a session with no desk
+   label, or a desk not in the map, still goes by `spaces`. A key is
+   `<machine>:<desk folder>` (the machine is the peer's key above, or
+   `hq-bot` for hq-bot's own sessions) or a bare desk folder for any machine;
+   a value is the group's name as bound, or its chat id. The desks above are
+   every `DESK.md` under `~/desks` on hq-bot, lovely-bot and mmc-bot on
+   2026-12-04; MMC has two project desks, Reservations and Water, and each
+   new MMC project desk adds one line and one group. `metrics-lab` could be
+   left out (its space already maps to Lovely); it is listed so the map says
+   where every desk goes. A desk whose group is not bound yet falls back to
+   its space's group, and the link's reply says so in `group_note`. A bad
+   entry (a relative path, a non-string name) is skipped and reported, never
+   fatal. Mac sessions are outbound-only and carry no desk label the hub can
+   check, so they keep `spaces` and the Mac's `groups`.
 
 ### Dry run (no Telegram, nothing live)
 
@@ -163,14 +191,20 @@ Every step is a separate, explicit action; none of them runs from an install.
    Nothing else on the Mac changes: it stays posts-only.
 7. **Bind the groups (owner, in Telegram).** hq-bot's store is new, so each
    group is authorized and bound again on the new receiver
-   ([telegram-group](../getting-started/telegram-group.md)): Telegram Control,
-   Scheduler 4, Reservations, Lovely and Life, each `/bind` to a folder on
-   hq-bot. The bot is already an admin in them. A group no longer needed can
+   ([telegram-group](../getting-started/telegram-group.md)): HQ, Telegram
+   Control, Scheduler 4, Reservations, Water, Lovely and Life, each `/bind` to
+   a folder on hq-bot. HQ and Water are new groups the owner creates first,
+   private forum groups with the bot as admin. The bot is already an admin in them. A group no longer needed can
    be removed with `/removegroup`.
 8. **Check, then re-link (HQ, then each lead).**
    - On hq-bot: `telegram_control.py status` is healthy;
      `journalctl --user -u telegram-relay-poll -n 20` shows no `watch failed`
      for either peer.
+   - On hq-bot: `herdr-telegram check-groups` prints every `desk_groups` and
+     `spaces` entry with the bound group it resolves to, and exits 0 with an
+     empty `problems` list. Any problem names the entry (a group not bound
+     yet, or a bad entry); links for it fall back until it is fixed. It
+     changes nothing and can be run again after each `/bind`.
    - One link and one reply per host: a session on hq-bot, on mmc-bot and on
      lovely-bot each runs `herdr-telegram link --name "cutover check"`, gets a
      URL within 30 s (not `queued`), the owner replies in each topic, and the
@@ -212,6 +246,8 @@ Possible at any step, and after the cutover until the archive is cleared.
 | Peer on pull, hub has no poller yet (or older code) | Each command waits 30 s, prints `{"queued": true}` and exits 0. The request waits in the spool, up to a day, for the poller |
 | Hub poller, peer still on code without `watch` | The older relay waits for EOF; the poller closes stdin after 20 s, sees the old refusal, logs "its relay has no watch yet" and retries every 10 minutes. The peer must be updated before step 5 |
 | A peer without `hub_mode` | Unchanged push to `hub`. The poller only watches peers marked `"pull": true` |
+| Hub on code without `desk_groups` | The key is ignored: every link goes by `spaces`, as before |
+| Peer on code without desk labels in `inspect` | The hub sees no desk, so `desk_groups` does not apply to that peer's sessions; they go by `spaces` |
 | Dropped SSH session mid-request | The peer streams every unanswered request again on the next session; the hub answers a repeat from its `herdr-pull:<peer>:<id>` record instead of running it twice |
 | A peer's relay asked for something other than `inspect`, `deliver`, `desk`, `watch`, `answer` | Refused before anything is read ("supports only …"). Inside a `watch` session only `answer` lines are accepted |
 | Older hub, new Mac or peer posting through push | Unchanged |
