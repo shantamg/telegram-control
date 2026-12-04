@@ -3292,3 +3292,61 @@ overall limits, text cleaning and caps, the receiver's owner-only chat and
 field allow-list, peer relay from two-way and outbound-only peers, refusal
 of unknown peers and the hub direction, and the not-configured exit 0 via
 a real subprocess.
+
+## Desk groups: a desk's own group before its space's (December 2026)
+
+Owner decisions 2026-12-04 (`tc-water-group`: one Telegram group per MMC
+project; `tc-hq-group`: HQ gets its own group) need a finer key than the
+Herdr space: every MMC project desk runs in space "MMC". The receiver's
+`herdr-relay.json` may carry `"desk_groups": {"<key>": <group>}`.
+
+`desk_group_map()` reads and validates it on every load. A key is an absolute
+desk folder (checked with `desk_path`, so no `..` or control characters) or
+`<machine>:<folder>` with a host-name-shaped machine. A value is a non-empty
+group display name (whitespace collapsed), or a chat id: an integer, or a
+string of digits with an optional leading `-` (so a group literally named
+"2024" must be given by chat id). A bad entry, a duplicate after
+normalisation, or a `desk_groups` that is not an object is skipped and
+returned as a problem line; each line is printed to stderr once per process.
+Nothing is fatal. `desk_group(terminal)` tries `<machine>:<desk>` then the
+bare desk, where the machine is `terminal_machine(address)` (the receiver's
+peer key) or, for a local terminal, `topic_icons.local_machine()`.
+
+`select_group(..., desk=, notes=)` now tries: explicit `name`; the desk group
+when exactly one bound group matches (by chat id, else case-insensitive
+name); the space group; cwd; `default`. A desk group that matches no bound
+group, or several, falls through exactly like an unbound space group and
+appends a sentence to `notes`. `link_topic` passes `desk_group(terminal)`
+(never for an outbound-only terminal, which has no desk label the receiver
+checked), and `handle_action`'s `link` returns the notes as `group_note`.
+Lead topics go through `link_topic`, so they use it too; so does any session
+whose terminal carries a `desk` label, lead or not. In `serve_peer_request`
+the peer's `group` is filled in for `--group` only when `routes_by_map` is
+false (no desk entry for the terminal and no space routing), so a mapped desk
+on a hub without `spaces` still reaches its group. A desk with no entry, and
+a hub with no `desk_groups`, route exactly as before.
+
+`herdr-telegram check-groups` (receiver only, read-only) prints each
+`desk_groups` and `spaces` entry with the bound group it resolves to, the
+bound group names, and every problem (bad entries, groups not bound or
+ambiguous, non-string space values); it exits 1 when there are problems.
+
+Mixed versions: the map lives only in the receiver's config, and no schema,
+card kind or worker-side state changed. An older receiver ignores the key.
+An older peer's `inspect` has no desk labels, so its sessions go by `spaces`.
+`group_note` is a new reply field; older CLIs print the reply as JSON, so it
+shows as is.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrDeskGroupTests`): the desk group wins over space, cwd and peer default
+for a lead and for a worker with the label, an explicit `--group` still wins,
+and an unlabelled session goes by space; a lead topic is created in the desk
+group through `handle_action`; `machine:desk` beats the bare folder and a
+local terminal uses the host's short name; a chat id (int or string) names
+the group; an unbound desk group falls back to the space with a
+`group_note`, and without `spaces` to cwd then the peer default; an unmapped
+desk with no `spaces` still gets the peer's group; six kinds of bad entry are
+reported and skipped while the good one routes, and a non-object map is
+ignored; `check_groups` reports bound and unbound entries. Nothing was run
+against a real receiver; the cutover runbook (`docs/guides/hub-cutover.md`)
+carries the example map for hq-bot.

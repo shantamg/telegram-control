@@ -1221,6 +1221,167 @@ class HerdrSpaceGroupTests(unittest.TestCase):
 REAL_INSPECT = handoff.inspect_terminal
 
 
+class HerdrDeskGroupTests(unittest.TestCase):
+    """A desk's own group (`desk_groups`) comes before the space map."""
+
+    DESK = "/home/owner/desks/water"
+    # The space tests' fixture (three bound groups, a two-way and an outbound peer), not their tests.
+    SPACES = HerdrSpaceGroupTests.SPACES
+    with_spaces = HerdrSpaceGroupTests.with_spaces
+    chat = HerdrSpaceGroupTests.chat
+
+    def setUp(self):
+        HerdrSpaceGroupTests.setUp(self)
+        self.with_spaces()
+        machine = patch.object(handoff.topic_icons, "local_machine", return_value="hq-bot")
+        machine.start()
+        self.addCleanup(machine.stop)
+
+    def desk_terminal(self, address="peer/t1", space="Akasha", role="lead", desk=DESK, cwd=None):
+        return handoff.Terminal(
+            address, f"{address}:agent-one", cwd or self.root / "lovely", "idle", space,
+            desk=desk, role=role, name="Water lead",
+        )
+
+    def relay_link(self, peer, request, terminal=None):
+        """As the parent's, but the stub chooses with the terminal's desk group too."""
+        chosen = {}
+
+        def link(store, terminal, title, group, **kwargs):
+            chosen["chat_id"] = handoff.select_group(
+                store, terminal.cwd, group, space=terminal.space, default=kwargs.get("default_group"),
+                desk=handoff.desk_group(terminal),
+            )
+            raise StoreError("stop")
+
+        request = {"action": "link", "name": "Topic", **request}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch(
+            "sys.stdin", io.StringIO(json.dumps(request))
+        ), patch.object(handoff, "link_topic", side_effect=link), patch.object(
+            handoff, "link_lead_topic", side_effect=lambda store, terminal, title, group, **kw: link(
+                store, terminal, title, group, **kw)
+        ), patch.object(handoff, "peer_terminal", return_value=terminal), patch.object(
+            handoff.bridge, "CONFIG_DIR", self.root
+        ):
+            with self.assertRaisesRegex(StoreError, "stop"):
+                handoff.serve_relay(peer)
+        return chosen["chat_id"]
+
+    def link_through_handle_action(self, terminal, request):
+        with patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+            handoff.bridge, "api_call", side_effect=[
+                {"type": "supergroup", "is_forum": True}, {"message_thread_id": 7},
+            ],
+        ) as api:
+            result = handoff.handle_action(
+                self.store, terminal, {"action": "link", **request}, default_group="Lovely",
+            )
+        return api.call_args_list[1].kwargs["chat_id"], result
+
+    def test_desk_group_comes_before_space_cwd_and_peer_default(self):
+        self.config["desk_groups"] = {self.DESK: "Telegram Control"}
+        request = {"address": "t1", "target_id": "t1:agent-one"}
+        # Lead: space Akasha maps to Scheduler 4, cwd and peer default are Lovely; the desk wins.
+        self.assertEqual(self.relay_link("peer", request, self.desk_terminal()), self.chat("Telegram Control"))
+        # Any session with the desk label, not only the lead.
+        self.assertEqual(self.relay_link("peer", request, self.desk_terminal(role="worker")),
+                         self.chat("Telegram Control"))
+        # An explicit --group still wins.
+        self.assertEqual(self.relay_link("peer", dict(request, group="Lovely"), self.desk_terminal(role="worker")),
+                         self.chat("Lovely"))
+        # Without a desk label the space map applies, as before.
+        self.assertEqual(self.relay_link("peer", request, self.desk_terminal(desk=None, role=None)),
+                         self.chat("Scheduler 4"))
+
+    def test_lead_topic_is_created_in_the_desk_group(self):
+        self.config["desk_groups"] = {self.DESK: "Telegram Control"}
+        chat_id, result = self.link_through_handle_action(self.desk_terminal(), {})
+        self.assertEqual(chat_id, self.chat("Telegram Control"))
+        self.assertTrue(result["lead"])
+        self.assertNotIn("group_note", result)
+
+    def test_machine_key_comes_before_the_bare_folder(self):
+        self.config["desk_groups"] = {
+            self.DESK: "Lovely", f"peer:{self.DESK}": "Telegram Control", f"hq-bot:{self.DESK}": "Scheduler 4",
+        }
+        self.assertEqual(handoff.desk_group(self.desk_terminal()), (f"peer:{self.DESK}", "Telegram Control"))
+        # A local terminal's machine is this host's short name.
+        self.assertEqual(handoff.desk_group(self.desk_terminal(address="t1")),
+                         (f"hq-bot:{self.DESK}", "Scheduler 4"))
+        self.assertEqual(handoff.desk_group(self.desk_terminal(address="other/t1")), (self.DESK, "Lovely"))
+        self.assertIsNone(handoff.desk_group(self.desk_terminal(desk="/home/owner/desks/other")))
+
+    def test_a_chat_id_names_the_group(self):
+        self.config["desk_groups"] = {self.DESK: self.chat("Telegram Control")}
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"},
+                                         self.desk_terminal()), self.chat("Telegram Control"))
+        self.config["desk_groups"] = {self.DESK: str(self.chat("Scheduler 4"))}
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"},
+                                         self.desk_terminal(space=None)), self.chat("Scheduler 4"))
+
+    def test_unbound_desk_group_falls_back_to_the_space_and_says_so(self):
+        self.config["desk_groups"] = {self.DESK: "Water"}
+        chat_id, result = self.link_through_handle_action(self.desk_terminal(), {})
+        self.assertEqual(chat_id, self.chat("Scheduler 4"))
+        self.assertIn(f"desk_groups maps {self.DESK} to 'Water', which is not a bound group here",
+                      result["group_note"])
+
+    def test_unbound_desk_group_without_spaces_falls_back_to_cwd_then_peer_default(self):
+        self.config.pop("spaces")
+        self.config["desk_groups"] = {self.DESK: -999}
+        request = {"address": "t1", "target_id": "t1:agent-one"}
+        in_project = self.desk_terminal(cwd=self.root / "telegram-control")
+        self.assertEqual(self.relay_link("peer", request, in_project), self.chat("Telegram Control"))
+        self.assertEqual(self.relay_link("peer", request, self.desk_terminal(cwd=self.elsewhere)),
+                         self.chat("Lovely"))
+
+    def test_an_unmapped_desk_routes_exactly_as_before(self):
+        self.config.pop("spaces")
+        self.config["desk_groups"] = {"/home/owner/desks/other": "Scheduler 4"}
+        # No entry for this desk and no spaces map: the peer's group stands in, cwd notwithstanding.
+        terminal = self.desk_terminal(cwd=self.root / "telegram-control")
+        self.assertFalse(handoff.routes_by_map(terminal))
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"}, terminal),
+                         self.chat("Lovely"))
+
+    def test_bad_entries_are_reported_and_skipped_not_fatal(self):
+        self.config["desk_groups"] = {
+            "desks/water": "Lovely",
+            "bad host:/home/owner/desks/x": "Lovely",
+            "/home/owner/../etc": "Lovely",
+            "/home/owner/desks/blank": " ",
+            "/home/owner/desks/list": ["Lovely"],
+            "/home/owner/desks/flag": True,
+            f"peer:{self.DESK}": "Telegram Control",
+        }
+        with patch("sys.stderr", io.StringIO()) as stderr:
+            entries, problems = handoff.desk_group_map()
+        self.assertEqual(entries, {f"peer:{self.DESK}": "Telegram Control"})
+        self.assertEqual(len(problems), 6)
+        self.assertIn("herdr-relay.json: desk_groups key 'desks/water'", stderr.getvalue())
+        # The good entry still routes.
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"},
+                                         self.desk_terminal()), self.chat("Telegram Control"))
+        self.config["desk_groups"] = ["not", "a", "map"]
+        with patch("sys.stderr", io.StringIO()):
+            self.assertEqual(handoff.desk_group_map()[0], {})
+        self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"},
+                                         self.desk_terminal()), self.chat("Scheduler 4"))
+
+    def test_check_groups_reports_unbound_and_bad_entries(self):
+        self.config["desk_groups"] = {
+            self.DESK: "Telegram Control", "/home/owner/desks/hq": "HQ", "relative": "Lovely",
+        }
+        with patch("sys.stderr", io.StringIO()):
+            report = handoff.check_groups(self.store)
+        self.assertEqual(report["desk_groups"][self.DESK],
+                         {"group": "Telegram Control", "chat_id": self.chat("Telegram Control"), "bound": True})
+        self.assertFalse(report["desk_groups"]["/home/owner/desks/hq"]["bound"])
+        self.assertTrue(report["spaces"]["Akasha"]["bound"])
+        self.assertEqual(len(report["problems"]), 2)
+        self.assertTrue(any("'HQ': no bound group" in line for line in report["problems"]))
+
+
 class HerdrLeadTopicTests(unittest.TestCase):
     """Lead topics: one durable topic per desk lead, keyed by machine and desk."""
 

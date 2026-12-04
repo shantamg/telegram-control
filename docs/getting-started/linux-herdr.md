@@ -143,12 +143,39 @@ label). Values are the display names of groups bound on the receiver. Bind
 each target group in Telegram first: add the bot as an admin that can manage
 topics and bind the group to Telegram Control. A mapped group that is not
 bound is skipped. A new link picks its group in this order: an explicit
-`--group`; the group mapped to the session's space; the bound group whose
+`--group`; the session's desk group (below); the group mapped to the session's space; the bound group whose
 project path contains the session's working directory; the peer's `group`.
 The receiver reads a two-way peer's space itself, through the relay's
 `inspect`. Without a `spaces` key, or for a peer too old to report its space,
 links choose their group exactly as before. Existing topics stay in their
 group: Telegram cannot move a topic.
+
+### Route each desk to its own group
+
+A desk (a folder with `DESK.md`, whose sessions `desk` labels with `desk=` and
+`role=`) can have its own group, ahead of its space's:
+
+```json
+{
+  "desk_groups": {
+    "peer-name:/home/me/desks/water": "Water",
+    "/home/me/desks/hq": "HQ"
+  }
+}
+```
+
+A key is `<machine>:<desk folder>` or a bare desk folder for any machine; the
+machine is the receiver's key for a peer, or the receiver's own short host
+name for its local sessions, and the machine form is tried first. A value is
+a bound group's display name or its chat id. The desk group is checked after
+an explicit `--group` and before the space map, for the desk's lead topic and
+for any session whose terminal carries that desk label. A desk group that is
+not bound is skipped like an unbound space group, and the `link` reply says so
+in `group_note`. A bad entry is skipped and reported on stderr, never fatal.
+On the receiver, `herdr-telegram check-groups` lists every `desk_groups` and
+`spaces` entry with the bound group it resolves to and every problem, and
+exits 1 if there is one; it changes nothing. Outbound-only sessions (the Mac)
+carry no desk label the receiver can check, so only `spaces` applies to them.
 
 Start a session on the peer in Herdr and ask
 it to continue in Telegram. The receiver checks the peer's live terminal and

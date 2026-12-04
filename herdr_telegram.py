@@ -666,15 +666,85 @@ def routes_by_space(terminal: Terminal) -> bool:
     return bool(terminal.space) and space_groups() is not None
 
 
+DESK_GROUP_MACHINE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+CHAT_ID = re.compile(r"-?[0-9]{1,20}")
+_reported_desk_problems: set[str] = set()
+
+
+def desk_group_map() -> tuple[dict[str, str | int], list[str]]:
+    """The receiver's valid `desk_groups` entries and a line for each bad one.
+
+    A key is a desk folder (`/home/u/desks/water`) or `machine:/desk/folder`;
+    a value is a bound group's display name or its chat id. A bad entry is
+    skipped and reported (on stderr once per process, and by check-groups);
+    it never stops a link.
+    """
+    raw = relay_configuration().get("desk_groups")
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, ["desk_groups must be an object of desk folder -> group name or chat id; ignored."]
+    entries: dict[str, str | int] = {}
+    problems = []
+    for key, value in raw.items():
+        machine, separator, folder = key.partition(":") if not key.startswith("/") else ("", "", key)
+        desk = desk_path(folder)
+        if desk is None or (separator and not DESK_GROUP_MACHINE.fullmatch(machine)):
+            problems.append(f"desk_groups key {key!r} is not a desk folder or machine:/desk/folder; skipped.")
+            continue
+        if isinstance(value, int) and not isinstance(value, bool):
+            group: str | int = value
+        elif isinstance(value, str) and value.strip():
+            group = int(value) if CHAT_ID.fullmatch(value.strip()) else " ".join(value.split())
+        else:
+            problems.append(f"desk_groups value for {key!r} is not a group name or chat id; skipped.")
+            continue
+        normalized = f"{machine}:{desk}" if separator else desk
+        if normalized in entries:
+            problems.append(f"desk_groups names {normalized!r} more than once; the first entry is used.")
+            continue
+        entries[normalized] = group
+    for problem in problems:
+        if problem not in _reported_desk_problems:
+            _reported_desk_problems.add(problem)
+            print(f"herdr-relay.json: {problem}", file=sys.stderr)
+    return entries, problems
+
+
+def desk_group(terminal: Terminal) -> tuple[str, str | int] | None:
+    """(map key, group) that `desk_groups` gives this terminal's desk label, if any.
+
+    `machine:/desk` is tried before the bare folder. The machine is the
+    receiver's peer name for a peer's terminal, else this host's short name.
+    """
+    if terminal.desk is None:
+        return None
+    entries, _ = desk_group_map()
+    machine = terminal_machine(terminal.address) or topic_icons.local_machine()
+    for key in (f"{machine}:{terminal.desk}", terminal.desk):
+        if key in entries:
+            return key, entries[key]
+    return None
+
+
+def routes_by_map(terminal: Terminal) -> bool:
+    """The receiver's own maps choose the group: by desk label, else by space."""
+    return desk_group(terminal) is not None or routes_by_space(terminal)
+
+
 def select_group(
     store: DurableStore, cwd: Path, name: str | None, *,
     space: str | None = None, default: str | None = None,
+    desk: tuple[str, str | int] | None = None, notes: list[str] | None = None,
 ) -> int:
     """Choose the forum group for a new link.
 
-    Order: the exact `name`; then the group the receiver's `spaces` map gives
-    for `space`, when it is bound; then the workspace matching `cwd` (project
-    path, then git common dir); then the exact `default`, the peer's group.
+    Order: the exact `name`; then the group the receiver's `desk_groups` map
+    gives for the terminal's desk (`desk`, from desk_group), when it is bound;
+    then the group the `spaces` map gives for `space`, when it is bound; then
+    the workspace matching `cwd` (project path, then git common dir); then the
+    exact `default`, the peer's group. A desk group that is not bound here is
+    skipped like an unbound space group, and a line saying so goes to `notes`.
     """
     workspaces = store.connection.execute(
         """
@@ -692,6 +762,20 @@ def select_group(
     if name:
         matches = named(name)
     else:
+        if desk is not None:
+            key, group = desk
+            bound = (
+                [row for row in workspaces if int(row["chat_id"]) == group]
+                if isinstance(group, int) else named(group)
+            )
+            if len(bound) == 1:
+                return int(bound[0]["chat_id"])
+            if notes is not None:
+                notes.append(
+                    f"desk_groups maps {key} to {group!r}, which is "
+                    + ("not a bound group here" if not bound else "the name of several bound groups")
+                    + "; the topic's group was chosen by space, folder or peer default instead."
+                )
         mapped = mapped_group(space)
         # A mapped group that is not bound here yet falls through to the old order.
         if mapped and len(named(mapped)) == 1:
@@ -774,6 +858,7 @@ def outbound_topic_name(name: str, peer: str) -> str:
 def link_topic(
     store: DurableStore, terminal: Terminal, title: str, group: str | None, *,
     outbound_only: bool = False, default_group: str | None = None, lead_desk: str | None = None,
+    notes: list[str] | None = None,
 ) -> SurfaceBinding:
     name = " ".join(title.split())
     if not name or len(name) > TOPIC_NAME_LIMIT:
@@ -796,8 +881,10 @@ def link_topic(
         )
         state = None
     if state is None:
+        # An outbound peer's terminal carries no desk label: it cannot be inspected.
         chat_id = select_group(
             store, terminal.cwd, group, space=terminal.space, default=default_group,
+            desk=None if outbound_only else desk_group(terminal), notes=notes,
         )
         token = bridge.read_token()
         chat = bridge.api_call(token, "getChat", chat_id=chat_id)
@@ -1005,13 +1092,14 @@ def active_lead_binding(store: DurableStore, terminal: Terminal) -> SurfaceBindi
 
 def link_lead_topic(
     store: DurableStore, terminal: Terminal, title: str | None, group: str | None, *,
-    default_group: str | None = None,
+    default_group: str | None = None, notes: list[str] | None = None,
 ) -> SurfaceBinding:
     """Find or create the desk lead's topic, keyed by machine and desk, not by process.
 
     A lead session that already has its desk's topic gets it back. A new lead
     session for the desk takes the topic over from the previous one. A desk
-    with no live lead topic gets a new one in the group for its space; a topic
+    with no live lead topic gets a new one in the group for its desk, else its
+    space (select_group); a topic
     this session linked before becomes the desk's lead topic.
     """
     if not is_lead(terminal):
@@ -1023,7 +1111,7 @@ def link_lead_topic(
         return binding
     binding = find_linked_topic(store, terminal) or link_topic(
         store, terminal, title or lead_topic_name(terminal), group,
-        default_group=default_group, lead_desk=terminal.desk,
+        default_group=default_group, lead_desk=terminal.desk, notes=notes,
     )
     record_lead(store, terminal, binding)
     return binding
@@ -1774,19 +1862,25 @@ def handle_action(
             raise StoreError(
                 "Lead topics need a host the receiver can check; this outbound-only session can only post."
             )
+        notes: list[str] = []
         # The desk labels come from the receiver's own inspect, never from the request.
         if is_lead(terminal) and not outbound_only:
             binding = link_lead_topic(
                 store, terminal, request.get("name"), request.get("group"), default_group=default_group,
+                notes=notes,
             )
-            return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding), "lead": True}
-        if request.get("lead"):
-            raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
-        binding = link_topic(
-            store, terminal, request["name"], request.get("group"),
-            outbound_only=outbound_only, default_group=default_group,
-        )
-        return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding)}
+            result = {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding), "lead": True}
+        else:
+            if request.get("lead"):
+                raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+            binding = link_topic(
+                store, terminal, request["name"], request.get("group"),
+                outbound_only=outbound_only, default_group=default_group, notes=notes,
+            )
+            result = {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding)}
+        if notes:
+            result["group_note"] = " ".join(notes)
+        return result
     if action == "handover":
         if outbound_only:
             raise StoreError("Lead topics need a host the receiver can check.")
@@ -2000,9 +2094,10 @@ def serve_peer_request(peer: str, request: dict, *, size: int = 0) -> dict:
             return {"unlink": "closed" if pruned["revoked"] else "not linked", "revoked": pruned["revoked"]}
         if terminal.target_id != f"{peer}/{request['target_id']}":
             raise StoreError(STALE_LINK)
-        # The space came from the receiver's own inspect. Without a `spaces`
-        # map, or from an older peer, the peer's group stands in for --group.
-        if action == "link" and not request.get("group") and not routes_by_space(terminal):
+        # The space and desk came from the receiver's own inspect. Without a
+        # `desk_groups` entry or a `spaces` map that applies, or from an older
+        # peer, the peer's group stands in for --group.
+        if action == "link" and not request.get("group") and not routes_by_map(terminal):
             request["group"] = peer_config.get("group")
     with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
         return handle_action(
@@ -2116,6 +2211,9 @@ def main() -> int:
     retire_mode = retire.add_mutually_exclusive_group(required=True)
     retire_mode.add_argument("--dry-run", action="store_true", help="Write the icon record and list every topic; delete nothing.")
     retire_mode.add_argument("--delete", action="store_true", help="Delete every topic listed by the dry run.")
+    commands.add_parser(
+        "check-groups",
+        help="On the receiver: check the desk_groups and spaces maps against the bound groups; change nothing.")
     alert = commands.add_parser(
         "alert-owner",
         help="From an unattended job: message only the owner when a watched state changes.",
@@ -2138,6 +2236,10 @@ def main() -> int:
         if args.command == "retire-topics":
             print(json.dumps(run_retire_topics(args), ensure_ascii=False))
             return 0
+        if args.command == "check-groups":
+            report = run_check_groups()
+            print(json.dumps(report, ensure_ascii=False))
+            return 1 if report["problems"] else 0
         if args.terminal is not None and not lead_action(args):
             raise StoreError(EXPLICIT_REFUSAL)
         if lead_action(args) and not telegram_configured():
@@ -2231,6 +2333,70 @@ def run_retire_topics(args: argparse.Namespace) -> dict:
         return retire_topics(
             store, args.icons or topic_icons.icons_path(), dry_run=args.dry_run, machine=args.machine,
         )
+
+
+def bound_groups(store: DurableStore) -> list[tuple[int, str]]:
+    return [
+        (int(row["chat_id"]), row["display_name"])
+        for row in store.connection.execute(
+            """
+            SELECT w.chat_id, w.display_name FROM forum_workspaces AS w
+            JOIN surface_bindings AS root ON root.binding_id = w.forum_binding_id
+            WHERE w.state = 'active' AND root.state = 'active'
+                AND root.chat_id = w.chat_id AND root.message_thread_id = 0
+                AND root.target_type = 'controller' AND root.target_id = 'control'
+            ORDER BY w.display_name, w.chat_id
+            """
+        ).fetchall()
+    ]
+
+
+def check_groups(store: DurableStore) -> dict:
+    """Each desk_groups and spaces entry with the bound group it resolves to, and every problem.
+
+    An entry whose group is not bound (or names several) is a problem: links
+    for it fall back to the next rule in select_group until the group is bound.
+    """
+    bound = bound_groups(store)
+    entries, problems = desk_group_map()
+    problems = list(problems)
+
+    def resolve(where: str, group: str | int) -> dict:
+        matches = [
+            (chat_id, name) for chat_id, name in bound
+            if (chat_id == group if isinstance(group, int) else name.casefold() == group.casefold())
+        ]
+        if len(matches) != 1:
+            problems.append(
+                f"{where} -> {group!r}: " + ("no bound group" if not matches else "several bound groups")
+                + "; links fall back to the next rule."
+            )
+            return {"group": group, "bound": False}
+        return {"group": matches[0][1], "chat_id": matches[0][0], "bound": True}
+
+    desks = {key: resolve(f"desk_groups {key}", group) for key, group in entries.items()}
+    spaces = {}
+    raw_spaces = space_groups()
+    if raw_spaces is not None:
+        for space, group in raw_spaces.items():
+            if isinstance(group, str) and group.strip():
+                spaces[space] = resolve(f"spaces {space}", group)
+            else:
+                problems.append(f"spaces value for {space!r} is not a group name; ignored.")
+    return {
+        "desk_groups": desks, "spaces": spaces,
+        "bound_groups": [name for _, name in bound], "problems": problems,
+    }
+
+
+def run_check_groups() -> dict:
+    if hub_configured():
+        raise StoreError("Run check-groups on the Telegram receiver; this host relays to a hub.")
+    database = bridge.CONFIG_DIR / "controller.sqlite3"
+    if not database.is_file():
+        raise StoreError("This host has no Telegram Control store; run check-groups on the receiver.")
+    with DurableStore(database) as store:
+        return check_groups(store)
 
 
 def add_photo_arguments(parser: argparse.ArgumentParser) -> None:
