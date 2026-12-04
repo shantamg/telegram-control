@@ -49,6 +49,10 @@ AGENT_PROGRAMS = {"claude-code": "claude"}
 STALE_LINK = "The linked Herdr agent changed or closed. Ask the running agent to continue in Telegram again."
 SESSION_ID = re.compile(r"[0-9a-fA-F-]{36}")
 ENDED_TEXT = "This session ended; the topic is closed."
+CUTOVER_TEXT = (
+    "Telegram Control moved to a new hub; this topic is closed and its history kept. "
+    "Ask the session to link again for a new topic."
+)
 OUTBOUND_IDLE_DAYS = 7
 # What a hub without `unlink` answers: the generic refusal, or the outbound one.
 OLD_HUB_REFUSALS = ("Unsupported Herdr action.", "This outbound Herdr relay supports")
@@ -355,6 +359,244 @@ def relay_call(alias: str, request: dict, timeout: int = 120) -> dict:
     return payload
 
 
+# --- Pull relay: a peer that cannot reach its hub spools; the hub watches. ---
+#
+# A peer whose herdr-relay.json says {"hub_mode": "pull"} never connects to
+# the hub. It writes each request to SPOOL_DIR as <id>.json and waits up to
+# PULL_WAIT seconds for <id>.answer. The hub holds one SSH session per peer on
+# the existing restricted receiver key and sends {"action": "watch"}: the peer
+# streams its spooled requests over it and takes the answers back. The hub
+# runs each request exactly as if the peer had pushed it (serve_peer_request).
+
+SPOOL_ID = re.compile(r"[a-f0-9]{32}")
+PULL_WAIT = 30.0
+SPOOL_REQUEST_MAX_AGE = 24 * 3600  # an unanswered request this old is dropped
+SPOOL_ANSWER_MAX_AGE = 3600  # an answer nobody collected
+WATCH_SECONDS = 900  # a watch session ends so the next one runs current code
+WATCH_HEARTBEAT = 20.0
+WATCH_LINE_LIMIT = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT + 4096
+WATCH_PROTOCOL = 1
+PEER_RELAY_ACTIONS = ("inspect", "deliver", "desk", "watch", "answer")
+
+
+def spool_dir() -> Path:
+    return helper_paths.CONFIG_DIR / "relay-spool"
+
+
+def pull_mode() -> bool:
+    return relay_configuration().get("hub_mode") == "pull"
+
+
+def write_private(path: Path, value: dict) -> None:
+    """Write JSON next to path and rename it in, so a reader never sees half."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump(value, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def spool_request(request: dict, *, now: float | None = None) -> str:
+    directory = spool_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Time first, so names sort in the order the requests were made.
+    request_id = f"{time.time_ns():016x}"[-16:] + secrets.token_hex(8)
+    write_private(directory / f"{request_id}.json",
+                  {"id": request_id, "created": time.time() if now is None else now, "request": request})
+    return request_id
+
+
+def sweep_spool(*, now: float | None = None) -> None:
+    """Drop answers nobody collected and requests no hub took in a day."""
+    now = time.time() if now is None else now
+    directory = spool_dir()
+    if not directory.is_dir():
+        return
+    for path in directory.iterdir():
+        try:
+            age = now - path.stat().st_mtime
+            if (path.suffix == ".answer" and age > SPOOL_ANSWER_MAX_AGE) or (
+                path.suffix == ".json" and age > SPOOL_REQUEST_MAX_AGE
+            ) or (path.name.startswith(".") and age > SPOOL_ANSWER_MAX_AGE):
+                path.unlink()
+        except FileNotFoundError:
+            continue
+
+
+def pending_requests() -> list[dict]:
+    """Spooled requests without an answer, oldest first."""
+    directory = spool_dir()
+    if not directory.is_dir():
+        return []
+    pending = []
+    for path in sorted(directory.glob("*.json")):
+        if not SPOOL_ID.fullmatch(path.stem) or (directory / f"{path.stem}.answer").exists():
+            continue
+        try:
+            entry = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            continue
+        if isinstance(entry, dict) and entry.get("id") == path.stem and isinstance(entry.get("request"), dict):
+            pending.append(entry)
+    return pending
+
+
+def store_answer(request_id: object, result: object) -> str:
+    """Record the hub's answer once: "stored", or "ignored" for a repeat or unknown id."""
+    if not isinstance(request_id, str) or not SPOOL_ID.fullmatch(request_id) or not isinstance(result, dict):
+        raise StoreError("The relay answer is invalid.")
+    directory = spool_dir()
+    request, answer = directory / f"{request_id}.json", directory / f"{request_id}.answer"
+    if not request.exists() or answer.exists():
+        return "ignored"
+    temporary = directory / f".{request_id}.{os.getpid()}.{secrets.token_hex(4)}"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump({"id": request_id, "answered": time.time(), "result": result}, handle)
+    try:
+        os.link(temporary, answer)  # fails if another answer got there first
+    except FileExistsError:
+        return "ignored"
+    finally:
+        temporary.unlink()
+    request.unlink(missing_ok=True)
+    return "stored"
+
+
+def take_answer(request_id: str) -> dict | None:
+    answer = spool_dir() / f"{request_id}.answer"
+    try:
+        entry = json.loads(answer.read_text())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return None  # still being renamed in; the next look reads it
+    answer.unlink(missing_ok=True)
+    return entry.get("result") if isinstance(entry, dict) else None
+
+
+def pull_call(request: dict, *, wait: float | None = None) -> dict:
+    """Spool a request for the hub and wait for its answer, or report it queued.
+
+    A hub that is down, slow or older never blocks the agent: after `wait`
+    seconds the request stays in the spool for the hub's next watch session.
+    """
+    sweep_spool()
+    request_id = spool_request(request)
+    deadline = time.monotonic() + (PULL_WAIT if wait is None else wait)
+    while True:
+        result = take_answer(request_id)
+        if result is not None:
+            if "error" in result:
+                raise StoreError(str(result["error"]))
+            return result
+        if time.monotonic() >= deadline:
+            return {"queued": True, "request_id": request_id}
+        time.sleep(0.2)
+
+
+def hub_call(request: dict, *, timeout: int = 220) -> dict:
+    """Send a request to the Telegram hub: pushed over SSH, or pulled from the spool.
+
+    Every peer-to-hub request goes through here, so new peer actions (such as
+    alert-owner) travel both ways without their own transport.
+    """
+    configuration = relay_configuration()
+    if configuration.get("hub_mode") == "pull":
+        return pull_call(request)
+    hub = configuration.get("hub")
+    if not hub:
+        raise StoreError("This host has no Telegram hub in herdr-relay.json.")
+    return relay_call(hub, request, timeout=timeout)
+
+
+def hub_configured() -> bool:
+    configuration = relay_configuration()
+    return bool(configuration.get("hub")) or configuration.get("hub_mode") == "pull"
+
+
+class LineChannel:
+    """Newline-delimited JSON over raw descriptors, so select() sees every byte."""
+
+    def __init__(self, read_fd: int, write_fd: int, limit: int = WATCH_LINE_LIMIT):
+        self.read_fd, self.write_fd, self.limit = read_fd, write_fd, limit
+        self.buffer = b""
+        self.closed = False
+
+    def send(self, value: dict) -> None:
+        data = (json.dumps(value) + "\n").encode()
+        while data:
+            data = data[os.write(self.write_fd, data):]
+
+    def receive(self, timeout: float) -> dict | None:
+        """One JSON line, or None when nothing came in time. EOF sets `closed`."""
+        import select
+
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.monotonic()
+            if self.closed or remaining <= 0:
+                return None
+            ready, _, _ = select.select([self.read_fd], [], [], remaining)
+            if not ready:
+                return None
+            chunk = os.read(self.read_fd, 65536)
+            if not chunk:
+                self.closed = True
+                return None
+            self.buffer += chunk
+            if len(self.buffer) > self.limit and b"\n" not in self.buffer:
+                raise StoreError("A relay watch line exceeds the size limit.")
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        try:
+            value = json.loads(line)
+        except ValueError:
+            raise StoreError("The relay watch stream is invalid.") from None
+        if not isinstance(value, dict):
+            raise StoreError("The relay watch stream is invalid.")
+        return value
+
+
+def serve_watch(
+    channel: LineChannel, *, seconds: float = WATCH_SECONDS, scan: float = 0.5,
+    heartbeat: float = WATCH_HEARTBEAT,
+) -> dict:
+    """Peer side of `watch`: stream spooled requests, store the hub's answers.
+
+    Each pending request is sent once per session; a new session sends every
+    unanswered one again, and the hub answers a repeat from its own record.
+    Only `answer` is accepted on the stream.
+    """
+    channel.send({"watch": "ready", "protocol": WATCH_PROTOCOL, "seconds": seconds})
+    sent: set[str] = set()
+    deadline = time.monotonic() + seconds
+    quiet_since = time.monotonic()
+    answered = 0
+    while time.monotonic() < deadline:
+        sweep_spool()
+        for entry in pending_requests():
+            if entry["id"] not in sent:
+                channel.send({"request": entry["request"], "id": entry["id"], "created": entry.get("created")})
+                sent.add(entry["id"])
+                quiet_since = time.monotonic()
+        message = channel.receive(scan)
+        if channel.closed:
+            return {"watch": "closed", "answered": answered}
+        if message is not None:
+            if message.get("action") == "answer":
+                if store_answer(message.get("id"), message.get("result")) == "stored":
+                    answered += 1
+            else:
+                channel.send({"error": "A watch session accepts only answers."})
+        if time.monotonic() - quiet_since >= heartbeat:
+            channel.send({"ping": time.time()})
+            quiet_since = time.monotonic()
+    channel.send({"watch": "done", "answered": answered})
+    return {"watch": "done", "answered": answered}
+
+
 def peer_terminal(machine: str, address: str) -> Terminal:
     peers = relay_configuration().get("peers", {})
     if machine not in peers:
@@ -646,7 +888,7 @@ def tear_down_topic(
         raise
 
 
-def close_topic(store: DurableStore, binding: SurfaceBinding) -> bool:
+def close_topic(store: DurableStore, binding: SurfaceBinding, text: str = ENDED_TEXT) -> bool:
     """Revoke the route, post one closing line and close the topic. History stays.
 
     Closing is undone with reopenForumTopic and setting the binding active
@@ -666,7 +908,7 @@ def close_topic(store: DurableStore, binding: SurfaceBinding) -> bool:
             prefix = f"herdr-topic:{binding.binding_id}"
             now = time.time()
             store.enqueue_api_call(
-                f"{prefix}:ended", "sendMessage", {**scope, "text": ENDED_TEXT},
+                f"{prefix}:ended", "sendMessage", {**scope, "text": text},
                 serialize_key=prefix, now=now,
             )
             # Queued a second later so the closing line is claimed first.
@@ -929,8 +1171,12 @@ def last_post(store: DurableStore, binding: SurfaceBinding) -> float:
 def prune_topics(
     store: DurableStore, *, address: str | None = None, dry_run: bool = False,
     outbound_idle_days: float = OUTBOUND_IDLE_DAYS, now: float | None = None,
+    everything: bool = False,
 ) -> dict:
     """Close the topics of ended sessions, checked here on the receiver.
+
+    `everything` is the hub cutover's one pass: every active Herdr topic
+    closes, lead topics and live sessions included, with CUTOVER_TEXT.
 
     The caller's word is never used: each binding is checked against Herdr.
     Outbound-only peers cannot be checked, so their topics close only after
@@ -960,7 +1206,9 @@ def prune_topics(
         if binding is None:
             continue
         lead = leads.get(binding.binding_id)
-        if lead is not None and isinstance(lead.get("desk"), str):
+        if everything:
+            verdict, reason = "gone", "hub cutover: every topic closes"
+        elif lead is not None and isinstance(lead.get("desk"), str):
             # A desk's lead topic outlives its sessions; it closes with the desk.
             exists = desk_exists(str(lead.get("machine") or ""), lead["desk"])
             verdict = "gone" if exists is False else "unknown"
@@ -986,7 +1234,8 @@ def prune_topics(
             closing.append(binding)
     if dry_run:
         return {"dry_run": True, "would_revoke": [b.binding_id for b in closing], "revoked": [], "bindings": checked}
-    revoked = [binding.binding_id for binding in closing if close_topic(store, binding)]
+    text = CUTOVER_TEXT if everything else ENDED_TEXT
+    revoked = [binding.binding_id for binding in closing if close_topic(store, binding, text)]
     return {"dry_run": False, "revoked": revoked, "bindings": checked}
 
 
@@ -1588,44 +1837,99 @@ def outbound_terminal(
     return Terminal(f"{peer}/{address}", f"{peer}/{identity}", Path("/"), "outbound-only", space)
 
 
-def serve_relay(peer: str | None) -> dict:
-    if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
-        raise StoreError("The Herdr relay requires its dedicated SSH command.")
-    size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT
-    raw = sys.stdin.read(size_limit + 1)
+def read_relay_request(size_limit: int) -> tuple[dict, int]:
+    """The request JSON and its size.
+
+    `watch` keeps stdin open for answers, so the first line is parsed before
+    waiting for EOF; any other request is read to EOF exactly as before.
+    """
+    stream = sys.stdin.buffer if hasattr(sys.stdin, "buffer") else None
+    if stream is not None:
+        first = stream.readline(size_limit + 1)
+        try:
+            peek = json.loads(first)
+        except ValueError:
+            peek = None
+        if isinstance(peek, dict) and peek.get("action") == "watch":
+            return peek, len(first)
+        raw = (first + stream.read(size_limit + 1 - len(first))).decode()
+    else:  # tests pass a StringIO
+        raw = sys.stdin.read(size_limit + 1)
     if len(raw) > size_limit:
         raise StoreError("The Herdr relay request exceeds the size limit.")
     request = json.loads(raw)
     if not isinstance(request, dict):
         raise StoreError("The Herdr relay request is invalid.")
-    if peer is None and request.get("action") == "desk":
+    return request, len(raw)
+
+
+def serve_relay(peer: str | None) -> dict | None:
+    """One relay request through the dedicated SSH command.
+
+    `peer is None` is the peer side (the receiver's key calls in): only the
+    PEER_RELAY_ACTIONS are served. Otherwise a peer's key called the receiver.
+    Returns None for `watch`, which has already streamed its output.
+    """
+    if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
+        raise StoreError("The Herdr relay requires its dedicated SSH command.")
+    size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT
+    request, size = read_relay_request(size_limit)
+    if peer is not None:
+        return serve_peer_request(peer, request, size=size)
+    action = request.get("action")
+    if action not in PEER_RELAY_ACTIONS:
+        raise StoreError(f"This Herdr peer's relay supports only: {', '.join(PEER_RELAY_ACTIONS)}.")
+    if action == "watch":
+        sys.stdout.flush()
+        serve_watch(LineChannel(sys.stdin.fileno(), sys.stdout.fileno()))
+        return None
+    if action == "answer":
+        return {"answer": store_answer(request.get("id"), request.get("result"))}
+    if action == "desk":
         # The receiver asks whether a lead topic's desk still exists. Only
         # the folder's DESK.md is looked at; nothing else is read or returned.
         desk = desk_path(request.get("desk"))
         if desk is None:
             raise StoreError("Name a desk as an absolute folder.")
         return {"exists": (Path(desk) / "DESK.md").is_file()}
-    action, address = request["action"], request["address"]
-    if action != "photo" and len(raw) > RELAY_TEXT_LIMIT:
+    terminal = inspect_terminal(request["address"])
+    if action == "inspect":
+        return {
+            "address": terminal.address,
+            "target_id": terminal.target_id,
+            "cwd": str(terminal.cwd),
+            "status": terminal.status,
+            "space": terminal.space,
+            "desk": terminal.desk,
+            "role": terminal.role,
+            "name": terminal.name,
+            "created_ms": terminal.created_ms,
+        }
+    if terminal.target_id != request.get("target_id"):
+        raise StoreError(STALE_LINK)
+    result = deliver_prompt(terminal, request["prompt"])
+    return {"delivery": "sent", "started": result.get("started"), "status": result.get("status")}
+
+
+# Peer actions that name no terminal, by action name: handler(peer, request).
+# The owner-alert branch (tooling/owner-alert) belongs here, so an alert from a
+# pull peer reaches it through `watch` exactly as a pushed one does.
+PEER_REQUEST_HANDLERS: dict = {}
+
+
+def serve_peer_request(peer: str, request: dict, *, size: int = 0) -> dict:
+    """A request from `peer`, pushed over its relay key or pulled by `watch`.
+
+    The peer's name comes from the receiver's side (the forced command's
+    --peer, or the configured peer the hub is watching), never from the request.
+    """
+    action = request.get("action")
+    if action in PEER_REQUEST_HANDLERS:
+        return PEER_REQUEST_HANDLERS[action](peer, request)
+    address = request["address"]
+    size = size or len(json.dumps(request))
+    if action != "photo" and size > RELAY_TEXT_LIMIT:
         raise StoreError("The Herdr relay request exceeds the size limit.")
-    if peer is None:
-        terminal = inspect_terminal(address)
-        if action == "inspect":
-            return {
-                "address": terminal.address,
-                "target_id": terminal.target_id,
-                "cwd": str(terminal.cwd),
-                "status": terminal.status,
-                "space": terminal.space,
-                "desk": terminal.desk,
-                "role": terminal.role,
-                "name": terminal.name,
-                "created_ms": terminal.created_ms,
-            }
-        if action != "deliver" or terminal.target_id != request.get("target_id"):
-            raise StoreError(STALE_LINK)
-        result = deliver_prompt(terminal, request["prompt"])
-        return {"delivery": "sent", "started": result.get("started"), "status": result.get("status")}
     peer_config = relay_configuration().get("peers", {}).get(peer, {})
     outbound_only = peer_config.get("outbound_only") is True
     if outbound_only:
@@ -1674,8 +1978,8 @@ EXPLICIT_REFUSAL = (
 
 
 def telegram_configured() -> bool:
-    """A hub to relay to, or this host's own Telegram Control store."""
-    return bool(relay_configuration().get("hub")) or (bridge.CONFIG_DIR / "controller.sqlite3").is_file()
+    """A hub to relay to (pushed or pulled), or this host's own Telegram Control store."""
+    return hub_configured() or (bridge.CONFIG_DIR / "controller.sqlite3").is_file()
 
 
 def lead_action(args: argparse.Namespace) -> bool:
@@ -1720,6 +2024,8 @@ def main() -> int:
     prune = commands.add_parser("prune", help="On the receiver: close the topics of ended Herdr sessions.")
     prune.add_argument("--address", metavar="MACHINE/tN", help="Check only this terminal's bindings.")
     prune.add_argument("--dry-run", action="store_true", help="Report what would close; change nothing.")
+    prune.add_argument("--all", dest="everything", action="store_true",
+                       help="Hub cutover only: close every active Herdr topic, lead topics and live sessions too.")
     prune.add_argument("--outbound-idle-days", type=float, default=OUTBOUND_IDLE_DAYS,
                        help="Close outbound-only topics after this many days without a post.")
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
@@ -1727,7 +2033,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "relay":
-            print(json.dumps(serve_relay(args.peer)))
+            result = serve_relay(args.peer)
+            if result is not None:  # `watch` has already streamed its output
+                print(json.dumps(result))
             return 0
         if args.command == "prune":
             print(json.dumps(run_prune(args)))
@@ -1762,14 +2070,13 @@ def main() -> int:
             request["text"] = sys.stdin.read(TEXT_LIMIT + 1).strip()
         elif args.command == "photo":
             request = photo_request(args.file, args.caption, args.key)
-        hub = relay_configuration().get("hub")
-        if hub:
+        if hub_configured():
             request.update(address=terminal.address, target_id=terminal.target_id)
             if terminal.space:
                 # Older hubs ignore it; a two-way hub reads the space itself.
                 request["space"] = terminal.space
             try:
-                result = relay_call(hub, request, timeout=220)
+                result = hub_call(request, timeout=220)
             except StoreError as exc:
                 if args.command == "unlink" and str(exc).startswith(OLD_HUB_REFUSALS):
                     raise StoreError(
@@ -1785,9 +2092,13 @@ def main() -> int:
         else:
             with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
                 result = handle_action(store, terminal, request)
-        if args.command == "link" and is_lead(terminal) and not result.get("lead"):
+        if result.get("queued"):
+            # A pull peer whose hub has not answered within PULL_WAIT: the
+            # request stays spooled and the hub runs it on its next watch.
+            result["note"] = "The Telegram hub has not answered yet; the request is queued for it."
+        elif args.command == "link" and is_lead(terminal) and not result.get("lead"):
             result["note"] = "The Telegram hub has no lead topics yet: this is an ordinary topic."
-        if args.command == "end-session" and args.confirm is not None:
+        if args.command == "end-session" and args.confirm is not None and not result.get("queued"):
             result = finish_session_teardown(terminal, result)
         print(json.dumps(result))
         return 0
@@ -1800,7 +2111,7 @@ def main() -> int:
 
 
 def run_prune(args: argparse.Namespace) -> dict:
-    if relay_configuration().get("hub"):
+    if hub_configured():
         raise StoreError("Run prune on the Telegram receiver; this host relays to a hub.")
     database = bridge.CONFIG_DIR / "controller.sqlite3"
     if not database.is_file():
@@ -1808,7 +2119,7 @@ def run_prune(args: argparse.Namespace) -> dict:
     with DurableStore(database) as store:
         return prune_topics(
             store, address=args.address, dry_run=args.dry_run,
-            outbound_idle_days=args.outbound_idle_days,
+            outbound_idle_days=args.outbound_idle_days, everything=getattr(args, "everything", False),
         )
 
 

@@ -159,6 +159,9 @@ the bot or delete the group in Telegram after cleanup finishes.
   `role=lead`) gets one durable topic for its desk: the desk's next lead
   session takes it over on `link` or `herdr-telegram handover --from tN`,
   `unlink` keeps it, and `prune` closes it only when the desk is gone.
+  A Herdr host that cannot reach the receiver can still be a peer: it spools
+  its requests and the receiver collects them (`"hub_mode": "pull"`, see
+  [linux-herdr](docs/getting-started/linux-herdr.md)).
   Typed messages in two-way topics receive a queued receipt that updates on
   delivery and becomes the answer. Use `/status` for the terminal address.
 - Optional detached workers use tmux for work that must outlive one turn. The
@@ -263,6 +266,7 @@ policy. In particular:
 | Help, formatting, inventory, and voice UI | `telegram_help.py`, `telegram_formatting.py`, `workspace_catalog.py`, `voice_settings.py`, `voice_responses.py` |
 | Optional Control router | `router_contract.py`, `router_eval.py`, `discovery.py` |
 | Agent-scoped Telegram capabilities | `agent_telegram.py`, `skills/` |
+| Herdr topics across hosts: links, posts, relay, pull relay | `herdr_telegram.py`, `relay_poll.py` (`deploy/telegram-relay-poll.service`), [hub cutover runbook](docs/guides/hub-cutover.md) |
 | Per-host admission gate for heavy agent work (`gate`) | `deploy/resource-gate.py`, installed by `deploy/herdr-host.py install` |
 | Default Telegram group artwork | `assets/telegram-control-group-icon.png` |
 | Tests and exact mechanism history | `tests/`, `docs/IMPLEMENTATION_NOTES.md` |
