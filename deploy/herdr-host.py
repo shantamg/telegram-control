@@ -121,6 +121,22 @@ def wrap_claude_template(template: Path, launcher: Path) -> None:
     if not backup.exists():
         write_file(backup, text.encode(), 0o644)
     write_file(template, "\n".join(lines).encode(), 0o644)
+
+
+def template_command(argv: list[str]) -> str:
+    """A Herdr template command line: Herdr passes it raw to sh -c, unquoted by YAML.
+
+    Unsafe characters are backslash-escaped instead of quoted, so the value never
+    starts with a quote and reads the same as a YAML plain scalar and as a shell line.
+    """
+    words = []
+    for word in argv:
+        if not word or re.search(r"[\x00-\x1f\x7f]", word):
+            raise ValueError(f"Cannot put {word!r} in a Herdr template command.")
+        words.append(re.sub(r"([^\w@%+=:,./-])", r"\\\1", word))
+    return " ".join(words)
+
+
 HISTORY_SERVICE = "herdr-session-history"
 
 
@@ -166,12 +182,12 @@ def install(home: Path) -> dict:
     template = (ROOT / "deploy/herdr-codex-template.md").read_text()
     write_file(
         config / "herdr-core/templates/codex.md",
-        template.replace("{{CODEX_COMMAND}}", str(wrapper)).encode(),
+        template.replace("{{CODEX_COMMAND}}", template_command([str(wrapper)])).encode(),
         0o644,
     )
 
     for role, description in (("review", "Read-only Codex review"), ("writer", "Codex in a feature worktree")):
-        role_template = template.replace("{{CODEX_COMMAND}}", f"{wrapper} --herdr-{role}")
+        role_template = template.replace("{{CODEX_COMMAND}}", template_command([str(wrapper), f"--herdr-{role}"]))
         role_template = role_template.replace("Codex in a Herdr terminal", description)
         write_file(config / f"herdr-core/templates/codex-{role}.md", role_template.encode(), 0o644)
 
