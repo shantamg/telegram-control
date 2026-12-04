@@ -2847,3 +2847,32 @@ choose as before. Nothing was run against a real receiver. To deploy: bind
 the target groups in Telegram, then add `spaces` (and the Mac's `groups`) to
 the receiver's `herdr-relay.json`, keeping a `.before-spaces` copy; undo by
 restoring it.
+
+## Outbound topics say "posts only" in their name
+
+A topic linked from an outbound-only peer (the Mac) looked conversational:
+the owner typed or spoke into it and got only the fixed notice back (inbox
+jobs 32, 33, 41, 42, 56 and 84 on lovely-bot). The limit now shows before
+anyone types. `link_topic(..., outbound_only=True)` names the topic through
+`outbound_topic_name(name, peer)`: the base name plus `" · <peer>, posts only"`,
+where `<peer>` is the receiver's config key for the peer, taken from the
+terminal address `<peer>/<tN>` (so the Mac's topics read "· mac, posts only").
+The peer name is used rather than a fixed "Mac" so the label is true for any
+outbound peer. A peer key over 32 characters falls back to `" · posts only"`.
+The whole name stays within Telegram's 128 characters: the base name is cut
+(and right-stripped) before the suffix, never the suffix. The user's own name
+is still checked against 1 to 128 characters first, so the error is unchanged.
+The binding's `display_name` and the reserved `herdr-topic:` state carry the
+suffixed name. Two-way links are unchanged. The outbound intro ("receives
+photos and voice notes") and the receiver's notice for typed messages are
+kept.
+
+Only new links get the suffix; existing Mac topics keep their names until they
+are re-linked. No schema, card kind or worker-side code changed: the name is
+chosen in the relay call on the receiver, which runs per request.
+
+Verified with `tests.test_herdr_telegram`: an outbound link's topic name is
+"Plates · mac, posts only", within 128 characters, with the outbound intro; a
+128-character name is cut to fit the suffix exactly; an oversized peer key
+falls back; a two-way link of 128 characters keeps its name and the two-way
+intro.
