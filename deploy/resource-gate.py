@@ -897,12 +897,25 @@ def pick_machine(wanted: str) -> tuple[str | None, str]:
     return best, f"{best}: {usable[best]['free']} free heavy slot(s) of {usable[best]['heavy_slots']}, {usable[best]['cpus']} CPUs"
 
 
+def tree_files(top: Path, prefix: str = "") -> list[str]:
+    """Files git would commit from this tree, submodules' included, that exist now."""
+    listed = subprocess.check_output(["git", "-C", str(top), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    files = []
+    for name in sorted(set(listed.decode().split("\0")) - {""}):
+        path = top / name
+        if path.is_dir() and not path.is_symlink():
+            files += tree_files(path, f"{prefix}{name}/") if (path / ".git").exists() else []
+        elif os.path.lexists(path):
+            files.append(prefix + name)
+    return files
+
+
 def worktree_payload() -> tuple[Path, str, bytes]:
     """(top, repo, tar.gz of the working tree): HEAD plus uncommitted changes and new files, without ignored files."""
     try:
         top = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True, stderr=subprocess.DEVNULL).strip())
         urls = subprocess.check_output(["git", "-C", str(top), "remote", "-v"], text=True).split()
-        listed = subprocess.check_output(["git", "-C", str(top), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        files = tree_files(top)
     except (OSError, subprocess.CalledProcessError):
         sys.exit("gate run --remote: run it inside a git worktree of a tooling repo")
     allowed = settings().get("remote_repos", REMOTE_REPOS)
@@ -912,10 +925,8 @@ def worktree_payload() -> tuple[Path, str, bytes]:
         sys.exit(f"gate run --remote: only for the tooling repos ({', '.join(allowed)}); {top} is none of them")
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for name in sorted(set(listed.decode().split("\0")) - {""}):
-            path = top / name
-            if os.path.lexists(path) and not (path.is_dir() and not path.is_symlink()):
-                tar.add(path, arcname=name, recursive=False)
+        for name in files:
+            tar.add(top / name, arcname=name, recursive=False)
     return top, repo, buffer.getvalue()
 
 

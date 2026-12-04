@@ -512,7 +512,12 @@ class RemoteRunTest(unittest.TestCase):
         (self.repo / ".gitignore").write_text("*.log\n")
         (self.repo / "committed.txt").write_text("old\n")
         (self.repo / "gone.txt").write_text("gone\n")
-        (self.repo / "sub").mkdir()
+        inner = self.repo / "vendor/lib"  # a submodule's checkout: a gitlink in the outer repo
+        inner.mkdir(parents=True)
+        (inner / "inner.txt").write_text("inner\n")
+        subprocess.run(["git", "-C", str(inner), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(inner), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(inner), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"], check=True)
         git("add", "-A")
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
         (self.repo / "committed.txt").write_text("changed\n")
@@ -545,10 +550,10 @@ class RemoteRunTest(unittest.TestCase):
         (stale / "work").mkdir(parents=True)
         os.utime(stale, (0, 0))
         state = self.bots["bot-b"] / ".local/state/resource-gate/heavy-1.json"
-        done = self.gate("--remote", "auto", f"cat committed.txt new.txt; ls; cat {state}; exit 3")
+        done = self.gate("--remote", "auto", f"cat vendor/lib/inner.txt committed.txt new.txt; ls; cat {state}; exit 3")
         self.assertEqual(done.returncode, 3, done.stderr)
         self.assertIn("running on bot-b: 3 free heavy slot(s) of 3", done.stderr)
-        self.assertIn("changed\nnew\n", done.stdout)
+        self.assertIn("inner\nchanged\nnew\n", done.stdout)
         listed = done.stdout.split("new\n", 1)[1]
         self.assertNotIn("ignored.log", listed)
         self.assertNotIn("gone.txt", listed)
