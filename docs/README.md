@@ -12,6 +12,7 @@ Start with the path that matches what you are trying to do.
 - [Choose providers and optional capabilities](guides/providers-and-capabilities.md)
 - [Customize prompts, defaults, and status presentation](guides/customization.md)
 - [Set a Linux host's time zone: local for people, UTC for machines](guides/host-timezone.md)
+- [Alert only the owner from an unattended job](guides/owner-alerts.md)
 
 ## Reference
 

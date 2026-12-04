@@ -161,6 +161,14 @@ renews, naming the terminal: `link --lead --terminal tN` and
 `handover --from tOld --to tNew` (same Unix user only; a host without
 Telegram prints that there is nothing to do and exits 0).
 
+### Alerts from unattended jobs
+
+Any peer with a `hub` (and the receiver itself) can run
+`herdr-telegram alert-owner --key KEY --state down|up` from a timer. The
+receiver accepts the relay's `owner-alert` action from every configured
+peer and sends it only to the paired private chat. No extra SSH key or
+peer setting is needed. See [owner alerts](../guides/owner-alerts.md).
+
 ## Roll out the same commands across the fleet
 
 Install Herdr Core and a Codex CLI that supports `--no-daemon` on each host.
