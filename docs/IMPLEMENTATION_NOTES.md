@@ -2783,3 +2783,68 @@ Verified on the Mac with Codex 0.172, in throwaway homes that had their own
   `modified`.
 - A second install changed nothing. Uninstall removed the hook and the
   trust record, and `hooks/list` then listed no hooks.
+
+## Owner alerts from unattended jobs (December 2026)
+
+Every `herdr-telegram` command needed a live Herdr agent, so a systemd timer
+could not tell the owner a website was down (the 2026-12-03 reservations
+outage went unnoticed for 6 h 20 min). `herdr-telegram alert-owner --key K
+--state down|up [--text T] [--remind-minutes N]` (`owner_alert.py`) is
+dispatched before `main` inspects a terminal, so it needs none.
+
+**Sender.** One JSON record per key under
+`$XDG_STATE_HOME/telegram-control/owner-alerts/` (default
+`~/.local/state/…`), updated under an `flock` on `.lock`. `transition`
+starts a new record on each state change and `due` decides what to send:
+an un-notified `down` sends the down alert, a notified `down` sends a
+reminder once `last_sent` is `--remind-minutes` old, an un-notified `up`
+that follows a notified outage sends the recovery with
+`since - down_since`. A first `up`, or an `up` after an outage the owner
+never heard about, is recorded as already notified. The record keeps the
+last hour of send times across changes, so a flapping key stays limited (6
+per key per hour); `.overall.json` limits all keys to 20 per hour. A
+message that is limited or fails is not marked notified and is retried on
+the next run. Each message gets an event id stored in the record before
+sending and reused on retries.
+
+**Transport.** With `hub` in `herdr-relay.json`, `send_owner_alert` calls
+`relay_call(hub, …, timeout=40)` with `{"action":"owner-alert","key","event","text"}`.
+Without a hub but with a paired `config.json`, the host is the receiver and
+the message is queued locally under the short hostname. Otherwise it raises
+`NotConfigured`.
+
+**Receiver.** `serve_relay` handles `owner-alert` before it reads
+`address`, so the action needs no terminal. `serve_owner_alert` refuses
+the hub→peer direction (no `--peer`) and peers not in `peers`.
+`queue_owner_alert` accepts exactly the four keys, a key matching the
+text-key pattern and an event id of `[a-z0-9-]{1,40}`, and sends to
+`config["chat_id"]` only if it is positive and equals `owner_user_id`
+(a private chat with the owner, never a group). It cleans the text
+(printable characters only, no bidi overrides, whitespace collapsed),
+prefixes the authenticated peer name, caps it at 1,000 characters, sends
+no `parse_mode`, and disables link previews. Operation id
+`owner-alert:<peer>:<key>:<event>` makes a retry a no-op. A
+`controller_state` row `owner-alert-rate:<peer>` caps each peer at 30 per
+hour. Opening the action to outbound-only peers does not change
+`outbound_terminal`'s list: the other actions still go through it.
+
+**Failure semantics.** `owner_alert.run` catches everything and exits 0
+with one `alert-owner: …` line on stderr. Only argparse errors (bad key,
+state, missing flag, non-positive interval) exit 2.
+
+**Mixed versions.** No schema change, no new card kind and no worker-side
+code: the receiver handles the action in the per-call relay process, and
+the outbox carries an ordinary `sendMessage`. An older receiver fails the
+request with a `KeyError` on `address`; the sender logs it, keeps the alert
+pending and retries each run until the receiver is updated.
+
+**Example.** `docs/examples/owner-alert/` has `owner-alert-check KEY
+COMMAND...` (exit 0 is up; the last five output lines become the detail)
+and a 60 s user service and timer. `docs/guides/owner-alerts.md` explains
+installation. Verified with `tests/test_owner_alert.py`: change-only
+alerts, reminder spacing and its option, recovery duration, no recovery
+for an unreported outage, retry with the same event id, per-key and
+overall limits, text cleaning and caps, the receiver's owner-only chat and
+field allow-list, peer relay from two-way and outbound-only peers, refusal
+of unknown peers and the hub direction, and the not-configured exit 0 via
+a real subprocess.

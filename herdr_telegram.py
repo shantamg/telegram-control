@@ -21,6 +21,7 @@ import time
 import detached_worker
 import helper_paths
 import herdr_photos
+import owner_alert
 import telegram_bridge as bridge
 import telegram_formatting
 import voice_responses
@@ -1041,6 +1042,8 @@ def serve_relay(peer: str | None) -> dict:
     request = json.loads(raw)
     if not isinstance(request, dict):
         raise StoreError("The Herdr relay request is invalid.")
+    if request.get("action") == "owner-alert":
+        return serve_owner_alert(peer, request)
     action, address = request["action"], request["address"]
     if action != "photo" and len(raw) > RELAY_TEXT_LIMIT:
         raise StoreError("The Herdr relay request exceeds the size limit.")
@@ -1069,6 +1072,31 @@ def serve_relay(peer: str | None) -> dict:
             request["group"] = peer_config.get("group")
     with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
         return handle_action(store, terminal, request, outbound_only=outbound_only)
+
+
+def serve_owner_alert(peer: str | None, request: dict) -> dict:
+    """A peer's unattended job alerts the owner: one plain message, owner's private chat only."""
+    if peer is None:
+        raise StoreError("Owner alerts are sent from a peer to the receiver, not the other way.")
+    if peer not in relay_configuration().get("peers", {}):
+        raise StoreError("This Herdr relay peer is not configured on the receiver.")
+    with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+        return owner_alert.queue_owner_alert(store, bridge.load_config(), peer, request)
+
+
+def send_owner_alert(request: dict) -> dict:
+    """Deliver through the relay hub, or queue locally when this host is the receiver."""
+    hub = relay_configuration().get("hub")
+    if hub:
+        return relay_call(hub, request, timeout=40)
+    try:
+        config = bridge.load_config()
+    except bridge.BridgeError:
+        raise owner_alert.NotConfigured(
+            "Telegram is not configured here: no receiver pairing and no relay hub in herdr-relay.json."
+        ) from None
+    with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+        return owner_alert.queue_owner_alert(store, config, owner_alert.local_source(), request)
 
 
 def dispatch_installed_script(script: Path, command: str) -> None:
@@ -1105,9 +1133,16 @@ def main() -> int:
     teardown.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
     end = commands.add_parser("end-session", help="Preview or confirm ending this linked session and deleting its topic.")
     end.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
+    alert = commands.add_parser(
+        "alert-owner",
+        help="From an unattended job: message only the owner when a watched state changes.",
+    )
+    owner_alert.add_arguments(alert)
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
     relay.add_argument("--peer")
     args = parser.parse_args()
+    if args.command == "alert-owner":
+        return owner_alert.run(args, send_owner_alert)
     try:
         if args.command == "relay":
             print(json.dumps(serve_relay(args.peer)))

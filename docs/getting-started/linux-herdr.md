@@ -80,6 +80,14 @@ receiver sends photos and voice notes to that agent's exact active binding.
 New topics for this peer open in its configured group. These topics
 receive posts from Herdr. The conversation continues in Herdr itself.
 
+### Alerts from unattended jobs
+
+Any peer with a `hub` (and the receiver itself) can run
+`herdr-telegram alert-owner --key KEY --state down|up` from a timer. The
+receiver accepts the relay's `owner-alert` action from every configured
+peer and sends it only to the paired private chat. No extra SSH key or
+peer setting is needed. See [owner alerts](../guides/owner-alerts.md).
+
 ## Roll out the same commands across the fleet
 
 Install Herdr Core and a Codex CLI that supports `--no-daemon` on each host.

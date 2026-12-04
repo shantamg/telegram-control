@@ -155,6 +155,10 @@ the bot or delete the group in Telegram after cleanup finishes.
   ending the terminal. Closing a client window leaves the topic in place.
   Typed messages in two-way topics receive a queued receipt that updates on
   delivery and becomes the answer. Use `/status` for the terminal address.
+- An unattended job (a systemd timer, cron) can alert only the owner, in the
+  bot's private chat, when a check goes down, stays down, or recovers:
+  `herdr-telegram alert-owner --key KEY --state down|up`. See
+  [owner alerts](docs/guides/owner-alerts.md).
 - Optional detached workers use tmux for work that must outlive one turn. The
   parent starts and briefs a worker, then finishes instead of polling its tmux
   pane. After a reboot, Telegram Control resumes the exact provider session and
@@ -237,6 +241,7 @@ policy. In particular:
 - [Telegram group and topic setup](docs/getting-started/telegram-group.md)
 - [Providers and optional capabilities](docs/guides/providers-and-capabilities.md)
 - [Customization](docs/guides/customization.md)
+- [Owner alerts from unattended jobs](docs/guides/owner-alerts.md)
 - [Security model](docs/reference/security.md)
 - [Telegram message style](docs/TELEGRAM_MESSAGE_STYLE.md)
 - [GitHub maintainer setup](docs/contributing/maintainer-setup.md)
