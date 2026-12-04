@@ -335,6 +335,13 @@ Exit code 0 means the revision matches and all tools are present. Exit code 2
 means the installed and published revisions differ. Exit code 3 means only
 that an installed skill still holds an unfilled `{{…}}` placeholder or a legacy
 `telegram-*` skill is installed; the `skills` object in the report names them.
+Exit code 4 means the Herdr Core server's own `PATH` lacks `~/.local/bin`;
+the `terminal_path` object shows the server's `PATH`. Every terminal inherits
+that environment, and a server first started over a non-login ssh session gets
+the system default. Agents started through the installed launchers still put
+`~/.local/bin` first, but a plain shell in a terminal does not find `hc`,
+`gate` or `desk`. To fix it at the source, start the Herdr Core server again
+from a login shell when no terminals need it.
 
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming
