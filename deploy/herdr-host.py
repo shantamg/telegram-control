@@ -296,6 +296,30 @@ def skill_findings(home: Path) -> dict:
     }
 
 
+def terminal_path(home: Path) -> dict:
+    """Report whether the hc server, whose environment every terminal inherits,
+    has ~/.local/bin on PATH. A server started over a non-login ssh has not.
+
+    Read-only, and never raises: an unreachable server is reported unchecked.
+    """
+    local_bin = str(home / ".local/bin")
+    hc = home / ".local/bin/hc"
+    if not (hc.is_file() and os.access(hc, os.X_OK)):
+        return {"ok": True, "checked": False}
+    try:
+        # hc exec runs in the server's environment, not the caller's.
+        result = subprocess.run([str(hc), "exec", "/usr/bin/env"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return {"ok": True, "checked": False}
+    path = next((line[len("PATH="):] for line in result.stdout.splitlines()
+                 if line.startswith("PATH=")), None)
+    if result.returncode or path is None:
+        return {"ok": True, "checked": False}
+    return {"ok": local_bin in path.split(os.pathsep), "checked": True,
+            "local_bin": local_bin, "server_path": path}
+
+
 def check(host: Path) -> dict:
     _, deploy, bridge = base_paths(host)
     settings = bridge / "herdr-relay.json"
@@ -327,6 +351,7 @@ def check(host: Path) -> dict:
     if relay.get("peers"):
         info["peers"] = sorted(relay["peers"])
     info["skills"] = skill_findings(host)
+    info["terminal_path"] = terminal_path(host)
     return info
 
 
@@ -362,13 +387,18 @@ def main() -> int:
         return 1
     if result.get("matches_remote") is False:
         return 2
-    # Skill findings fail only the check itself: install and enable-history
+    # Skill and PATH findings fail only the check itself: install and enable-history
     # report them but still succeed, so the self-updater is never blocked.
     if args.command == "check" and not result.get("skills", {}).get("ok", True):
         print("Skill problems: " + json.dumps(
             {key: value for key, value in result["skills"].items() if key != "ok" and value}
         ), file=sys.stderr)
         return 3
+    if args.command == "check" and not result.get("terminal_path", {}).get("ok", True):
+        print(f"Terminals the hc server starts lack {result['terminal_path']['local_bin']} on PATH. "
+              "Agents started through the Herdr launcher add it; plain shells do not. "
+              "Start the hc server from a login shell to fix it at the source.", file=sys.stderr)
+        return 4
     return 0
 
 

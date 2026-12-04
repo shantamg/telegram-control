@@ -58,6 +58,12 @@ DEFAULTS = {
 NESTED = "GATE_LEASE"
 
 
+def hc_command() -> str:
+    """hc by its installed path; a Herdr terminal's PATH may lack ~/.local/bin."""
+    installed = HOME / ".local/bin/hc"
+    return str(installed) if os.access(installed, os.X_OK) else "hc"
+
+
 def settings() -> dict:
     try:
         return {**DEFAULTS, **json.loads((CONFIG / "config.json").read_text())}
@@ -557,7 +563,7 @@ def hook() -> int:
     if kind == "spawn":
         machine = target_host(command)
         if machine:
-            check = subprocess.run(["hc", "exec", "--on", machine, REMOTE_CHECK],
+            check = subprocess.run([hc_command(), "exec", "--on", machine, REMOTE_CHECK],
                                    capture_output=True, text=True, timeout=20)
             if check.returncode == REFUSED:
                 deny(check.stdout + check.stderr)
@@ -739,7 +745,7 @@ def wait_spawn(args: argparse.Namespace) -> int:
 
 def check_spawn(args: argparse.Namespace) -> int:
     if args.on:
-        return subprocess.run(["hc", "exec", "--on", args.on, REMOTE_CHECK]).returncode
+        return subprocess.run([hc_command(), "exec", "--on", args.on, REMOTE_CHECK]).returncode
     if OFF.exists():
         return 0
     cfg = settings()

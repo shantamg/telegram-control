@@ -11,32 +11,51 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills/herdr-session/scripts/her
 
 
 class HerdrSpawnTest(unittest.TestCase):
+    STUB = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(os.environ['HERDR_TEST_LOG'], Path(sys.argv[0]).name + '.json')"
+        ".write_text(json.dumps(sys.argv[1:]))\n"
+        "print(json.dumps({'address': 't1p', 'first_message': {'sent': True}}))\n"
+    )
+
+    def run_spawn(self, folder, parent, *options):
+        """Run herdr-spawn from `folder`, with hc only where a host installs it."""
+        shutil.copy2(SCRIPT, folder / SCRIPT.name)
+        show = folder / "herdr-show"
+        show.write_text(self.STUB)
+        show.chmod(0o755)
+        # The PATH a terminal gets from an hc server started over non-login ssh.
+        env = dict(os.environ, HC_TERMINAL_ID=parent, HERDR_TEST_LOG=str(folder),
+                   HOME=str(folder / "home"), PATH="/usr/bin:/bin")
+        return subprocess.run(
+            [str(folder / SCRIPT.name), "--name", "child", *options, "--", "Do work"],
+            text=True, env=env, capture_output=True,
+        )
+
     def spawn(self, parent, *options):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            shutil.copy2(SCRIPT, folder / SCRIPT.name)
-            for tool in ("hc", "herdr-show"):
-                stub = folder / tool
-                stub.write_text(
-                    "#!/usr/bin/env python3\n"
-                    "import json, os, sys\n"
-                    "from pathlib import Path\n"
-                    "Path(os.environ['HERDR_TEST_LOG'], Path(sys.argv[0]).name + '.json')"
-                    ".write_text(json.dumps(sys.argv[1:]))\n"
-                    "print(json.dumps({'address': 't1p', 'first_message': {'sent': True}}))\n"
-                )
-                stub.chmod(0o755)
-            env = dict(os.environ, HC_TERMINAL_ID=parent, HERDR_TEST_LOG=directory)
-            env["PATH"] = directory + os.pathsep + env["PATH"]
-            output = subprocess.check_output(
-                [str(folder / SCRIPT.name), "--name", "child", *options, "--", "Do work"],
-                text=True, env=env,
-            )
-            self.assertEqual(json.loads(output), {
+            hc = folder / "home/.local/bin/hc"
+            hc.parent.mkdir(parents=True)
+            hc.write_text(self.STUB)
+            hc.chmod(0o755)
+            result = self.run_spawn(folder, parent, *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
                 "terminal": "t1p", "task_sent": True, "shown_in_app": True,
             })
             return tuple(json.loads((folder / f"{tool}.json").read_text())
                          for tool in ("hc", "herdr-show"))
+
+    def test_missing_hc_fails_before_starting_anything(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            result = self.run_spawn(folder, "t1n")
+            self.assertEqual(result.returncode, 127)
+            self.assertIn("hc not found in", result.stderr)
+            self.assertFalse((folder / "herdr-show.json").exists())
 
     def test_child_and_grandchild_report_to_immediate_parent(self):
         for parent in ("t1n", "t1p"):

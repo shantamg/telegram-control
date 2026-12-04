@@ -24,6 +24,10 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$name" ] && [ $# -ge 1 ] || { echo "usage: herdr-spawn --name NAME [opts] -- \"task\"" >&2; exit 2; }
 task=$1
+# Call hc by its installed path: a terminal's PATH comes from whoever started
+# the hc server and may lack ~/.local/bin.
+hc="$HOME/.local/bin/hc"
+[ -x "$hc" ] || hc=$(command -v hc) || { echo "herdr-spawn: hc not found in $HOME/.local/bin or on PATH" >&2; exit 127; }
 if [ -n "$topic" ]; then
   task="$task
 
@@ -41,7 +45,7 @@ fi
 if [ -n "$on" ]; then
     set -- "$@" --on "$on"
     if [ -n "$parent" ]; then
-        created=$(hc get --json "$parent" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["created_ms"])')
+        created=$("$hc" get --json "$parent" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["created_ms"])')
         set -- "$@" --label "spawned-by-created-ms=$created"
     fi
 fi
@@ -51,7 +55,7 @@ if [ -x "$HOME/.local/bin/gate" ]; then
   "$HOME/.local/bin/gate" check spawn ${on:+--on "$on"} >&2 || gate_rc=$?
   [ "$gate_rc" -ne 75 ] || exit 75
 fi
-out=$(hc "$@" "$agent" "$task")
+out=$("$hc" "$@" "$agent" "$task")
 addr=$(printf '%s' "$out" | /usr/bin/python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["address"])')
 sent=$(printf '%s' "$out" | /usr/bin/python3 -c 'import json,sys;d=json.load(sys.stdin);print(str(d.get("first_message",{}).get("sent")).lower())')
 show="$(dirname "$0")/herdr-show"

@@ -3430,3 +3430,61 @@ the Mac's own receiver whatever `hub` or `hub_mode` says. `hub_call` (push or
 pull spool) and the refactored `serve_relay` call `mac_bot.refuse_relay()`
 first, as `relay_call` does. Resolved in the rollup branch
 `tooling/rollup-2026-12-04`; verified by the full suite there, not on a Mac.
+
+## Herdr terminals put `~/.local/bin` first on PATH (December 2026)
+
+On mmc-bot, `desk spawn` failed with `herdr-spawn: 54: hc: not found`. A worker
+there also decided that `gate` was not installed and skipped a heavy build. The
+three files were in `~/.local/bin`, but terminals did not have that folder on
+their PATH.
+
+Cause: `herdr-core serve` runs as a transient systemd user unit
+(`hc-serve-*.service`). Its environment comes from a file captured from whoever
+first started it, and every terminal it starts inherits that environment. The
+`PATH` that `hc exec /usr/bin/env` returned (read-only, 2026-12-04):
+
+| Host | Server `PATH` |
+| --- | --- |
+| hq-bot | `~/.local/bin` first |
+| lovely-bot | `~/.local/bin` first |
+| mmc-bot | system default only: `/usr/local/sbin:…:/snap/bin:/snap/bin` |
+
+On every host, `herdr-core connect` processes started by a peer's ssh have the
+sshd default PATH, and so does the systemd user manager. A server started by
+that path, not from a login shell, gets the default PATH. All three hosts run
+the same templates and release (`9f5503a`): Claude through `herdr-account`,
+Codex through `~/.local/bin/codex`. lovely-bot also has a host-only `fable.md`
+template that starts `claude` directly.
+
+Fix, in three places:
+
+- `deploy/herdr-run.py` sets `PATH` to `~/.local/bin` first (deduplicated,
+  `os.defpath` if unset) before it dispatches anything. That covers every
+  agent a Herdr template starts: `herdr-account` for Claude and the Codex
+  wrapper's Herdr branch both run through it. It also covers the installed
+  `herdr-spawn`, `herdr-show`, `herdr-tree`, `herdr-resume` and
+  `herdr-telegram` commands. Takes effect once a host self-updates. No
+  reinstall and no restart.
+- `herdr-spawn` calls `$HOME/.local/bin/hc` and falls back to `hc` on `PATH`.
+  If neither exists, it exits 127 with a clear message before it starts
+  anything. `resource-gate.py` resolves `hc` the same way for `gate check
+  spawn --on` and the spawn hook.
+- `herdr-host.py check` adds `terminal_path`. It runs `~/.local/bin/hc exec
+  /usr/bin/env`, which reports the server's environment rather than the
+  caller's, and sets `ok` to false when that `PATH` lacks `~/.local/bin`. A
+  missing `hc`, an unreachable server, or output without `PATH=` is reported
+  `checked: false` and passes. A finding fails only `check`, with exit 4 after
+  codes 1–3. `install` keeps its exit code, so the self-updater is never
+  blocked.
+
+The server's PATH itself is set on the host. The launcher fix covers agents
+but not a plain shell in a terminal. mmc-bot's server needs to be started again
+from a login shell.
+
+Verified: `tests/test_herdr_spawn.py` now runs herdr-spawn with
+`PATH=/usr/bin:/bin` and `hc` only in a temporary `HOME/.local/bin`. A missing
+`hc` exits 127 and never calls `herdr-show`. `tests/test_herdr_host.py` covers
+`terminal_path` (missing, present, unreachable, empty), check's exit 4 against
+install's 0, `local_bin_first`, and a dispatched command that receives
+`~/.local/bin` first when it starts with `PATH=/usr/bin:/bin`. A real `check`
+on hq-bot reports `terminal_path.ok: true`.

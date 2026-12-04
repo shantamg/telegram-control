@@ -249,3 +249,83 @@ class HerdrHostSkillCheckTest(unittest.TestCase):
                     patch.object(sys, "argv", ["herdr-host.py", "install", "--home", str(home)]), \
                     patch("sys.stdout"):
                 self.assertEqual(herdr_host.main(), 0)
+
+
+class HerdrHostTerminalPathTest(unittest.TestCase):
+    """The hc server's PATH is what every terminal it starts inherits."""
+
+    def fake_hc(self, home: Path, body: str) -> None:
+        hc = home / ".local/bin/hc"
+        hc.parent.mkdir(parents=True, exist_ok=True)
+        hc.write_text("#!/bin/sh\n" + body + "\n")
+        hc.chmod(0o755)
+
+    def test_reports_a_server_path_without_local_bin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            local_bin = str(home / ".local/bin")
+            self.fake_hc(home, '[ "$1 $2" = "exec /usr/bin/env" ] || exit 9\n'
+                               "echo HOME=/x; echo PATH=/usr/local/bin:/usr/bin:/bin")
+            self.assertEqual(herdr_host.terminal_path(home), {
+                "ok": False, "checked": True, "local_bin": local_bin,
+                "server_path": "/usr/local/bin:/usr/bin:/bin",
+            })
+            self.fake_hc(home, f"echo PATH={local_bin}:/usr/bin:/bin")
+            self.assertTrue(herdr_host.terminal_path(home)["ok"])
+
+    def test_missing_or_unreachable_server_is_unchecked_not_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.assertEqual(herdr_host.terminal_path(home), {"ok": True, "checked": False})
+            self.fake_hc(home, "echo 'core not running' >&2; exit 1")
+            self.assertEqual(herdr_host.terminal_path(home), {"ok": True, "checked": False})
+            self.fake_hc(home, "exit 0")
+            self.assertEqual(herdr_host.terminal_path(home), {"ok": True, "checked": False})
+
+    def test_finding_fails_check_with_4_but_never_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            info = {"checkout": "x", "tools": {"hc": True}, "skills": {"ok": True},
+                    "terminal_path": {"ok": False, "checked": True,
+                                      "local_bin": str(home / ".local/bin"), "server_path": "/usr/bin"}}
+            with patch.object(herdr_host, "check", return_value=info), \
+                    patch.object(sys, "argv", ["herdr-host.py", "check", "--home", str(home)]), \
+                    patch("sys.stdout"), patch("sys.stderr") as stderr:
+                self.assertEqual(herdr_host.main(), 4)
+            self.assertIn("lack " + str(home / ".local/bin"), "".join(
+                call.args[0] for call in stderr.write.call_args_list))
+            with patch.object(herdr_host, "install", return_value=info), \
+                    patch.object(sys, "argv", ["herdr-host.py", "install", "--home", str(home)]), \
+                    patch("sys.stdout"):
+                self.assertEqual(herdr_host.main(), 0)
+
+
+RUN_SPEC = importlib.util.spec_from_file_location(
+    "herdr_run", Path(__file__).resolve().parents[1] / "deploy/herdr-run.py"
+)
+herdr_run = importlib.util.module_from_spec(RUN_SPEC)
+RUN_SPEC.loader.exec_module(herdr_run)
+
+
+class HerdrRunPathTest(unittest.TestCase):
+    def test_local_bin_goes_first_once(self):
+        home = Path("/home/someone")
+        self.assertEqual(herdr_run.local_bin_first("/usr/bin:/bin", home),
+                         "/home/someone/.local/bin:/usr/bin:/bin")
+        self.assertEqual(herdr_run.local_bin_first("/usr/bin:/home/someone/.local/bin::/bin", home),
+                         "/home/someone/.local/bin:/usr/bin:/bin")
+
+    def test_dispatched_command_runs_with_local_bin_on_path(self):
+        launched = {}
+
+        def execv(program, argv):
+            launched.update(program=program, path=os.environ["PATH"])
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict("os.environ", {"HOME": directory, "PATH": "/usr/bin:/bin"}), \
+                patch.object(herdr_run, "refresh"), \
+                patch.object(herdr_run.os, "execv", execv), \
+                patch.object(sys, "argv", ["herdr-run.py", "herdr-spawn", "--name", "x"]):
+            herdr_run.main()
+            self.assertEqual(launched["path"], f"{directory}/.local/bin:/usr/bin:/bin")
+            self.assertTrue(launched["program"].endswith("skills/herdr-session/scripts/herdr-spawn"))

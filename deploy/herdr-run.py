@@ -61,7 +61,19 @@ def refresh(deploy):
         checked.touch()
 
 
+def local_bin_first(path, home):
+    """PATH with ~/.local/bin first, where hc, gate, desk and the launchers live.
+
+    A Herdr terminal inherits the hc server's environment, which is whatever its
+    starter had: a server started over a non-login ssh has no ~/.local/bin.
+    """
+    local_bin = str(home / ".local/bin")
+    return os.pathsep.join([local_bin, *(p for p in path.split(os.pathsep) if p and p != local_bin)])
+
+
 def main():
+    # Everything this dispatches, including the agents Herdr templates start, runs with it.
+    os.environ["PATH"] = local_bin_first(os.environ.get("PATH", os.defpath), Path.home())
     # Launchers call this script through the stable app symlink.
     deploy = Path(__file__).absolute().parents[2]
     try:
