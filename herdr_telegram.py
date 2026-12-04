@@ -48,6 +48,12 @@ TICKET = re.compile(r"([1-9][0-9]*):([a-f0-9]{32})")
 AGENT_PROGRAMS = {"claude-code": "claude"}
 STALE_LINK = "The linked Herdr agent changed or closed. Ask the running agent to continue in Telegram again."
 SESSION_ID = re.compile(r"[0-9a-fA-F-]{36}")
+ENDED_TEXT = "This session ended; the topic is closed."
+OUTBOUND_IDLE_DAYS = 7
+# What a hub without `unlink` answers: the generic refusal, or the outbound one.
+OLD_HUB_REFUSALS = ("Unsupported Herdr action.", "This outbound Herdr relay supports")
+# Operations that count as a post to an outbound-only topic.
+POST_OPERATIONS = ("herdr-topic", "herdr-text", "herdr-photo", "herdr-voice", "herdr-ask")
 
 
 # Agents accept typed input mid-turn (Claude Code and Codex queue it), so a
@@ -477,6 +483,143 @@ def tear_down_topic(
     except BaseException:
         store.connection.rollback()
         raise
+
+
+def close_topic(store: DurableStore, binding: SurfaceBinding) -> bool:
+    """Revoke the route, post one closing line and close the topic. History stays.
+
+    Closing is undone with reopenForumTopic and setting the binding active
+    again; deleting a topic stays the owner's /teardown.
+    """
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        updated = store.connection.execute(
+            """
+            UPDATE surface_bindings SET state = 'revoked', updated_at = ?
+            WHERE binding_id = ? AND target_type = ? AND target_id = ? AND state = 'active'
+            """,
+            (time.time(), binding.binding_id, TARGET_TYPE, binding.target_id),
+        ).rowcount
+        if updated and store.resolve_forum_workspace(binding.chat_id) is not None:
+            scope = {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id}
+            prefix = f"herdr-topic:{binding.binding_id}"
+            now = time.time()
+            store.enqueue_api_call(
+                f"{prefix}:ended", "sendMessage", {**scope, "text": ENDED_TEXT},
+                serialize_key=prefix, now=now,
+            )
+            # Queued a second later so the closing line is claimed first.
+            store.enqueue_api_call(
+                f"{prefix}:close", "closeForumTopic", scope, serialize_key=prefix, now=now + 1.0,
+            )
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return bool(updated)
+
+
+def unlink_topic(store: DurableStore, terminal: Terminal) -> dict:
+    """Close the calling session's own topic. Nothing is deleted, so no confirmation."""
+    rows = store.connection.execute(
+        "SELECT binding_id FROM surface_bindings WHERE target_type = ? AND target_id = ? AND state = 'active'",
+        (TARGET_TYPE, terminal.target_id),
+    ).fetchall()
+    revoked = []
+    for row in rows:
+        binding = store.resolve_surface_binding_by_id(row["binding_id"])
+        if binding is not None and close_topic(store, binding):
+            revoked.append(binding.binding_id)
+    return {"unlink": "closed" if revoked else "not linked", "revoked": revoked}
+
+
+def binding_liveness(binding: SurfaceBinding) -> tuple[str, str]:
+    """The receiver's own check of a two-way binding: live, gone or unknown.
+
+    Only Herdr's answer that the session ended or changed counts as gone. A
+    timeout, an unreachable peer or a missing peer entry leaves the link alone.
+    """
+    address = binding.target_id.split(":", 1)[0]
+    machine, separator, remote = address.partition("/")
+    if separator and machine not in relay_configuration().get("peers", {}):
+        return "unknown", "peer is not in herdr-relay.json"
+    try:
+        terminal = peer_terminal(machine, remote) if separator else inspect_terminal(address)
+    except StoreError as exc:
+        return ("gone", "session ended") if str(exc) == STALE_LINK else ("unknown", str(exc))
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        return "unknown", f"check failed ({type(exc).__name__})"
+    if terminal.target_id != binding.target_id:
+        return "gone", "another session runs in that terminal"
+    return "live", "session running"
+
+
+def last_post(store: DurableStore, binding: SurfaceBinding) -> float:
+    row = store.connection.execute(
+        "SELECT max(created_at, updated_at) AS at FROM surface_bindings WHERE binding_id = ?",
+        (binding.binding_id,),
+    ).fetchone()
+    latest = float(row["at"] or 0) if row else 0.0
+    patterns = [f"{prefix}:{binding.binding_id}:*" for prefix in POST_OPERATIONS]
+    row = store.connection.execute(
+        "SELECT max(created_at) AS at FROM outbox_messages WHERE "
+        + " OR ".join("operation_id GLOB ?" for _ in patterns),
+        patterns,
+    ).fetchone()
+    return max(latest, float(row["at"] or 0))
+
+
+def prune_topics(
+    store: DurableStore, *, address: str | None = None, dry_run: bool = False,
+    outbound_idle_days: float = OUTBOUND_IDLE_DAYS, now: float | None = None,
+) -> dict:
+    """Close the topics of ended sessions, checked here on the receiver.
+
+    The caller's word is never used: each binding is checked against Herdr.
+    Outbound-only peers cannot be checked, so their topics close only after
+    outbound_idle_days without a post (or when the session unlinks itself).
+    """
+    machine, separator, remote = (address or "").rpartition("/")
+    if address is not None and (
+        not ADDRESS.fullmatch(remote) or (separator and not SSH_ALIAS.fullmatch(machine))
+    ):
+        raise StoreError("Name a Herdr terminal as tN or MACHINE/tN.")
+    if outbound_idle_days <= 0:
+        raise StoreError("Use a positive number of idle days.")
+    now = time.time() if now is None else now
+    rows = store.connection.execute(
+        """
+        SELECT binding_id FROM surface_bindings
+        WHERE target_type = ? AND state = 'active'
+            AND (? IS NULL OR substr(target_id, 1, length(?) + 1) = ? || ':')
+        ORDER BY binding_id
+        """,
+        (TARGET_TYPE, address, address, address),
+    ).fetchall()
+    checked, closing = [], []
+    for row in rows:
+        binding = store.resolve_surface_binding_by_id(row["binding_id"])
+        if binding is None:
+            continue
+        if outbound_topic(binding):
+            idle = (now - last_post(store, binding)) / 86400
+            verdict = "gone" if idle >= outbound_idle_days else "unknown"
+            reason = f"outbound-only; last post {idle:.1f} days ago"
+        else:
+            verdict, reason = binding_liveness(binding)
+        checked.append({
+            "binding_id": binding.binding_id,
+            "terminal": binding.target_id.split(":", 1)[0],
+            "topic": binding.display_name,
+            "action": "close" if verdict == "gone" else "keep",
+            "reason": reason,
+        })
+        if verdict == "gone":
+            closing.append(binding)
+    if dry_run:
+        return {"dry_run": True, "would_revoke": [b.binding_id for b in closing], "revoked": [], "bindings": checked}
+    revoked = [binding.binding_id for binding in closing if close_topic(store, binding)]
+    return {"dry_run": False, "revoked": revoked, "bindings": checked}
 
 
 def preview_topic_teardown(store: DurableStore, terminal: Terminal) -> dict:
@@ -972,6 +1115,8 @@ def handle_action(
         return queue_text(store, terminal, request["key"], request["text"])
     if action == "ask":
         return queue_question(store, terminal, request["key"], request["text"], request["options"])
+    if action == "unlink":
+        return unlink_topic(store, terminal)
     if action not in {"teardown", "end-session"}:
         raise StoreError("Unsupported Herdr action.")
     if outbound_only and action == "end-session":
@@ -1013,8 +1158,11 @@ def outbound_terminal(peer: str, request: dict, group: str | None) -> Terminal:
     # agent identity before sending. The receiver scopes posts to that exact
     # agent's binding and new links to the group configured for this key.
     action, address, identity = request["action"], request["address"], request.get("target_id")
-    if action not in {"link", "photo", "voice", "text", "end-session"}:
-        raise StoreError("This outbound Herdr relay supports linking, posting text and media, and confirmed session teardown.")
+    if action not in {"link", "photo", "voice", "text", "unlink", "end-session"}:
+        raise StoreError(
+            "This outbound Herdr relay supports linking, posting text and media, unlinking, "
+            "and confirmed session teardown."
+        )
     if (
         not isinstance(address, str) or not ADDRESS.fullmatch(address)
         or not isinstance(identity, str) or not re.fullmatch(rf"{address}:[a-f0-9]{{64}}", identity)
@@ -1062,7 +1210,15 @@ def serve_relay(peer: str | None) -> dict:
     if outbound_only:
         terminal = outbound_terminal(peer, request, peer_config.get("group"))
     else:
-        terminal = peer_terminal(peer, address)
+        try:
+            terminal = peer_terminal(peer, address)
+        except StoreError as exc:
+            if action != "unlink" or str(exc) != STALE_LINK:
+                raise
+            # The session already ended: the receiver's own check closes its topic.
+            with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+                pruned = prune_topics(store, address=f"{peer}/{address}")
+            return {"unlink": "closed" if pruned["revoked"] else "not linked", "revoked": pruned["revoked"]}
         if terminal.target_id != f"{peer}/{request['target_id']}":
             raise StoreError(STALE_LINK)
         if action == "link" and not request.get("group"):
@@ -1105,12 +1261,21 @@ def main() -> int:
     teardown.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
     end = commands.add_parser("end-session", help="Preview or confirm ending this linked session and deleting its topic.")
     end.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
+    commands.add_parser("unlink", help="Close this agent's linked Telegram topic (history kept).")
+    prune = commands.add_parser("prune", help="On the receiver: close the topics of ended Herdr sessions.")
+    prune.add_argument("--address", metavar="MACHINE/tN", help="Check only this terminal's bindings.")
+    prune.add_argument("--dry-run", action="store_true", help="Report what would close; change nothing.")
+    prune.add_argument("--outbound-idle-days", type=float, default=OUTBOUND_IDLE_DAYS,
+                       help="Close outbound-only topics after this many days without a post.")
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
     relay.add_argument("--peer")
     args = parser.parse_args()
     try:
         if args.command == "relay":
             print(json.dumps(serve_relay(args.peer)))
+            return 0
+        if args.command == "prune":
+            print(json.dumps(run_prune(args)))
             return 0
         terminal = inspect_terminal(current_terminal_address(), from_agent=True)
         request = {key: value for key, value in vars(args).items() if key != "command"}
@@ -1122,7 +1287,15 @@ def main() -> int:
         hub = relay_configuration().get("hub")
         if hub:
             request.update(address=terminal.address, target_id=terminal.target_id)
-            result = relay_call(hub, request, timeout=220)
+            try:
+                result = relay_call(hub, request, timeout=220)
+            except StoreError as exc:
+                if args.command == "unlink" and str(exc).startswith(OLD_HUB_REFUSALS):
+                    raise StoreError(
+                        "The Telegram hub runs an older Telegram Control without unlink. "
+                        "The topic stays open until the hub is updated and prunes it."
+                    ) from None
+                raise
         else:
             with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
                 result = handle_action(store, terminal, request)
@@ -1136,6 +1309,19 @@ def main() -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+def run_prune(args: argparse.Namespace) -> dict:
+    if relay_configuration().get("hub"):
+        raise StoreError("Run prune on the Telegram receiver; this host relays to a hub.")
+    database = bridge.CONFIG_DIR / "controller.sqlite3"
+    if not database.is_file():
+        raise StoreError("This host has no Telegram Control store; run prune on the receiver.")
+    with DurableStore(database) as store:
+        return prune_topics(
+            store, address=args.address, dry_run=args.dry_run,
+            outbound_idle_days=args.outbound_idle_days,
+        )
 
 
 def add_photo_arguments(parser: argparse.ArgumentParser) -> None:

@@ -89,6 +89,24 @@ upload and returns a message link once sent. Use a distinct lowercase
 `--key` when the user wants the same photo and caption posted again.
 If a Telegram prompt supplied a reply ticket, answer it separately.
 
+## Close the linked Telegram topic when the session is done
+
+When the user asks to unlink, or this session's work is finished and its topic
+should stop receiving messages, run:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" unlink
+```
+
+It posts "This session ended; the topic is closed." and closes the topic. The
+history stays and nothing is deleted, so no confirmation is needed. It touches
+only this session's own topic, and it works from outbound-only hosts such as
+the Mac. The command returns `closed` with the revoked binding id, or `not
+linked`. A later `link` opens a new topic. If it reports that the hub runs an
+older Telegram Control, the topic stays open until the receiver closes it;
+nothing else is needed. Telegram is optional: report a failure in one line and
+carry on.
+
 ## Remove the linked Telegram topic
 
 When the user asks to remove the handoff, preview the linked topic:
