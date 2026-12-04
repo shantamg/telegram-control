@@ -237,6 +237,7 @@ policy. In particular:
 - [Telegram group and topic setup](docs/getting-started/telegram-group.md)
 - [Providers and optional capabilities](docs/guides/providers-and-capabilities.md)
 - [Customization](docs/guides/customization.md)
+- [Host time zone](docs/guides/host-timezone.md)
 - [Security model](docs/reference/security.md)
 - [Telegram message style](docs/TELEGRAM_MESSAGE_STYLE.md)
 - [GitHub maintainer setup](docs/contributing/maintainer-setup.md)
