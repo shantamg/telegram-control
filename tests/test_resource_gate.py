@@ -1,11 +1,17 @@
 import argparse
+import base64
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import random
+import re
+import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -115,6 +121,164 @@ class PrefilterTest(unittest.TestCase):
             quiet = subprocess.run([str(hook)], input='{"tool_input":{"command":"git status"}}',
                                    capture_output=True, text=True).stdout
             self.assertEqual(quiet, "")
+
+
+# Every fake credential is assembled at runtime, so no literal in this file has a token's shape for push
+# protection or a secret scanner to find (test_no_literal_in_this_file_has_a_token_shape checks this file).
+LOWER = "abcdefghijklmnopqrstuvwxyz"
+UPPER = LOWER.upper()
+PW = "hunter" + "2"
+FAKE = {
+    "github": "gh" + "p_" + LOWER + "0123",
+    "telegram": "1234567" + "89:" + "AA" + UPPER[:16] + LOWER[:17],
+    "stripe": "s" + "k_" + "live_" + LOWER[:20] + "4321",
+    "google": "AI" + "za" + "Sy" + UPPER[:16] + LOWER[:17],
+    "huggingface": "h" + "f_" + UPPER[:17] + LOWER[:17],
+    "npm": "n" + "pm_" + LOWER[:18] + UPPER[:18],
+    "pypi": "py" + "pi-" + "AgEI" + LOWER[:24] + UPPER[:24],
+    "jwt": ".".join(base64.urlsafe_b64encode(part).decode().rstrip("=")
+                    for part in (b'{"alg":"HS256"}', b'{"sub":"x"}', b"BaselineSecretValueAbcdef")),
+    "password": PW,
+    "phrase": "correct" + "horse",
+}
+TELEGRAM_URL = "https://api.telegram.org/bot" + FAKE["telegram"] + "/getMe"
+WATCH = GATE.parent / "runaway-watch.py"
+# One-string commands whose first word named a value under the earlier parsing summary: redirections,
+# assignments, command substitutions and a non-ASCII space inside a -c assignment.
+ADVERSARIAL = [
+    "2>/tmp/SECRETLOGNAME sleep 2", "X=$(echo SECRETVALUE x) sleep 2", "K+=/x/SECRETV sleep 2", ">/x/SECRETA prog",
+    ">>/x/SECRETB prog", "</x/SECRETC prog", "&>/x/SECRETD prog", "arr[0]=/x/SECRETE prog", "X=`echo SECRETF` prog",
+    "sh -c 'PASSPHRASE=correct\u00a0SECRETHORSE env'", "/x/SECRETG\u2003npm test", "npm\x0bSECRETH",
+]
+
+
+def summarize_source(path: Path) -> str:
+    """The source text from `PROGRAMS = frozenset(` to the end of `summarize`."""
+    text = path.read_text()
+    start = text.index("\nPROGRAMS = frozenset(") + 1
+    body = text.index("\n", text.index("\ndef summarize(", start) + 1)
+    return text[start:re.compile(r"^\S", re.M).search(text, body).start()].rstrip("\n")
+
+
+def only_listed_words(summary: str) -> bool:
+    """Whether a summary is `[program]`, `[other]` or `program [verb] [(+N args)]` with listed words only."""
+    programs = gate.PROGRAMS | {"other"}
+    bracket = re.fullmatch(r"\[(.*)\]", summary)
+    if bracket:
+        return bracket.group(1) in programs
+    match = re.fullmatch(r"(\S+)(?: (\S+))?(?: \(\+([1-9][0-9]*) args?\))?", summary)
+    return bool(match) and match.group(1) in programs and match.group(2) in (None, *gate.VERBS) and (
+        match.group(3) is None or summary.endswith("arg)" if match.group(3) == "1" else "args)"))
+
+
+class CommandSummaryTest(unittest.TestCase):
+    """A command is stored and shown as `program [verb] (+N args)`, built only from the PROGRAMS and VERBS lists."""
+
+    SUMMARIES = [
+        (["npm", "run", "dev"], "npm run (+1 arg)"),
+        (["/usr/bin/python3", "-m", "pytest", "-x", "tests/unit"], "python3 (+4 args)"),
+        (["cargo", "build", "--release"], "cargo build (+1 arg)"),
+        (["/opt/acme/bin/deploy-tool", "build", "x"], "other build (+1 arg)"),
+        (["mysql", "-uroot", "-p" + PW, "app"], "other (+3 args)"),
+        (["npm run build /Users/x/clients/ACMECORP"], "npm run (+2 args)"),
+    ]
+    # How `gate run` and `gate job` describe their own command: a one-string command by its words.
+    RUNS = [
+        (["npm test"], "npm test"),
+        (["npx jest src/a.test.ts"], "npx (+2 args)"),
+        (["PORT=1 CI=true pnpm run build"], "other (+4 args)"),
+        (["python3", "-m", "pytest", "tests/test_x.py"], "python3 (+3 args)"),
+        (["cd app && npm test"], "other (+4 args)"),
+        (["sleep 2"], "sleep (+1 arg)"),
+        ([""], "[other]"),
+    ]
+
+    @staticmethod
+    def forms(secret):
+        """Command shapes that leaked through pattern redaction, each carrying `secret`."""
+        return [
+            ["tool", secret], ["tool", "--key", secret], ["tool", "-k", secret], ["tool", "-p" + secret],
+            ["tool", "--opaque=" + secret], ["curl", "-u", "admin:" + secret, "https://x"], ["curl", "-uadmin:" + secret],
+            ["node", "app.js", secret], ["node", "--inspect", secret, "app.js"], ["python3", "-W", secret, "x.py"],
+            ["python3", "-c", "print('" + secret + "')"], ["bash", "-s", secret],
+            ["bash", "-c", "curl -u admin:" + secret + " https://x"], ["bash", "-c", "TOKEN=" + secret + " node x.js"],
+            ["npm", "--_authToken", secret, "publish"], ["npx", "--registry", secret, "pkg"],
+            ["env", "API_TOKEN=" + secret, "node", "x.js"], ["psql", "postgres://admin:" + secret + "@db/app"],
+            ["redis-cli", "-a", secret, "ping"], ["zip", "-P", secret, "out.zip", "f"],
+            ["docker", "run", "-e", "DB_PASSWORD=" + secret + " horse", "img"],
+            ["curl", "https://api.telegram.org/bot" + secret + "/sendMessage"],
+            ["curl", "-H", "Authorization: Bearer " + secret], ["twine", "upload", "-p", secret, "dist/x"],
+            ["sh -c " + shlex.quote("curl -u admin:" + secret + " https://x")],
+            ["docker run -e \"DB_PASSWORD=" + secret + " horse\" img"],
+            ["curl 'https://api.telegram.org/bot" + secret + "/getMe' && echo done"],
+            ["STRIPE_KEY=" + secret + " node pay.js"], ["/srv/" + secret + "/bin/tool", "run"], [secret + " run x"],
+        ]
+
+    def test_a_summary_names_a_listed_program_and_verb_and_counts_the_rest(self):
+        for argv, expected in self.SUMMARIES:
+            with self.subTest(argv=argv):
+                self.assertEqual(gate.summarize(argv, argv[0][:15]), expected)
+        self.assertEqual(gate.summarize([], "node"), "[node]")
+        self.assertEqual(gate.summarize([], "kworker/0:1"), "[other]")
+
+    def test_a_runs_own_command_is_summarized_by_its_words(self):
+        for command, expected in self.RUNS:
+            with self.subTest(command=command):
+                self.assertEqual(gate.command_summary(command), expected)
+
+    def test_every_summary_is_made_of_listed_words_and_a_count(self):
+        corpus = [argv for secret in FAKE.values() for argv in self.forms(secret)] + [[case] for case in ADVERSARIAL]
+        pick = random.Random(35)
+        alphabet = [*FAKE.values(), *sorted(gate.PROGRAMS)[:12], *sorted(gate.VERBS)[:12], "-", "--", "-c", "a b",
+                    "K=v", "x/y.py", "/a/npm", "npm\u00a0" + PW, "", "\u00e9", "\t", "\n", "\u2003", "SECRETZ"]
+        corpus += [[pick.choice(alphabet) for _ in range(pick.randint(1, 12))] for _ in range(3000)]
+        corpus += [["".join(pick.choice(alphabet) for _ in range(pick.randint(1, 6)))] for _ in range(1000)]
+        for argv in corpus:
+            for summary in (gate.summarize(argv, argv[0][:15]), gate.command_summary(argv), gate.summarize([], argv[0])):
+                with self.subTest(argv=argv, summary=summary):
+                    self.assertTrue(only_listed_words(summary))
+                    self.assertEqual(gate.summary_of({"summary": summary}), summary)
+                    self.assertNotIn("SECRET", summary)
+                    for secret in FAKE.values():
+                        self.assertNotIn(secret[:6], summary)
+
+    def test_summaries_are_linear_on_long_arguments(self):
+        shapes = {"dotted": "a." * 65536, "dashes": "-" * 131072, "options": "-a " * 43690, "quotes": "'" * 131072,
+                  "spaces": "a" + " " * 131070 + "b", "assignments": "a=" * 65536}
+        for name, text in shapes.items():
+            with self.subTest(name):
+                for _ in range(3):
+                    began = time.perf_counter()
+                    gate.command_summary([text])
+                    gate.summarize(["node", *text.split(" ")[:20000], text], "node")
+                    took = time.perf_counter() - began
+                    if took < 0.3:
+                        break
+                self.assertLess(took, 0.3)
+
+    @unittest.skipUnless(WATCH.is_file(), "deploy/runaway-watch.py is not in this checkout")
+    def test_the_gate_and_runaway_watch_summarize_alike(self):
+        self.assertEqual(summarize_source(GATE), summarize_source(WATCH))
+        spec = importlib.util.spec_from_file_location("runaway_watch_copy", WATCH)
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        table = [argv for argv, _ in self.SUMMARIES + self.RUNS] + [argv for secret in FAKE.values()
+                                                                    for argv in self.forms(secret)]
+        pick = random.Random(35)
+        alphabet = ["-", "--", "-c", "-m", "-e", "-pX", "--a=b", "x/y.py", "run", "exec", "sh", "bash", "python3",
+                    "node", "npm", "uv", "a b", "K=v", "--eval", "-lc", "", "\u00e9", "\u00a0"]
+        table += [[pick.choice(alphabet) for _ in range(pick.randint(1, 12))] for _ in range(2000)]
+        for argv in table:
+            with self.subTest(argv=argv):
+                self.assertEqual(gate.summarize(argv, argv[0][:15]), watch.summarize(argv, argv[0][:15]))
+
+    def test_no_literal_in_this_file_has_a_token_shape(self):
+        text = Path(__file__).read_text()
+        for shape in (r"AKIA[0-9A-Z]{16}", r"gh[pousr]_[A-Za-z0-9]{20,}", r"\bsk-[A-Za-z0-9_-]{16,}", r"sk_live_\w+",
+                      r"xox[abposr]-[A-Za-z0-9-]{10,}", r"eyJ[A-Za-z0-9_-]{8,}\.", r"\b[0-9a-f]{32,}\b",
+                      r"AIza[\w-]{20,}", r"\bhf_\w{20,}", r"\bnpm_\w{20,}", r"pypi-\w{20,}", r"\d{8,}:AA[\w-]{20,}"):
+            with self.subTest(shape=shape):
+                self.assertEqual(re.findall(shape, text), [])
 
 
 class GateProcessTest(unittest.TestCase):
@@ -330,6 +494,158 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
         self.assertIn("updated while waiting", err)
 
+    def test_a_job_waiter_keeps_its_command_file_across_a_gate_update(self):
+        home = Path(self.directory.name) / "home"
+        installed = home / ".local/share/herdr-tools/resource-gate.py"
+        installed.parent.mkdir(parents=True)
+        installed.write_text(GATE.read_text())
+        env = {**self.env, "HOME": str(home)}
+        holder = subprocess.Popen([sys.executable, str(installed), "run", "--pool", "job", "--name", "holder", "--",
+                                   "sleep", "8"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.await_status("holder")
+        path = Path(self.env["XDG_STATE_HOME"]) / "resource-gate/jobs/render.x.cmd"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(["echo", "ran"]))
+        waiter = subprocess.Popen([sys.executable, str(installed), "run", "--wait", "--pool", "job", "--name", "render",
+                                   "--command-file", str(path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        time.sleep(2)
+        installed.write_text(GATE.read_text() + "\n# updated\n")
+        out, err = waiter.communicate(timeout=60)
+        holder.wait()
+        self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
+        self.assertIn("updated while waiting", err)
+        self.assertFalse(path.exists())
+
+    def job_file(self, command):
+        path = Path(self.env["XDG_STATE_HOME"]) / "resource-gate/jobs/render.abcd1234.cmd"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(command))
+        return path
+
+    def job_run(self, path, *options, **popen):
+        return subprocess.Popen([sys.executable, str(GATE), "run", *options, "--pool", "job", "--name", "render",
+                                 "--command-file", str(path)], env=self.env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, **popen)
+
+    @staticmethod
+    def held(path):
+        """Whether a run holds the command file's flock."""
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def await_held(self, path):
+        deadline = time.time() + 20
+        while not self.held(path):
+            self.assertLess(time.time(), deadline, "the run never held its command file")
+            time.sleep(0.05)
+
+    @staticmethod
+    def age(path, seconds=120):
+        old = time.time() - seconds
+        os.utime(path, (old, old))
+
+    def job_holder(self):
+        holder = subprocess.Popen([sys.executable, str(GATE), "run", "--pool", "job", "--name", "holder", "--",
+                                   "sleep", "30"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        self.await_status("holder")
+        return holder
+
+    def test_a_job_run_stopped_by_term_hup_or_quit_leaves_no_command_file(self):
+        holder = self.job_holder()
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            with self.subTest("queued", signal=signum):
+                path = self.job_file(["echo", "ran"])
+                waiter = self.job_run(path, "--wait")
+                self.await_status("wait:job")
+                waiter.send_signal(signum)
+                waiter.wait(timeout=30)
+                self.assertEqual((waiter.returncode, path.exists()), (128 + signum, False))
+        holder.kill()
+        holder.wait()
+        path = self.job_file(["sleep", "30"])
+        running = self.job_run(path)
+        self.await_status("render")
+        running.send_signal(signal.SIGTERM)  # forwarded to the command, which ends; the run then exits
+        running.wait(timeout=30)
+        self.assertEqual((running.returncode, path.exists()), (128 + signal.SIGTERM, False))
+
+    def test_a_killed_job_runs_command_file_is_swept_once_no_run_holds_it(self):
+        holder = self.job_holder()
+        path = self.job_file(["echo", "ran"])
+        waiter = self.job_run(path, "--wait")
+        self.await_status("wait:job")
+        waiter.kill()
+        waiter.wait()
+        self.assertNotIn("wait:job", self.gate("status").stdout)
+        self.assertTrue(path.exists())  # under a minute old: it may still be awaiting its run
+        self.age(path)
+        self.gate("status")
+        self.assertFalse(path.exists())
+        holder.kill()
+        holder.wait()
+        path = self.job_file(["sleep", "3"])
+        running = self.job_run(path)
+        self.await_status("render")
+        running.kill()
+        running.wait()
+        self.age(path)
+        # Where gate.slice is installed the killed run's sleep outlives it in a real scope and status lists it
+        # as left running, so check the leases rather than the whole status text.
+        leases = json.loads(self.gate("status", "--json").stdout)["leases"]
+        self.assertNotIn("render", [lease["name"] for lease in leases])
+        self.assertFalse(path.exists())
+
+    def test_with_the_gate_off_a_killed_job_runs_file_is_swept_and_a_live_ones_never(self):
+        self.assertEqual(self.gate("off", "testing").returncode, 0)
+        path = self.job_file(["sleep", "30"])
+        running = self.job_run(path, start_new_session=True)
+        def stop_group():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(running.pid, signal.SIGKILL)
+            running.wait()
+        self.addCleanup(stop_group)
+        self.await_held(path)
+        self.age(path)
+        self.gate("status")
+        self.assertTrue(path.exists())
+        running.kill()  # SIGKILL: no cleanup runs, and no lease was ever written
+        running.wait()
+        self.gate("status")
+        self.assertFalse(path.exists())
+
+    def test_a_command_file_awaiting_its_run_is_kept_for_a_minute(self):
+        path = self.job_file(["echo", "ran"])
+        self.gate("status")
+        self.assertTrue(path.exists())
+        self.age(path, 50)
+        self.gate("status")
+        self.assertTrue(path.exists())
+        self.age(path, 70)
+        self.gate("status")
+        self.assertFalse(path.exists())
+
+    def test_a_job_run_under_nohup_keeps_ignoring_hup(self):
+        holder = self.job_holder()
+        path = self.job_file(["echo", "ran"])
+        waiter = self.job_run(path, "--wait", preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.await_status("wait:job")
+        waiter.send_signal(signal.SIGHUP)
+        time.sleep(1)
+        self.assertIsNone(waiter.poll())
+        waiter.send_signal(signal.SIGTERM)
+        waiter.wait(timeout=30)
+        self.assertEqual((waiter.returncode, path.exists()), (128 + signal.SIGTERM, False))
+        holder.kill()
+        holder.wait()
+
     def test_crashed_holder_lease_is_reclaimed(self):
         holder = self.hold_slot()
         holder.kill()
@@ -398,6 +714,52 @@ class GateProcessTest(unittest.TestCase):
             self.assertIn("memory to reserve before starting; also a hard limit when mem_enforce is on",
                           " ".join(self.gate(action, "--help").stdout.split()))
 
+    def test_a_waiting_run_shows_a_summary_of_its_command_and_runs_it_unchanged(self):
+        holder = self.hold_slot("4")
+        out = Path(self.directory.name) / "out"
+        waiter = subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--name", "deployer", "--",
+                                   "sh", "-c", f"echo deploy --token {PW} > {out}"],
+                                  env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.await_status("deployer")
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        [marker] = state.glob("wait-*.json")
+        shown = [self.gate("status").stdout, self.gate("status", "--json").stdout, marker.read_text(),
+                 *(path.read_text() for path in state.glob("heavy-*.json"))]
+        self.assertIn("sh (+2 args)", shown[0])
+        self.assertEqual([text for text in shown if PW in text], [])
+        # An older gate reads lease["command"]; it finds the summary there, never the command.
+        records = [json.loads(text) for text in shown[2:]]
+        self.assertEqual([record["command"] for record in records], [record["summary"] for record in records])
+        self.assertEqual(len(records), 2)
+        _, err = waiter.communicate(timeout=60)
+        holder.wait()
+        self.assertEqual(waiter.returncode, 0, err)
+        self.assertEqual(out.read_text(), f"deploy --token {PW}\n")
+
+    def test_a_one_string_command_names_no_word_of_its_own_in_a_lease_or_status(self):
+        holder = self.hold_slot()
+        waiters = [subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--name", f"w{i}", case],
+                                    env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                   for i, case in enumerate(ADVERSARIAL)]
+        try:
+            state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+            deadline = time.time() + 30
+            while len(list(state.glob("wait-*.json"))) < len(ADVERSARIAL):
+                self.assertLess(time.time(), deadline, "the waiters never queued")
+                time.sleep(0.1)
+            status, as_json = self.gate("status").stdout, self.gate("status", "--json").stdout
+            files = [path.read_text() for path in state.glob("*.json")]
+            for text in (status, as_json, *files):
+                self.assertNotIn("SECRET", text)
+            summaries = {lease["name"]: lease["summary"] for lease in json.loads(as_json)["leases"]}
+            self.assertEqual([summaries[f"w{i}"] for i in range(len(ADVERSARIAL))],
+                             ["other (+2 args)", "other (+4 args)", "other (+2 args)", *["other (+1 arg)"] * 5,
+                              "other (+2 args)", "sh (+3 args)", "other test", "other"])
+        finally:
+            for process in (*waiters, holder):
+                process.kill()
+                process.wait()
+
     def test_kill_switch_passes_everything(self):
         self.limits(OVERLOADED)
         self.gate("off", "testing")
@@ -405,6 +767,69 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(self.gate("run", "--", "true").returncode, 0)
         self.gate("on")
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
+
+    def test_a_stored_summary_is_shown_only_when_made_of_listed_words(self):
+        """Builds a0c270e..e99b73d stored a parser's summary, which could name a script or option."""
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        logged = [({"summary": "node rotate-acme.js --token"}, "other"), ({"summary": "[acme-q3-rotate]"}, "other"),
+                  ({"summary": "npm acme", "command": "python3 -m acme_deploy run"}, "python3 (+3 args)"),
+                  ({"summary": "npm (+1 args)"}, "other"), ({"summary": "npm run (+1 arg)"}, "npm run (+1 arg)"),
+                  ({"summary": "[node]"}, "[node]"), ({"summary": "other test (+2 args)"}, "other test (+2 args)")]
+        with (state / "memory.jsonl").open("w") as stream:
+            for number, (fields, _) in enumerate(logged):
+                stream.write(json.dumps({"cwd": f"/w/d{number}", "peak_bytes": GiB, **fields}) + "\n")
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        held = {"heavy-1.json": ({"pool": "heavy", "slot": 1, "summary": "node deploy-acme.js",
+                                  "command": "node deploy-acme.js"}, "node (+1 arg)"),
+                f"wait-{holder.pid}.json": ({"pool": "wait:heavy", "slot": None, "summary": "acme-q3-rotate"}, "other")}
+        for name, (fields, _) in held.items():
+            (state / name).write_text(json.dumps({"pid": holder.pid, "terminal": "t5r", "name": "old", "cwd": "/w/app",
+                                                  "started": time.time(), **fields}))
+        report, status, as_json = (self.gate(*args).stdout for args in (("mem-report",), ("status",), ("status", "--json")))
+        for number, (_, shown) in enumerate(logged):
+            [line] = [line for line in report.splitlines() if f"/w/d{number}  " in line]
+            self.assertEqual(line.rpartition(f"/w/d{number}  ")[2], shown)
+        self.assertEqual({lease["pool"]: lease["summary"] for lease in json.loads(as_json)["leases"]},
+                         {"heavy": "node (+1 arg)", "wait:heavy": "other"})
+        self.assertIn("node (+1 arg)", status)
+        for text in (report, status, as_json):
+            self.assertNotIn("acme", text.lower())
+
+    def test_a_terminal_id_not_shaped_like_one_is_stored_and_shown_as_a_question_mark(self):
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        for terminal in ("t5r ACME secret", "t5r\udcff\udcfeACME"):
+            with self.subTest(terminal=terminal):
+                self.env["HC_TERMINAL_ID"] = terminal
+                holder = self.hold_slot("5")
+                try:
+                    shown = [self.gate("status").stdout, self.gate("status", "--json").stdout,
+                             (state / "heavy-1.json").read_text()]
+                finally:
+                    holder.kill()
+                    holder.wait()
+                self.assertEqual([lease["terminal"] for lease in json.loads(shown[1])["leases"]], ["?"])
+                self.assertEqual(json.loads(shown[2])["terminal"], "?")
+                self.assertEqual([text for text in shown if "ACME" in text], [])
+
+    def test_a_missing_or_unrunnable_program_exits_like_a_shell_and_names_no_path(self):
+        unrunnable = Path(self.directory.name) / "acme-tool"
+        unrunnable.write_text("#!/bin/sh\n")
+        unrunnable.chmod(0o644)
+        cases = (("/x/acme-missing/tool", 127, "gate: program not found"),
+                 (str(unrunnable), 126, "gate: program cannot be run"))
+        for switch in ("off", "on"):
+            self.gate(switch, "test")
+            for program, code, message in cases:
+                with self.subTest(gate=switch, program=program):
+                    ran = self.gate("run", "--", program, "arg")
+                    self.assertEqual((ran.returncode, ran.stderr.strip()), (code, message))
+        for program, code, message in cases:
+            err = io.StringIO()
+            with self.subTest(job=program), contextlib.redirect_stderr(err):
+                self.assertEqual(gate.run_directly([program], True), code)
+            self.assertEqual(err.getvalue().strip(), message)
 
 
 GiB = 2**30
@@ -491,7 +916,7 @@ class MemoryTest(unittest.TestCase):
         (self.root / "config/config.json").write_text(json.dumps(
             config or {key: value for key, value in RELAXED.items() if key != "mem"}))
         args = argparse.Namespace(**{"command": ["--", *command], "pool": None, "name": None, "wait": False,
-                                     "max_wait": None, "mem": None, **options})
+                                     "max_wait": None, "mem": None, "command_file": None, **options})
         with signals_kept(), mock.patch.object(gate, "held_by_ancestor", return_value=False):
             return gate.run(args)
 
@@ -722,12 +1147,12 @@ class MemoryTest(unittest.TestCase):
     def test_finished_run_logs_its_peak(self):
         sidecar = self.sidecar(peak_bytes=2 * GiB, oom_kill=0)
         record = gate.lease_record("heavy", "app", "npm test")
-        self.assertEqual(gate.finish_run(record, "npm test", sidecar, 1, time.time() - 5, None), 1)
+        self.assertEqual(gate.finish_run(record, sidecar, 1, time.time() - 5, None), 1)
         self.assertFalse(sidecar.exists())
         [entry] = self.log_entries()
-        self.assertEqual(set(entry), {"ts", "host", "pool", "terminal", "cwd", "command", "peak_bytes",
+        self.assertEqual(set(entry), {"ts", "host", "pool", "terminal", "cwd", "summary", "peak_bytes",
                                       "duration_s", "exit", "limit_bytes", "oom_kill"})
-        self.assertEqual((entry["pool"], entry["command"], entry["peak_bytes"], entry["exit"], entry["cwd"]),
+        self.assertEqual((entry["pool"], entry["summary"], entry["peak_bytes"], entry["exit"], entry["cwd"]),
                          ("heavy", "npm test", 2 * GiB, 1, os.getcwd()))
         self.assertAlmostEqual(entry["duration_s"], 5, delta=1)
 
@@ -738,8 +1163,8 @@ class MemoryTest(unittest.TestCase):
                 sidecar = self.sidecar(peak_bytes=8 * GiB, oom_kill=1)
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
-                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137,
-                                           time.time(), limit)
+                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137, time.time(),
+                                           limit)
                 self.assertEqual((code, err.getvalue().strip()), (137, line))
         self.assertEqual([entry["oom_kill"] for entry in self.log_entries()], [1, 1])
         self.assertFalse(hasattr(gate, "MEM_KILLED"))
@@ -756,9 +1181,10 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("--wait added (keep any --mem)", gate.QUEUE_AGAIN)
         self.assertFalse(hasattr(gate, "gate_command"))
     def test_a_lost_wrapper_still_leaves_one_record(self):
-        sender = {"signal": "SIGTERM", "pid": 1, "uid": 0, "si_code": 0, "comm": "systemd"}
+        sender = {"signal": "SIGTERM", "pid": 1, "uid": 0, "si_code": 0, "comm": "bash"}
         cases = (("missing", None, "never_started"), ("unreadable", "{not json", "never_started"),
                  ("not an object", "[1]", "never_started"),
+                 ("nested past the parser's depth", "[" * 100000 + "]" * 100000, "never_started"),
                  ("started, never finished", json.dumps({"cgroup": str(self.scope), "signal_from": [sender]}),
                   "killed"))
         for name, text, lost in cases:
@@ -769,7 +1195,7 @@ class MemoryTest(unittest.TestCase):
                     sidecar.parent.mkdir(parents=True, exist_ok=True)
                     sidecar.write_text(text)
                 record = gate.lease_record("heavy", "app", "npm test")
-                self.assertEqual(gate.finish_run(record, "npm test", sidecar, 137, time.time(), None), 137)
+                self.assertEqual(gate.finish_run(record, sidecar, 137, time.time(), None), 137)
                 [entry] = self.log_entries()
                 self.assertEqual((entry["peak_bytes"], entry["oom_kill"], entry["wrapper_lost"], entry["exit"]),
                                  (None, None, lost, 137))
@@ -780,7 +1206,7 @@ class MemoryTest(unittest.TestCase):
         sidecar = self.sidecar(peak_bytes=None, oom_kill=1)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137,
+            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137,
                                    time.time(), 8 * GiB)
         self.assertEqual((code, err.getvalue().strip()), (137, "gate: a process in npm test was killed for memory (limit 8G)."))
         [entry] = self.log_entries()
@@ -793,14 +1219,41 @@ class MemoryTest(unittest.TestCase):
         from_wrapper = {"signal": "SIGTERM", "pid": 4242, "uid": 1000, "si_code": 0, "comm": "python3"}
         forwarded = {"signal": "SIGINT", "pid": record["pid"], "uid": 1000, "si_code": 0, "comm": "python3"}
         sidecar = self.sidecar(peak_bytes=GiB, oom_kill=0, signal_from=[forwarded, from_wrapper])
-        self.assertEqual(gate.finish_run(record, "npm test", sidecar, 130, time.time(), None, [from_gate], True), 130)
+        self.assertEqual(gate.finish_run(record, sidecar, 130, time.time(), None, [from_gate], True), 130)
         [entry] = self.log_entries()
         self.assertEqual((entry["signal_from"], entry["caller_gone"], entry["peak_bytes"]),
                          ([{"layer": "gate", **from_gate}, {"layer": "wrapper", **from_wrapper}], True, GiB))
         self.assertNotIn("wrapper_lost", entry)
 
+    def test_a_record_keeps_only_listed_words_from_a_scope_file_and_the_gates_senders(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        wrapper = [{"comm": "acme-q3-rotate", "note": "client acme"},
+                   {"layer": "acme", "signal": "SIGACME", "pid": "acme", "uid": [1], "si_code": 0.5, "comm": ["x"]},
+                   {"signal": "SIGTERM", "pid": 5, "uid": 0, "si_code": 0, "comm": "bash",
+                    "forward_error": "PermissionError: acme denied", "sender_error": {"type": "AcmeError", "errno": "x"}}]
+        from_gate = [{"signal": "SIGINT", "pid": 6, "comm": "acme-tool", "secret": "client acme",
+                      "sender_error": {"type": "OSError", "errno": 5, "message": "acme"}}, "acme"]
+        left = {"count": 3, "pids": [70001, "acme", 2.5], "commands": ["npm test", "acme-deploy --token x", 7],
+                "owner": "client acme"}
+        sidecar = self.sidecar(peak_bytes=GiB, oom_kill="acme", scope_left_running=left, signal_from=wrapper)
+        self.scope_procs()
+        self.assertEqual(gate.finish_run(record, sidecar, 143, time.time(), None, from_gate), 143)
+        text = (self.state / "memory.jsonl").read_text()
+        for word in ("acme", "client", "note", "secret", "owner", "token", "message", "deploy", "rotate"):
+            self.assertNotIn(word, text.lower())
+        [entry] = self.log_entries()
+        self.assertEqual(entry["oom_kill"], None)
+        self.assertEqual(entry["scope_left_running"], {"count": 3, "pids": [70001], "commands": ["npm test", "other", "other"]})
+        self.assertEqual(entry["signal_from"], [
+            {"layer": "gate", "signal": "SIGINT", "pid": 6, "comm": "other",
+             "sender_error": {"type": "OSError", "errno": 5}},
+            {"layer": "wrapper", "signal": "?", "comm": "other"},
+            {"layer": "wrapper", "signal": "?", "pid": None, "uid": None, "si_code": None, "comm": "other"},
+            {"layer": "wrapper", "signal": "SIGTERM", "pid": 5, "uid": 0, "si_code": 0, "comm": "bash",
+             "sender_error": {"type": "other", "errno": None}, "forward_error": None}])
+
     def test_a_scope_file_with_wrong_shaped_fields_still_logs_the_run(self):
-        good = {"signal": "SIGTERM", "pid": 1, "uid": 0, "si_code": 0, "comm": "systemd"}
+        good = {"signal": "SIGTERM", "pid": 1, "uid": 0, "si_code": 0, "comm": "bash"}
         cases = (("signal_from holds a number", {"signal_from": [1, good]}, GiB, [good]),
                  ("signal_from is a number", {"signal_from": 5}, GiB, []),
                  ("signal_from is a string", {"signal_from": "ab"}, GiB, []),
@@ -812,7 +1265,7 @@ class MemoryTest(unittest.TestCase):
                 sidecar = self.sidecar(**{"peak_bytes": GiB, "oom_kill": 1, **fields})
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
-                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137,
+                    code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137,
                                            time.time(), None)
                 self.assertEqual(code, 137)
                 [entry] = self.log_entries()
@@ -823,7 +1276,7 @@ class MemoryTest(unittest.TestCase):
     def test_a_memory_kill_message_to_a_dead_stderr_keeps_the_record_and_exit_code(self):
         sidecar = self.sidecar(peak_bytes=GiB, oom_kill=1)
         with contextlib.redirect_stderr(DeadStream()):
-            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), "npm test", sidecar, 137,
+            code = gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 137,
                                    time.time(), None)
         self.assertEqual(code, 137)
         self.assertEqual(len(self.log_entries()), 1)
@@ -843,7 +1296,7 @@ class MemoryTest(unittest.TestCase):
     def finish(self, record, sidecar, code=143, started=None):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            self.assertEqual(gate.finish_run(record, record["command"], sidecar, code,
+            self.assertEqual(gate.finish_run(record, sidecar, code,
                                              started or time.time(), None), code)
         return err.getvalue().strip()
 
@@ -860,24 +1313,21 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "exit 143"), 143)
         left = json.loads(sidecar.read_text())["scope_left_running"]
         self.assertEqual((left["count"], left["pids"]), (3, [70001, 70002, 70003]))
-        self.assertEqual(left["commands"][0], "node capture.mjs --token=***")
-        self.assertEqual(left["commands"][1], ("sh -c " + "x" * 300)[:100])
+        self.assertEqual(left["commands"][:2], ["node (+2 args)", "sh (+2 args)"])
         self.assertEqual(len(left["commands"]), 2)
         self.scope_procs(*range(80000, 80020))
         self.in_wrapper(sidecar, "true")
         left = json.loads(sidecar.read_text())["scope_left_running"]
         self.assertEqual((left["count"], left["pids"], left["commands"]), (20, list(range(80000, 80005)), []))
 
-    def test_left_running_commands_hide_secret_values(self):
-        cases = ((["deploy", "--token", "abc123", "--verbose"], "deploy --token *** --verbose"),
-                 (["mysql", "--password", "hunter2", "db"], "mysql --password *** db"),
+    def test_left_running_commands_are_summaries(self):
+        cases = ((["deploy", "--token", "abc123", "--verbose"], "other (+3 args)"),
+                 (["mysql", "--password", "hunter2", "db"], "other (+3 args)"),
                  (["tool", "--api-key=k1", "--client-secret", "s1", "--auth-file", "/a"],
-                  "tool --api-key=*** --client-secret *** --auth-file ***"),
-                 (["sh", "-c", "GITHUB_TOKEN=t1 node x.js --session-cookie c1"],
-                  "sh -c GITHUB_TOKEN=*** node x.js --session-cookie ***"),
-                 (["curl", "-H", "Authorization: Bearer eyJ1", "https://bob:pw1@example.com/x"],
-                  "curl -H Authorization: Bearer *** https://bob:***@example.com/x"),
-                 (["node", "--no-auth", "--port", "80", "-p", "8080"], "node --no-auth --port 80 -p 8080"))
+                  "other (+5 args)"),
+                 (["sh", "-c", "GITHUB_TOKEN=t1 node x.js --session-cookie c1"], "sh (+2 args)"),
+                 (["curl", "-H", "Authorization: Bearer eyJ1", "https://bob:pw1@example.com/x"], "curl (+3 args)"),
+                 (["node", "--no-auth", "--port", "80", "-p", "8080"], "node (+5 args)"))
         for argv, shown in cases:
             with self.subTest(argv[0]):
                 self.scope_procs(70001, cmdlines={70001: argv})
@@ -895,20 +1345,20 @@ class MemoryTest(unittest.TestCase):
                                  {"cgroup": str(self.scope), "peak_bytes": 2 * GiB, "oom_kill": 0})
 
     def test_a_run_that_left_processes_running_says_so_records_them_and_keeps_its_exit_code(self):
-        left = {"count": 2, "pids": [70001, 70002], "commands": ["node capture.mjs"]}
+        left = {"count": 2, "pids": [70001, 70002], "commands": ["node (+1 arg)"]}
         record = gate.lease_record("heavy", "audit", "node capture.mjs")
         line = self.finish(record, self.sidecar(peak_bytes=GiB, oom_kill=0, scope_left_running=left))
-        self.assertEqual(line, "gate: 2 process(es) from this run are still running in its scope after the command "
-                               "exited: 70001, 70002; they are not stopped.")
+        self.assertEqual(line, "gate: 2 process(es) from this run were still running in its scope at the moment the "
+                               "command exited (some may have been exiting): 70001, 70002; they are not stopped.")
         [entry] = self.log_entries()
         self.assertEqual((entry["scope_left_running"], entry["exit"]), (left, 143))
         [note] = (self.state / "leftovers").iterdir()
         self.assertEqual(json.loads(note.read_text())["cgroup"], str(self.scope))
         many = {"count": 9, "pids": [1, 2, 3, 4, 5], "commands": []}
         line = self.finish(record, self.sidecar(peak_bytes=GiB, oom_kill=0, scope_left_running=many))
-        self.assertIn("exited: 1, 2, 3, 4, 5 and 4 more; they are not stopped.", line)
+        self.assertIn("exiting): 1, 2, 3, 4, 5 and 4 more; they are not stopped.", line)
         with contextlib.redirect_stderr(DeadStream()):
-            code = gate.finish_run(record, "node capture.mjs", self.sidecar(peak_bytes=GiB, scope_left_running=left),
+            code = gate.finish_run(record, self.sidecar(peak_bytes=GiB, scope_left_running=left),
                                    143, time.time(), None)
         self.assertEqual((code, len(self.log_entries())), (143, 3))
 
@@ -926,12 +1376,12 @@ class MemoryTest(unittest.TestCase):
 
     def test_status_shows_a_scope_still_running_after_its_run_ended_until_it_empties(self):
         self.scope_procs(70001, 70002)
-        record = {**gate.lease_record("heavy", "v14-audit", "node v14-audit/capture.mjs"), "terminal": "t5r"}
+        record = {**gate.lease_record("heavy", "v14-audit", "node (+1 arg)"), "terminal": "t5r"}
         left = {"count": 2, "pids": [70001, 70002], "commands": []}
         self.finish(record, self.sidecar(peak_bytes=GiB, oom_kill=0, scope_left_running=left), started=time.time() - 90)
         text = self.status_text()
         self.assertIn("Heavy slots 0/", text)
-        self.assertRegex(text, r"\n  t5r +v14-audit +\d+s +2 processes  node v14-audit/capture\.mjs\n")
+        self.assertRegex(text, r"\n  t5r +v14-audit +\d+s +2 processes  node \(\+1 arg\)\n")
         self.assertIn("not counted against slots", text)
         [shown] = self.status_text(as_json=True)["leftovers"]
         self.assertEqual((shown["terminal"], shown["processes"], shown["cgroup"]), ("t5r", 2, str(self.scope)))
@@ -1005,10 +1455,167 @@ class MemoryTest(unittest.TestCase):
                 self.assertNotIn("t5r", self.status_text())
                 self.assertEqual(list((self.state / "leftovers").iterdir()), [])
 
+    def test_a_huge_command_line_left_running_is_named_quickly(self):
+        self.scope_procs(70001, cmdlines={70001: ["node", "a." * 1_000_000, "--token", "abc"]})
+        for _ in range(3):
+            began = time.perf_counter()
+            left = gate.left_running(self.scope)
+            took = time.perf_counter() - began
+            if took < 0.2:
+                break
+        self.assertLess(took, 0.2)
+        self.assertEqual(left["commands"], ["node (+1 arg)"])
+
+    def test_leftover_notes_hold_only_a_summary(self):
+        self.scope_procs(70001)
+        record = {**gate.lease_record("heavy", "app", gate.command_summary(["deploy --token " + PW])), "terminal": "t5r"}
+        left = {"count": 1, "pids": [70001], "commands": []}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            gate.finish_run(record, self.sidecar(peak_bytes=GiB, oom_kill=1, scope_left_running=left), 137, time.time(),
+                            None)
+        [note] = (self.state / "leftovers").iterdir()
+        written_by_an_older_gate = {key: value for key, value in json.loads(note.read_text()).items() if key != "summary"}
+        gate.write_json(self.state / "leftovers/old.json", {**written_by_an_older_gate, "command": "x --token " + PW})
+        shown = [err.getvalue(), (self.state / "memory.jsonl").read_text(), note.read_text(), self.status_text(),
+                 json.dumps(self.status_text(as_json=True))]
+        self.assertIn("other (+2 args)", err.getvalue())
+        self.assertIn("other (+2 args)", shown[3])
+        self.assertEqual([text for text in shown if PW in text], [])
+
+    def test_a_wrapper_killed_on_its_own_still_reports_what_its_scope_left_running(self):
+        self.scope_procs(70001, 70002, cmdlines={70001: ["node", "capture.mjs"]})
+        record = gate.lease_record("heavy", "audit", "node capture.mjs")
+        line = self.finish(record, self.sidecar(), code=137)
+        self.assertEqual(line, "gate: 2 process(es) from this run were still running in its scope at the moment its "
+                               "wrapper was killed (some may have been exiting): 70001, 70002; they are not stopped.")
+        [entry] = self.log_entries()
+        self.assertEqual((entry["wrapper_lost"], entry["exit"], entry["scope_left_running"]),
+                         ("killed", 137, {"count": 2, "pids": [70001, 70002], "commands": ["node (+1 arg)"]}))
+        [note] = (self.state / "leftovers").iterdir()
+        self.assertEqual(json.loads(note.read_text())["cgroup"], str(self.scope))
+        self.scope_procs()
+        (self.state / "memory.jsonl").unlink()
+        self.assertEqual(self.finish(record, self.sidecar(), code=137), "")
+        self.assertNotIn("scope_left_running", self.log_entries()[0])
+
+    def test_an_odd_scope_file_never_changes_the_exit_code_or_stops_a_reclaim(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        senders = [{"pid": record["pid"], "signal": ["SIGTERM"]}, {"pid": record["pid"], "signal": {"a": 1}}, "x", 3]
+        shapes = [{"cgroup": str(self.scope), "peak_bytes": GiB, "signal_from": senders},
+                  {"cgroup": 5, "peak_bytes": GiB, "scope_left_running": {"count": 1, "pids": [1]}},
+                  {"cgroup": None, "peak_bytes": "1G", "oom_kill": "x", "signal_from": {"SIGTERM": 1}}]
+        for number, fields in enumerate(shapes):
+            with self.subTest(fields=fields):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.state / "scopes/1.json"
+                gate.write_json(sidecar, fields)
+                self.finish(record, sidecar, code=143)
+                self.assertEqual(self.log_entries()[0]["exit"], 143)
+                dead = subprocess.Popen(["true"])
+                dead.wait()
+                gate.write_json(self.state / f"heavy-{number + 1}.json", {**record, "pid": dead.pid, "slot": number + 1})
+                gate.write_json(self.state / "scopes" / f"{dead.pid}.json", fields)
+                self.assertEqual(gate.leases(), [])
+                self.assertEqual(self.log_entries()[-1]["gate_lost"], True)
+        with mock.patch.object(gate, "run_record", side_effect=RuntimeError("boom")):
+            self.finish(record, self.sidecar(peak_bytes=GiB), code=7)
+
+    def test_a_signal_sender_is_named_only_by_a_listed_program(self):
+        """A process sets its own comm, so only a name in PROGRAMS is kept."""
+        for pid, comm, shown in ((707, "python3", "python3"), (708, "x " + PW, "other"),
+                                 (709, "k" * 14 + "\ufffd", "other"), (710, "rotate-acme.sh", "other"),
+                                 (711, "acme-q3-rotate", "other"), (712, "kill", "other")):
+            self.fake_proc(pid, [], comm)
+            info = types.SimpleNamespace(si_signo=signal.SIGTERM, si_pid=pid, si_uid=0, si_code=0)
+            with self.subTest(comm=comm), mock.patch.object(gate, "PROC", self.root / "proc"):
+                self.assertEqual(gate.sender(info)["comm"], shown)
+
+    def test_a_terminal_id_not_shaped_like_one_never_reaches_a_record_or_a_leftover_note(self):
+        lease = {**gate.lease_record("heavy", "app", "npm test"), "terminal": "t5r ACME secret"}
+        self.assertEqual(gate.run_record(lease, {})["terminal"], "?")
+        gate.note_leftover(lease, str(self.scope))
+        [path] = (self.state / "leftovers").glob("*.json")
+        note = json.loads(path.read_text())
+        self.assertEqual(note["terminal"], "?")
+        gate.write_json(path, {**note, "terminal": "t5r ACME secret"})  # as an earlier build wrote it
+        self.scope_procs(70001, 70002)
+        [shown] = gate.leftover_scopes()
+        self.assertEqual(shown["terminal"], "?")
+        [line] = gate.leftover_lines([shown])
+        self.assertEqual(line.split()[0], "?")
+        self.assertNotIn("ACME", line)
+
+    def test_a_failing_leftover_check_never_changes_the_exit_code(self):
+        record = gate.lease_record("heavy", "app", "npm test")
+        odd = str(self.scope.with_name("run-\0x.scope"))
+        left = {"count": 1, "pids": [70001], "commands": []}
+        for name, fields in (("finished", {"peak_bytes": GiB, "oom_kill": 0, "scope_left_running": left}),
+                             ("wrapper killed", {})):
+            with self.subTest(name):
+                (self.state / "memory.jsonl").unlink(missing_ok=True)
+                sidecar = self.state / "scopes/1.json"
+                gate.write_json(sidecar, {"cgroup": odd, **fields})
+                self.finish(record, sidecar, code=143)
+                self.assertEqual(self.log_entries()[0]["exit"], 143)
+        sidecar = self.state / "scopes/1.json"
+        with mock.patch.object(gate, "left_running", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "exit 3"), 3)
+        self.assertEqual(json.loads(sidecar.read_text())["peak_bytes"], 2 * GiB)
+        (self.scope / "memory.events").write_text("oom_kill many\n")
+        self.assertEqual(self.in_wrapper(sidecar, "sh", "-c", "exit 4"), 4)
+        self.assertIsNone(json.loads(sidecar.read_text())["oom_kill"])
+
+    def test_status_shows_a_note_without_a_usable_end_time(self):
+        self.scope_procs(70001)
+        for index, ended in enumerate((None, "soon", [1], "missing")):
+            note = {"cgroup": str(self.scope), "terminal": f"t{index}", "name": "app", "command": "npm test",
+                    **({} if ended == "missing" else {"ended": ended})}
+            gate.write_json(self.state / "leftovers" / f"run-{index}.scope.json", note)
+        text = self.status_text()
+        for index in range(4):
+            self.assertRegex(text, rf"\n  t{index} +app +\? +1 process  npm test\n")
+
+    def test_a_note_is_kept_while_its_scope_cannot_be_read(self):
+        note = self.state / "leftovers/run-x.scope.json"
+        gate.write_json(note, {"cgroup": str(self.scope), "terminal": "t5r", "name": "app", "command": "npm test",
+                               "ended": time.time()})
+        (self.scope / "cgroup.procs").mkdir()
+        self.assertRegex(self.status_text(), r"\n  t5r +app +\d+s +\? processes  npm test\n")
+        self.assertTrue(note.exists())
+        (self.scope / "cgroup.procs").rmdir()
+        self.scope_procs()
+        self.assertNotIn("t5r", self.status_text())
+        self.assertFalse(note.exists())
+
+    def test_processes_in_cgroups_below_the_scope_are_counted(self):
+        self.scope_procs(70001, cmdlines={70003: ["sleep", "5"]})
+        for relative, pid in (("sub", 70002), ("sub/deeper", 70003), ("other", 70004)):
+            (self.scope / relative).mkdir(parents=True)
+            (self.scope / relative / "cgroup.procs").write_text(f"{pid}\n")
+        sidecar = self.state / "scopes/1.json"
+        self.in_wrapper(sidecar, "true")
+        left = json.loads(sidecar.read_text())["scope_left_running"]
+        self.assertEqual((left["count"], sorted(left["pids"]), left["commands"]),
+                         (4, [70001, 70002, 70003, 70004], ["sleep (+1 arg)"]))
+        record = {**gate.lease_record("heavy", "app", "npm test"), "terminal": "t5r"}
+        self.finish(record, sidecar)
+        self.assertRegex(self.status_text(), r"\n  t5r +app +\d+s +4 processes  npm test\n")
+
+    def test_the_wrapper_finds_its_scope_without_a_memory_controller(self):
+        for name in ("memory.current", "memory.peak", "memory.events"):
+            (self.scope / name).unlink()
+        self.scope_procs(70001)
+        sidecar = self.state / "scopes/1.json"
+        self.assertEqual(self.in_wrapper(sidecar, "true"), 0)
+        self.assertEqual(json.loads(sidecar.read_text()),
+                         {"cgroup": str(self.scope), "peak_bytes": None, "oom_kill": None,
+                          "scope_left_running": {"count": 1, "pids": [70001], "commands": []}})
+
     def test_the_gates_forwarded_copy_is_dropped_only_when_the_gate_named_that_signal(self):
         record = gate.lease_record("heavy", "app", "npm test")
         copy = {"signal": "SIGTERM", "pid": record["pid"], "uid": 1000, "si_code": 0, "comm": "python3"}
-        named = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "kill"}
+        named = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "sh"}
         other = {**named, "signal": "SIGINT"}
         cases = (("gate named nothing (handler fallback)", [], [copy], [{"layer": "wrapper", **copy}]),
                  ("gate named another signal", [other], [copy],
@@ -1020,14 +1627,14 @@ class MemoryTest(unittest.TestCase):
             with self.subTest(name):
                 (self.state / "memory.jsonl").unlink(missing_ok=True)
                 sidecar = self.sidecar(peak_bytes=GiB, oom_kill=0, signal_from=from_wrapper)
-                self.assertEqual(gate.finish_run(record, "npm test", sidecar, 143, time.time(), None, from_gate), 143)
+                self.assertEqual(gate.finish_run(record, sidecar, 143, time.time(), None, from_gate), 143)
                 [entry] = self.log_entries()
                 self.assertEqual(entry["signal_from"], expected)
 
     def test_a_killed_gates_scope_file_is_logged_once_when_its_lease_is_reclaimed(self):
         dead = subprocess.Popen(["true"])
         dead.wait()
-        sent = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "kill"}
+        sent = {"signal": "SIGTERM", "pid": 77, "uid": 1000, "si_code": 0, "comm": "sh"}
         lease = {**gate.lease_record("heavy", "app", "npm test", slot=1), "pid": dead.pid}
         cases = (("wrapper finished", {"peak_bytes": 3 * GiB, "oom_kill": 1, "signal_from": [sent]}, 3 * GiB, 1),
                  ("wrapper started", {"signal_from": [sent]}, None, None))
@@ -1045,7 +1652,7 @@ class MemoryTest(unittest.TestCase):
                     reclaimer.join()
                 self.assertEqual(gate.leases(), [])
                 [entry] = self.log_entries()
-                self.assertEqual((entry["exit"], entry["gate_lost"], entry["command"], entry["pool"],
+                self.assertEqual((entry["exit"], entry["gate_lost"], entry["summary"], entry["pool"],
                                   entry["peak_bytes"], entry["oom_kill"], entry["signal_from"]),
                                  (None, True, "npm test", "heavy", peak, oom_kill, [{"layer": "wrapper", **sent}]))
                 self.assertNotIn("wrapper_lost", entry)
@@ -1088,20 +1695,49 @@ class MemoryTest(unittest.TestCase):
 
     def test_mem_report_prints_percentiles_per_command(self):
         for peak in range(1, 21):
-            gate.log_peak({"cwd": "/w/app", "command": "npm test", "pool": "heavy", "peak_bytes": peak * GiB})
+            gate.log_peak({"cwd": "/w/app", "summary": "npm test", "pool": "heavy", "peak_bytes": peak * GiB})
         for peak in (1, 3):
-            gate.log_peak({"cwd": "/w/app", "command": "npx tsc", "pool": "heavy", "peak_bytes": peak * GiB})
-        gate.log_peak({"cwd": "/w/app", "command": "npx tsc", "pool": "heavy", "peak_bytes": None, "oom_kill": None,
-                       "wrapper_lost": True})
+            gate.log_peak({"cwd": "/w/app", "summary": "npx (+1 arg)", "pool": "heavy", "peak_bytes": peak * GiB})
+        gate.log_peak({"cwd": "/w/app", "summary": "npx (+1 arg)", "pool": "heavy", "peak_bytes": None,
+                       "oom_kill": None, "wrapper_lost": True})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(gate.mem_report(argparse.Namespace(top=20)), 0)
         lines = out.getvalue().splitlines()
         npm = next(line for line in lines if "npm test" in line)
-        tsc = next(line for line in lines if "npx tsc" in line)
+        tsc = next(line for line in lines if "npx (+1 arg)" in line)
         self.assertEqual(npm.split()[:4], ["20", "10G", "19G", "20G"])
         self.assertEqual(tsc.split()[:4], ["2", "1G", "3G", "3G"])
         self.assertLess(lines.index(npm), lines.index(tsc))
+
+    def test_mem_report_skips_a_line_that_is_not_an_object(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "memory.jsonl").write_text('[1, 2]\n"text"\n7\nnull\n')
+        gate.log_peak({"cwd": "/w/app", "summary": "npm test", "pool": "heavy", "peak_bytes": GiB})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(gate.mem_report(argparse.Namespace(top=20)), 0)
+        self.assertIn("npm test", out.getvalue())
+
+    def test_leases_skip_a_file_that_is_not_an_object_or_has_no_int_pid(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        for name, text in (("heavy-1", "[1]"), ("heavy-2", '"x"'), ("heavy-3", "{}"), ("heavy-4", '{"pid": "1"}'),
+                           ("heavy-5", '{"pid": true}')):
+            (self.state / f"{name}.json").write_text(text)
+        gate.write_json(self.state / "heavy-6.json", {**gate.lease_record("heavy", "app", "npm test"), "slot": 6})
+        self.assertEqual([lease["slot"] for lease in gate.leases()], [6])
+
+    def test_a_job_under_a_held_lease_reports_a_program_it_cannot_start(self):
+        unrunnable = self.root / "acme-tool"
+        unrunnable.write_text("#!/bin/sh\n")
+        unrunnable.chmod(0o644)
+        for program, code, message in (("/x/acme-missing/tool", 127, "gate: program not found"),
+                                       (str(unrunnable), 126, "gate: program cannot be run")):
+            err = io.StringIO()
+            with self.subTest(program=program), contextlib.redirect_stderr(err), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=True):
+                self.assertEqual(gate.job(argparse.Namespace(name="x", command=["--", program], mem=None)), code)
+            self.assertEqual(err.getvalue().strip(), message)
 
     def test_status_shows_each_leases_current_memory(self):
         self.cgroup_files(current=3 * GiB // 2)
@@ -1123,7 +1759,7 @@ class MemoryTest(unittest.TestCase):
             gate.job(argparse.Namespace(name="render", command=["--", "blender", "-b"], mem=10 * GiB))
         inner = calls[0][calls[0].index("--") + 1:]
         self.assertEqual(inner[inner.index("--mem"):inner.index("--mem") + 2], ["--mem", str(10 * GiB)])
-        self.assertEqual(inner[-3:], ["--", "blender", "-b"])
+        self.assertEqual(inner[-2], "--command-file")
 
     # ------------------------------------------------------------ review fixes
 
@@ -1149,7 +1785,7 @@ class MemoryTest(unittest.TestCase):
     def test_failed_log_write_keeps_the_exit_code_and_cleans_up(self):
         (self.state / "memory.jsonl").mkdir(parents=True)
 
-        def launch_in_scope(argv, _pool, _limit, sidecar, _swap=None):
+        def launch_in_scope(argv, _pool, _limit, sidecar, _swap=None, _description=None):
             gate.write_json(sidecar, {"cgroup": None, "peak_bytes": GiB, "oom_kill": 0})  # as the wrapper would
             return [*argv], None
 
@@ -1162,6 +1798,69 @@ class MemoryTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.run_gate(["true"])
         self.assertEqual(list(self.state.glob("heavy-*.json")), [])
+
+    def test_a_finished_run_frees_its_slot(self):
+        one_slot = {**{key: value for key, value in RELAXED.items() if key != "mem"}, "heavy_slots": 1}
+        with mock.patch.object(gate.shutil, "which", return_value=None):
+            self.assertEqual([self.run_gate(["true"], config=one_slot) for _ in range(2)], [0, 0])
+
+    def test_a_jobs_command_is_not_in_its_units_argv(self):
+        calls = self.fake_systemd()
+        with mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", PW],
+                                                         mem=None)), 0)
+        [service] = calls
+        self.assertEqual([arg for arg in service if PW in arg], [])
+        path = Path(service[service.index("--command-file") + 1])
+        self.assertEqual((path.parent, stat.S_IMODE(path.stat().st_mode)), (self.state / "jobs", 0o600))
+        self.assertEqual(json.loads(path.read_text()), ["blender", "--key", PW])
+
+    def test_a_job_that_systemd_refuses_leaves_no_command_file(self):
+        def refuse(args, **_kwargs):
+            raise subprocess.CalledProcessError(1, args)
+
+        with mock.patch.object(gate.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(gate.subprocess, "run", refuse), \
+                mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+            gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", PW], mem=None))
+        self.assertEqual(list((self.state / "jobs").glob("*")), [])
+
+    def command_file(self, command):
+        path = self.state / "jobs" / "render.x.cmd"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(command))
+        return path
+
+    def test_a_job_runs_the_command_from_its_file_and_removes_it(self):
+        path = self.command_file(["sh", "-c", "exit 4", PW])
+        with mock.patch.object(gate.shutil, "which", return_value=None):
+            self.assertEqual(self.run_gate([], command_file=str(path), pool="job", name="render"), 4)
+        self.assertFalse(path.exists())
+        path.write_text("not json")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            self.run_gate([], command_file=str(path), pool="job")
+        self.assertIn("start the job again with gate job", str(stopped.exception.code))
+        self.assertFalse(path.exists())
+
+    def test_a_command_file_that_cannot_be_removed_never_changes_the_exit_code(self):
+        path = self.command_file(["sh", "-c", "exit 4"])
+        real = Path.unlink
+
+        def refuse(self, *args, **kwargs):
+            if self.suffix == ".cmd":
+                raise PermissionError(13, "denied")
+            return real(self, *args, **kwargs)
+
+        with mock.patch.object(gate.shutil, "which", return_value=None), mock.patch.object(Path, "unlink", refuse):
+            self.assertEqual(self.run_gate([], command_file=str(path), pool="job", name="render"), 4)
+
+    def test_a_job_run_with_the_gate_off_keeps_its_command_out_of_its_own_argv(self):
+        gate.OFF.write_text("testing\n")
+        path = self.command_file(["sh", "-c", "exit 6"])
+        with mock.patch.object(gate.os, "execvp", side_effect=AssertionError("exec")):
+            self.assertEqual(self.run_gate([], command_file=str(path), pool="job"), 6)
+        self.assertFalse(path.exists())
 
     def test_every_linux_fallback_without_the_limit_warns(self):
         sidecar = self.state / "scopes/1.json"
@@ -1342,8 +2041,9 @@ class MemoryTest(unittest.TestCase):
         sidecar = self.sidecar(peak_bytes=GiB, oom_kill=1)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            gate.finish_run(gate.lease_record("heavy", "app", "x"), "make all\nmake test", sidecar, 1, time.time(), None)
-        self.assertEqual(err.getvalue().strip(), "gate: a process in make all ... was killed for memory (peak 1G).")
+            gate.finish_run(gate.lease_record("heavy", "app", gate.command_summary(["make all\nmake test"])), sidecar, 1,
+                            time.time(), None)
+        self.assertEqual(err.getvalue().strip(), "gate: a process in make (+3 args) was killed for memory (peak 1G).")
         self.fake_systemd()
         out = io.StringIO()
         with mock.patch.object(gate, "held_by_ancestor", return_value=False), contextlib.redirect_stdout(out):
@@ -1387,7 +2087,7 @@ class MemoryTest(unittest.TestCase):
         log = self.root / "systemd-run.log"
         (self.root / "config/config.json").write_text(json.dumps({**RELAXED, "mem_enforce": True}))
         args = argparse.Namespace(command=["--", "sh", "-c", "exit 4"], pool="job", name="render",
-                                  wait=False, max_wait=None, mem=None)
+                                  wait=False, max_wait=None, mem=None, command_file=None)
         env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log)}
         err = io.StringIO()
         with signals_kept(), mock.patch.dict(os.environ, env), \
@@ -1400,6 +2100,223 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("inscope", called)
         self.assertEqual(list((self.state / "scopes").glob("*")), [])
         self.assertEqual(list(self.state.glob("job-*.json")), [])
+
+    def test_systemd_describes_a_scope_by_its_terminal_alone(self):
+        """journald and syslog keep the description; the run or job name is free text, so it is left out, and so
+        is a terminal not shaped like an HC terminal id."""
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (bindir / "systemd-run").write_text(FAKE_SYSTEMD_RUN)
+        (bindir / "systemd-run").chmod(0o755)
+        cases = (("t5r", "gate run t5r", "gate job t5r"), ("t5r ACME secret", "gate run", "gate job"))
+        for number, (terminal, run, _) in enumerate(cases):
+            log = self.root / f"systemd-run-{number}.log"
+            env = {"PATH": f"{bindir}:{os.environ['PATH']}", "SYSTEMD_RUN_LOG": str(log), "HC_TERMINAL_ID": terminal}
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.run_gate(["sh", "-c", "exit 0", "deploy --token abc123"], name="app"), 0)
+            called = log.read_text().splitlines()
+            self.assertEqual([arg for arg in called if arg.startswith("--description")], [f"--description={run}"] * 2)
+        calls = self.fake_systemd()
+        for terminal, _, job in cases:
+            with mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                gate.job(argparse.Namespace(name="render", command=["--", "blender", "--key", "k1"], mem=None))
+            service = calls.pop()
+            self.assertEqual([arg for arg in service[:service.index("--")] if arg.startswith("--description")],
+                             [f"--description={job}"])
+
+    def fake_proc(self, pid, argv, comm, environ=b""):
+        directory = self.root / "proc" / str(pid)
+        directory.mkdir(parents=True)
+        (directory / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in argv))
+        (directory / "comm").write_text(comm + "\n")
+        (directory / "environ").write_bytes(environ)
+        (directory / "cgroup").write_text("0::/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1.scope\n")
+
+    def test_no_command_value_is_stored_or_shown(self):
+        def launch_in_scope(argv, _pool, _limit, sidecar, _swap=None, _description=None):
+            gate.write_json(sidecar, {"cgroup": None, "peak_bytes": GiB, "oom_kill": 1})  # as the wrapper would
+            return [*argv], None
+
+        err = io.StringIO()
+        command = ["sh", "-c", "exit 3", "curl", "-u", "admin:" + PW, TELEGRAM_URL]
+        with mock.patch.object(gate, "low_priority", launch_in_scope), contextlib.redirect_stderr(err):
+            self.assertEqual(self.run_gate(command, name="app"), 3)
+        self.assertEqual(err.getvalue().strip(), "gate: a process in sh (+6 args) was killed for memory (peak 1G).")
+        [entry] = self.log_entries()
+        self.assertEqual((entry["summary"], "command" in entry), ("sh (+6 args)", False))
+        logged = (self.state / "memory.jsonl").read_text()
+        written_by_an_older_gate = {"cwd": "/w/app", "command": "deploy --token " + FAKE["github"], "peak_bytes": GiB}
+        with (self.state / "memory.jsonl").open("a") as stream:
+            stream.write(json.dumps(written_by_an_older_gate) + "\n")
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        gate.write_json(self.state / "heavy-1.json", {
+            "pool": "heavy", "slot": 1, "pid": holder.pid, "terminal": "t5r", "name": "old", "cwd": "/w/app",
+            "command": "redis-cli -a " + PW + " ping", "started": time.time()})
+        self.fake_proc(701, ["node", "app.js", "--token", FAKE["github"]], "node", b"HC_TERMINAL_ID=t7a\0")
+        ps = f"{holder.pid} 0.5 sleep\n  701 95.0 node\n  702 50.0 zip\n"
+        with mock.patch.object(gate.subprocess, "check_output", return_value=ps), \
+                mock.patch.object(gate, "PROC", self.root / "proc"):
+            shown = [err.getvalue(), logged,
+                     gate.refusal("heavy", ["x"], "", self.cfg, gate.QUEUE_AGAIN)]
+        for action, options in ((gate.status, {"json": False}), (gate.status, {"json": True}),
+                                (gate.mem_report, {"top": 30})):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                action(argparse.Namespace(**options))
+            shown.append(out.getvalue())
+        refused, status, as_json, report = shown[2:]
+        for expected in ("other (+3 args)", "node (+3 args)", "terminal t7a", "[other]"):
+            self.assertIn(expected, refused)
+        self.assertIn("other (+3 args)", status)
+        self.assertEqual([{key: lease.get(key) for key in ("summary", "command")} for lease in json.loads(as_json)["leases"]],
+                         [{"summary": "other (+3 args)", "command": None}])
+        self.assertIn("sh (+6 args)", report)
+        self.assertIn("other (+2 args)", report)
+        for secret in (PW, FAKE["telegram"], FAKE["github"]):
+            self.assertEqual([text for text in shown if secret in text], [], secret)
+
+    def test_another_process_is_summarized_from_the_first_4_kb_of_its_command_line(self):
+        self.fake_proc(703, ["node", "x.js"] + ["a" * 1000] * 100, "node")
+        self.fake_proc(704, [], "kswapd0")
+        comms = ("kworker/0:1", "x " + PW, "a=" + PW, "~/.ssh")  # comm is settable by the process itself (prctl)
+        for pid, comm in enumerate(comms, 706):
+            self.fake_proc(pid, [], comm)
+        with mock.patch.object(gate, "PROC", self.root / "proc"):
+            self.assertEqual(gate.process_summary(703), "node (+6 args)")
+            self.assertEqual(gate.process_summary(704, "kswapd0"), "[other]")
+            self.assertEqual([gate.process_summary(pid) for pid in range(706, 706 + len(comms))],
+                             ["[other]"] * len(comms))
+            self.assertEqual(gate.process_summary(705, "node"), "[node]")  # /proc unreadable: ps ucomm
+        with mock.patch.object(gate, "LINUX", False):
+            self.assertEqual(gate.process_summary(703, "node"), "[node]")
+
+    def test_a_terminal_id_not_shaped_like_one_is_a_question_mark_in_records_and_refusals(self):
+        for terminal, kept in (("t5r", "t5r"), ("", ""), ("t5r ACME secret", "?"), ("t5r\udcffACME", "?")):
+            with self.subTest(terminal=terminal), mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}):
+                self.assertEqual(gate.lease_record("heavy", "app", "npm test")["terminal"], kept)
+        self.fake_proc(711, ["node", "x.js"], "node", b"HC_TERMINAL_ID=t5r ACME secret\0")
+        self.fake_proc(712, ["node", "y.js"], "node", b"HC_TERMINAL_ID=t5r\xff\xfeACME\0")
+        self.fake_proc(713, ["node", "z.js"], "node", b"HC_TERMINAL_ID=t7a\0")
+        ps = "  711 95.0 node\n  712 90.0 node\n  713 80.0 node\n"
+        with mock.patch.object(gate.subprocess, "check_output", return_value=ps), \
+                mock.patch.object(gate, "PROC", self.root / "proc"):
+            lines = gate.busiest()
+        self.assertEqual([line.split()[3:5] for line in lines], [["terminal", "?"], ["terminal", "?"], ["terminal", "t7a"]])
+        self.assertEqual([line for line in lines if "ACME" in line], [])
+
+    def test_a_job_passes_on_only_a_terminal_id_shaped_like_one(self):
+        calls = self.fake_systemd()
+        for terminal, passed in (("t5r", "t5r"), ("", ""), ("t5r ACME secret", "?"), ("t5r\udcffACME", "?")):
+            with self.subTest(terminal=terminal), mock.patch.dict(os.environ, {"HC_TERMINAL_ID": terminal}), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                gate.job(argparse.Namespace(name="render", command=["--", "true"], mem=None))
+                service = calls.pop()
+                self.assertEqual([arg for arg in service[:service.index("--")] if arg.startswith("--setenv")],
+                                 [f"--setenv=HC_TERMINAL_ID={passed}"])
+
+    def test_a_scope_file_of_any_shape_never_stops_status_a_refusal_or_a_run(self):
+        holder = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        gate.write_json(self.state / "heavy-1.json", {**gate.lease_record("heavy", "app", "npm test", 1), "pid": holder.pid})
+        shapes = ("[]", '"x"', "5", "null", '{"cgroup": 5}', '{"cgroup": true}', '{"cgroup": ["a"]}',
+                  '{"cgroup": {}}', '{"cgroup": "a\\u0000b"}', "[" * 100000, '{"peak_bytes": "x", "oom_kill": 1}',
+                  '{"peak_bytes": [], "oom_kill": 1}')
+        scope = self.state / "scopes" / f"{holder.pid}.json"
+        scope.parent.mkdir()
+        for text in shapes:
+            with self.subTest(text=text[:40]):
+                scope.write_text(text)
+                self.assertIsNone(gate.lease_memory({"pid": holder.pid}))
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        mock.patch.object(gate.subprocess, "check_output", return_value=""):
+                    self.assertEqual(gate.status(argparse.Namespace(json=False)), 0)
+                    self.assertEqual(gate.status(argparse.Namespace(json=True)), 0)
+                    self.assertIn("heavy-1", gate.refusal("heavy", ["x"], "", self.cfg, gate.QUEUE_AGAIN))
+                sidecar = self.state / "scopes/4242.json"
+                sidecar.write_text(text)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 7,
+                                                     time.time(), None), 7)
+
+    def test_a_failing_log_write_of_any_kind_keeps_the_exit_code(self):
+        for error in (OSError, TypeError, ValueError, RuntimeError):
+            with self.subTest(error=error.__name__), mock.patch.object(gate, "log_peak", side_effect=error("x")):
+                sidecar = self.sidecar(peak_bytes=GiB, oom_kill=0)
+                self.assertEqual(gate.finish_run(gate.lease_record("heavy", "app", "npm test"), sidecar, 7,
+                                                 time.time(), None), 7)
+
+    def test_on_a_mac_the_busiest_processes_are_named_by_their_kernel_name_alone(self):
+        """macOS ps's comm is the process title, which a process can set to its arguments; ucomm is the kernel's
+        short name. macOS pads the columns, and a name can hold a space."""
+        def ps(argv, **_kwargs):
+            if "ucomm=" not in argv[-1]:
+                return ("  702  95.0 npm run build /Users/x/clients/SECRETCLIENT\n"
+                        "  703  60.0 /Applications/Big App.app/Contents/MacOS/SECRETAPP --type=renderer\n")
+            return "  702  95.0 npm             \n  703  60,0 Big App         \n  704   1.0 idle    \n  bad line\n\n"
+
+        with mock.patch.object(gate, "LINUX", False), mock.patch.object(gate.subprocess, "check_output", ps):
+            lines = gate.busiest()
+        self.assertEqual([(line.split()[2], line.split()[-1]) for line in lines], [("702", "[npm]"), ("703", "[other]")])
+        self.assertEqual([line for line in lines if "SECRET" in line], [])
+
+    def test_the_run_log_is_readable_only_by_its_owner(self):
+        log = self.state / "memory.jsonl"
+        gate.log_peak({"summary": "npm test"})
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        log.chmod(0o644)
+        gate.log_peak({"summary": "npm test"})
+        self.assertEqual((stat.S_IMODE(log.stat().st_mode), len(self.log_entries())), (0o600, 2))
+
+    def test_a_run_refuses_a_command_file_gate_job_did_not_write_and_keeps_it(self):
+        ran = self.root / "ran"
+        command = json.dumps(["sh", "-c", f"touch {ran}"])
+        jobs = self.state / "jobs"
+        jobs.mkdir(parents=True)
+        outside = self.root / "notes.cmd"
+        beside = self.state / "render.abcd1234.cmd"
+        linked = jobs / "render.abcd1234.cmd"
+        unshaped = jobs / "notes.txt"
+        for path in (outside, beside, unshaped):
+            path.write_text(command)
+        linked.symlink_to(outside)
+        for given in (outside, jobs / ".." / beside.name, linked, unshaped):
+            with self.subTest(path=given), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.run_gate([], command_file=str(given), pool="job")
+        self.assertEqual([path.exists() for path in (outside, beside, linked, unshaped)], [True] * 4)
+        self.assertFalse(ran.exists())
+
+    def test_install_makes_the_state_directories_private(self):
+        """A host set up by an older gate has 0755 directories; install tightens them."""
+        for path in (self.state, self.state / "jobs", self.state / "scopes"):
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o755)
+        home = self.root / "home"
+        with mock.patch.multiple(gate, INSTALLED=home / "gate.py", LINK=home / "bin/gate", HOOK=home / "hook",
+                                 UNDO=home / "undo.md", install_slices=lambda: [], config_dirs=lambda: ([], [])), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(gate.install(argparse.Namespace()), 0)
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (self.state, self.state / "jobs", self.state / "scopes")],
+                         [0o700] * 3)
+
+    def test_a_jobs_log_is_readable_only_by_its_owner(self):
+        log = self.state / "jobs" / "render.log"
+        for _ in range(2):
+            with mock.patch.object(gate.shutil, "which", return_value=None), \
+                    mock.patch.object(gate.subprocess, "Popen", return_value=mock.Mock(pid=4321)), \
+                    mock.patch.object(gate, "held_by_ancestor", return_value=False), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.job(argparse.Namespace(name="render", command=["--", "true"], mem=None)), 0)
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+            log.chmod(0o644)  # one created by an older gate
+
+    def test_new_state_directories_are_private(self):
+        gate.write_json(self.state / "scopes" / "1.json", {})
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (self.state, self.state / "scopes")],
+                         [0o700, 0o700])
 
 
 SIGNALS_PARENT = """import os, signal, sys, time
@@ -1470,9 +2387,9 @@ class ForwardTest(unittest.TestCase):
             gate.forward_with_senders(Child(), received, save, lambda _sigset, _timeout: waits.pop(0))
         self.assertEqual(sent, [signal.SIGTERM, signal.SIGINT])
         self.assertEqual([(entry["signal"], entry.get("forward_error")) for entry in received],
-                         [("SIGTERM", "PermissionError: [Errno 1] Operation not permitted"), ("SIGINT", None)])
+                         [("SIGTERM", {"type": "PermissionError", "errno": 1}), ("SIGINT", None)])
         self.assertEqual(len(saves), 2)
-        self.assertIn("gate: could not pass SIGTERM on to pid 4242", err.getvalue())
+        self.assertEqual(err.getvalue().strip(), "gate: could not pass SIGTERM on to pid 4242: PermissionError (errno 1)")
 
     def test_a_dead_stderr_does_not_stop_the_fallback_when_the_thread_cannot_start(self):
         with mock.patch.object(gate.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
@@ -1496,7 +2413,7 @@ class ForwardTest(unittest.TestCase):
         self.assertEqual(sent, [signal.SIGTERM])
         [entry] = received
         self.assertEqual(entry["signal"], "SIGTERM")
-        self.assertIn("AttributeError", entry["sender_error"])
+        self.assertEqual(entry["sender_error"], {"type": "AttributeError", "errno": None})
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "needs sigtimedwait")
     def test_the_command_ending_wakes_the_thread_at_once(self):
@@ -1518,7 +2435,7 @@ class ForwardTest(unittest.TestCase):
                 self.assertEqual(gate.shell_code(code), 130)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc and sigtimedwait")
-    def test_a_sender_whose_name_is_cut_mid_character_is_still_named(self):
+    def test_a_sender_whose_name_is_cut_mid_character_is_still_recorded(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         script = Path(directory.name) / ("k" * 14 + "\u00e9")  # comm keeps 15 bytes: the 14 k's and half of the é
@@ -1529,7 +2446,7 @@ class ForwardTest(unittest.TestCase):
         self.assertEqual(code, 3)
         [entry] = received
         self.assertEqual((entry["signal"], entry["uid"], entry["si_code"], entry["comm"]),
-                         ("SIGTERM", os.getuid(), 0, "k" * 14 + "\ufffd"))
+                         ("SIGTERM", os.getuid(), 0, "other"))  # not in PROGRAMS, so not shown
 
 
 CHILD = """import os, signal, sys, time
@@ -1644,8 +2561,9 @@ class SignalTest(unittest.TestCase):
         os.kill(run.pid, signal.SIGTERM)
         self.assertEqual(run.wait(timeout=20), 41)
         [entry] = self.records()
+        comm = Path("/proc/self/comm").read_text().strip()
         me = {"layer": "gate", "signal": "SIGTERM", "pid": os.getpid(), "uid": os.getuid(), "si_code": 0,
-              "comm": Path("/proc/self/comm").read_text().strip()}
+              "comm": comm if comm in gate.PROGRAMS else "other"}
         self.assertEqual(entry["signal_from"], [me])
         self.assertEqual(entry["exit"], 41)
         self.assertNotIn("wrapper_lost", entry)
@@ -1675,6 +2593,11 @@ class SignalTest(unittest.TestCase):
         self.assertEqual(self.got(), ["ready", "done"])
 
 
+def kill_if_running(pid):
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+
+
 class RealScopeTest(unittest.TestCase):
     """A real systemd user scope (Linux with a user manager only): the wrapper names a background process its
     command left behind."""
@@ -1697,10 +2620,11 @@ class RealScopeTest(unittest.TestCase):
                        stderr=subprocess.DEVNULL, timeout=20)
         found = json.loads(sidecar.read_text())
         if found["cgroup"] is None:
-            self.skipTest("user scopes here have no memory controller, so the wrapper reads no cgroup")
+            self.skipTest("the wrapper found no cgroup v2 directory for its scope here")
         left = found["scope_left_running"]
-        self.addCleanup(lambda: [os.kill(pid, signal.SIGKILL) for pid in left["pids"]])
-        self.assertEqual((left["count"], left["commands"]), (1, ["sleep 5"]))
+        for pid in left["pids"]:
+            self.addCleanup(kill_if_running, pid)
+        self.assertEqual((left["count"], left["commands"]), (1, ["sleep (+1 arg)"]))
 
 
 if __name__ == "__main__":
