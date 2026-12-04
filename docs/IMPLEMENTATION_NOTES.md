@@ -2803,3 +2803,25 @@ no installed file of any managed skill contains `{{`, that every
 that the installed voice skill names both `agent_telegram.py voice` and
 `herdr-telegram voice`. Verified with the durable-store module and the full
 suite under `gate run`.
+
+## Host check reports broken and legacy skills
+
+`herdr-host.py check` (and the report `install` prints) adds a `skills` object:
+`unrendered_skills` lists every installed `SKILL.md` directly under
+`~/.agents/skills/*/` or `~/.claude/skills/*/` that still contains `{{`, as a
+`~/`-relative path (a Claude link to a shared skill is listed under both
+folders); `legacy_skills` lists the installed `telegram-*` skill names, which
+belong to the managed-turn model and fail in a Herdr session.
+`herdr-telegram-handoff` is never legacy. `ok` is false when either list is
+non-empty. The scan only reads; unreadable or dangling entries are skipped.
+
+A finding fails only `check` itself: after the existing codes (1 for a missing
+tool, 2 for a revision that differs from `--compare-branch`) it exits 3 and
+names the findings on stderr. `install` and `enable-history` report the same
+object but keep their exit codes, so the self-updater (`herdr-run.py`, which
+runs `install` with `check=True`) is never blocked by a skill finding.
+
+Verified with `tests/test_herdr_host.py` (findings in a temp HOME, a clean and
+a missing skill folder, exit 1 still wins over 3, `check` exits 3 while
+`install` exits 0 on the same findings) and a real `check` with `HOME` set to
+a temp folder holding one unrendered and one legacy skill.

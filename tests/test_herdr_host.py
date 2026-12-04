@@ -55,6 +55,9 @@ class HerdrHostInstallTest(unittest.TestCase):
                 skill = home / ".agents/skills/herdr-telegram-handoff/SKILL.md"
                 self.assertIn("herdr-telegram link", skill.read_text())
                 self.assertNotIn("{{TELEGRAM_CONTROL_ROOT}}", skill.read_text())
+                self.assertEqual(first["skills"], {
+                    "ok": True, "unrendered_skills": [], "legacy_skills": [],
+                })
 
     def test_normal_command_installs_new_main_and_works_offline(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -114,3 +117,77 @@ class HerdrHostInstallTest(unittest.TestCase):
             result = invoke()
             self.assertEqual(result.stdout, "new voice\n")
             self.assertIn("Using the installed release", result.stderr)
+
+
+class HerdrHostSkillCheckTest(unittest.TestCase):
+    def make_skill(self, home, relative, name, text):
+        folder = home / relative / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(text)
+        return folder
+
+    def test_reports_unrendered_and_legacy_skills(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            voice = self.make_skill(home, ".agents/skills", "telegram-voice-message",
+                                    "run {{TELEGRAM_CONTROL_ROOT}}/agent_telegram.py\n")
+            (home / ".claude/skills").mkdir(parents=True)
+            (home / ".claude/skills/telegram-voice-message").symlink_to(voice)
+            self.make_skill(home, ".claude/skills", "telegram-ask-owner", "rendered\n")
+            self.make_skill(home, ".agents/skills", "herdr-telegram-handoff", "herdr-telegram\n")
+            self.make_skill(home, ".agents/skills", "other", "Hello {{name}}\n")
+            (home / ".agents/skills/telegram-empty").mkdir()
+
+            self.assertEqual(herdr_host.skill_findings(home), {
+                "ok": False,
+                "unrendered_skills": [
+                    "~/.agents/skills/other/SKILL.md",
+                    "~/.agents/skills/telegram-voice-message/SKILL.md",
+                    "~/.claude/skills/telegram-voice-message/SKILL.md",
+                ],
+                "legacy_skills": ["telegram-ask-owner", "telegram-empty", "telegram-voice-message"],
+            })
+
+    def test_clean_or_missing_skill_folders_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.assertTrue(herdr_host.skill_findings(home)["ok"])
+            self.make_skill(home, ".agents/skills", "herdr-telegram-handoff", "herdr-telegram\n")
+            (home / ".claude/skills").mkdir(parents=True)
+            (home / ".claude/skills/dangling").symlink_to(home / "missing")
+            self.assertEqual(herdr_host.skill_findings(home), {
+                "ok": True, "unrendered_skills": [], "legacy_skills": [],
+            })
+
+    def run_command(self, home, command):
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME="", XDG_DATA_HOME="")
+        return subprocess.run(
+            [sys.executable, str(herdr_host.ROOT / "deploy/herdr-host.py"), command,
+             "--home", str(home)],
+            capture_output=True, text=True, env=env,
+        )
+
+    def test_check_exit_code_reports_skills_without_hiding_tool_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            # Tools missing: exit 1 as before, with the skills still reported.
+            self.make_skill(home, ".agents/skills", "telegram-text-update", "{{X}}\n")
+            result = self.run_command(home, "check")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["skills"]["legacy_skills"], ["telegram-text-update"])
+
+            # All tools present: the skill finding alone fails the check with 3.
+            info = {"checkout": "x", "tools": {"hc": True}, "skills": herdr_host.skill_findings(home)}
+            with patch.object(herdr_host, "check", return_value=info), \
+                    patch.object(sys, "argv", ["herdr-host.py", "check", "--home", str(home)]), \
+                    patch("sys.stdout"), patch("sys.stderr") as stderr:
+                self.assertEqual(herdr_host.main(), 3)
+            self.assertIn("telegram-text-update", "".join(
+                call.args[0] for call in stderr.write.call_args_list))
+
+            # The same findings never fail install's exit code.
+            with patch.object(herdr_host, "install", return_value=info), \
+                    patch.object(sys, "argv", ["herdr-host.py", "install", "--home", str(home)]), \
+                    patch("sys.stdout"):
+                self.assertEqual(herdr_host.main(), 0)
