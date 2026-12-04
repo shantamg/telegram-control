@@ -108,7 +108,11 @@ model.
 
 ## Apply an update safely
 
-Pull the desired revision and run its tests:
+If this Mac has the Herdr fleet tools installed, they update themselves from
+`main` on use. To keep this Mac on its current release during a staged
+rollout, see [Hold updates on a host](linux-herdr.md#hold-updates-on-a-host).
+
+For this checkout, pull the desired revision and run its tests:
 
 ```sh
 /usr/bin/python3 -m unittest discover -s tests -v

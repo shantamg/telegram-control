@@ -52,6 +52,8 @@ class HerdrHostInstallTest(unittest.TestCase):
                 self.assertEqual(first["hub"], "trusted-hub")
                 self.assertEqual(relay.read_text(), '{"hub":"trusted-hub"}')
                 self.assertEqual((deploy / "app").resolve(), herdr_host.ROOT)
+                with patch.dict("os.environ", {"XDG_DATA_HOME": str(home / "elsewhere")}):
+                    self.assertEqual(herdr_host.installed_launcher(home), (deploy, sys.executable))
                 skill = home / ".agents/skills/herdr-telegram-handoff/SKILL.md"
                 self.assertIn("herdr-telegram link", skill.read_text())
                 self.assertNotIn("{{TELEGRAM_CONTROL_ROOT}}", skill.read_text())

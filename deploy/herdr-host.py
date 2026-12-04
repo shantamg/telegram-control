@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPER_MARKERS = (
@@ -32,6 +36,11 @@ def write_file(destination: Path, data: bytes, mode: int) -> None:
     if destination.is_file() and destination.read_bytes() == data:
         destination.chmod(mode)
         return
+    replace_file(destination, data, mode)
+
+
+def replace_file(destination: Path, data: bytes, mode: int) -> None:
+    """Atomically replace whatever is at destination without reading it."""
     fd, staged = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -282,35 +291,217 @@ def check(host: Path) -> dict:
     return info
 
 
+HOLD_FILE = ".hold-updates"
+RELOAD_PENDING = ".receiver-reload-pending"
+LOCK_TIMEOUT = 300
+FULL_REVISION = re.compile(r"[0-9a-f]{40}")
+
+
+def hold_reason(deploy: Path) -> str | None:
+    """Return why updates are held on this host, or None. A copy of herdr-run.py's reader."""
+    try:
+        fd = os.open(deploy / HOLD_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "the hold file is not a readable regular file"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "the hold file is not a readable regular file"
+        text = os.read(fd, 1024).decode("utf-8", "replace")
+    except OSError:
+        return "the hold file is not a readable regular file"
+    finally:
+        os.close(fd)
+    return first_line(text)
+
+
+def first_line(text: str) -> str:
+    return (text.splitlines() or [""])[0].strip() or "no reason given"
+
+
+@contextlib.contextmanager
+def update_lock(deploy: Path):
+    """Wait for any launcher update in progress, then keep new ones out."""
+    with (deploy / ".update.lock").open("a") as lock:
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("An update is still running on this host. "
+                                     "Nothing was changed. Try again in a few minutes.")
+                time.sleep(0.2)
+        yield
+
+
+def installed_launcher(home: Path) -> tuple[Path, str]:
+    """Return the directory the installed launchers update, which may differ from base_paths,
+    and the Python they run."""
+    launcher = home / ".local/bin/herdr-telegram"
+    try:
+        words = shlex.split(launcher.read_text().splitlines()[1])
+    except (OSError, UnicodeDecodeError, IndexError, ValueError):
+        words = []
+    script = Path(words[2]) if len(words) > 2 and words[0] == "exec" else Path()
+    if not (script.is_absolute() and script.parts[-3:] == ("app", "deploy", "herdr-run.py")):
+        raise ValueError(f"No installed Herdr launcher found at {launcher}. Nothing was changed.")
+    if not script.is_file():
+        raise ValueError(f"The Herdr launcher at {launcher} points to {script}, which is missing. "
+                         "Nothing was changed.")
+    return script.parents[2], words[1]
+
+
+def hold_status(home: Path) -> dict:
+    """Show the installed release and whether this host's updates are on hold."""
+    deploy, _ = installed_launcher(home)
+    release_path = (deploy / "app").resolve()
+    revision = None
+    if release_path.is_dir():
+        try:
+            result = subprocess.run(["git", "-C", str(release_path), "rev-parse", "HEAD"],
+                                    capture_output=True, text=True, check=False, timeout=30)
+            revision = result.stdout.strip() if result.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    reason = hold_reason(deploy)
+    info = {
+        "release": str(release_path),
+        "revision": revision,
+        "held": reason is not None,
+        "hold_file": str(deploy / HOLD_FILE),
+        "receiver_reload_pending": (deploy / RELOAD_PENDING).exists(),
+    }
+    if reason is not None:
+        info["reason"] = reason
+        info["note"] = ("A receiver restart submitted before the hold still runs "
+                        "when its work drains.")
+    return info
+
+
+def hold(home: Path, reason: str) -> dict:
+    deploy, python = installed_launcher(home)
+    reason = reason.strip()
+    with update_lock(deploy):
+        # A hold now would keep the receiver on its old code under the new release.
+        if (deploy / RELOAD_PENDING).exists():
+            raise ValueError(
+                "A receiver reload is pending on this host. Nothing was changed. Run any Herdr "
+                "command so the launcher submits the restart. The command also installs the "
+                'current main. If it prints "Herdr update check failed", fix that first. Then '
+                "check that hold-status shows receiver_reload_pending: false and run hold again. "
+                "On a host that is already held, a Herdr command cannot clear the file. Release "
+                "the host first. As an operator fallback, run "
+                + shlex.join([python, str(deploy / "app/telegram_control.py"), "request-restart",
+                              "--reason", "Apply updated Herdr integration"])
+                + f'. Only if it prints "Restart queued.", delete {deploy / RELOAD_PENDING}.')
+        replace_file(deploy / HOLD_FILE, (reason + "\n").encode(), 0o644)
+    return {"held": True, "reason": first_line(reason), "hold_file": str(deploy / HOLD_FILE)}
+
+
+def origin_revision(checkout: Path | str, branch: str) -> str:
+    """Return the revision of a branch on origin, running git as the launcher's git() does."""
+    ref = "refs/heads/" + branch
+    try:
+        result = subprocess.run(["git", "-C", str(checkout), "ls-remote", "--exit-code",
+                                 "origin", ref],
+                                capture_output=True, text=True, check=False, timeout=30,
+                                stdin=subprocess.DEVNULL,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except subprocess.TimeoutExpired:
+        cause = "git timed out after 30 s"
+    except FileNotFoundError:
+        cause = "git was not found"
+    except (OSError, subprocess.SubprocessError) as exc:
+        cause = type(exc).__name__
+    else:
+        if result.returncode == 2:
+            cause = "no such branch on origin"
+        elif result.returncode != 0:
+            lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+            errors = [line for line in lines if line.startswith(("fatal:", "error:"))]
+            cause = ((errors or lines)[0][:300] if lines
+                     else f"git ls-remote exited with code {result.returncode}")
+        else:
+            matches = [fields[0] for fields in map(str.split, result.stdout.splitlines())
+                       if len(fields) == 2 and fields[1] == ref]
+            if len(matches) == 1 and FULL_REVISION.fullmatch(matches[0]):
+                return matches[0]
+            cause = "unexpected git ls-remote output"
+    raise ValueError(f"Could not read {branch} on origin ({cause}).")
+
+
+def release(home: Path, verified: str | None = None) -> dict:
+    deploy, _ = installed_launcher(home)
+    with update_lock(deploy):
+        if verified is not None or hold_reason(deploy) is not None:
+            if verified is None:
+                raise ValueError("This host is on hold. Nothing was changed. Run release "
+                                 "--verified <sha> with the main revision you checked on the canary.")
+            try:
+                remote = origin_revision(deploy / "app", "main")
+            except ValueError as exc:
+                raise ValueError(f"{exc} Nothing was changed.") from None
+            if remote != verified:
+                raise ValueError(
+                    f"main on origin is {remote}, not the verified {verified}. Nothing was "
+                    f"changed. {remote} may be a newer merge, or {verified} may be the wrong "
+                    "revision, such as a pull request head instead of its merge commit. "
+                    f"Check {remote} on the canary, then release with --verified {remote}.")
+        # Clearing the check time makes the next launcher use fetch main right away.
+        # The hold goes last, so a failure leaves the host held.
+        for name in (".last-update-check", HOLD_FILE):
+            (deploy / name).unlink(missing_ok=True)
+    return {"held": False, "hold_file": str(deploy / HOLD_FILE)}
+
+
+def full_revision(text: str) -> str:
+    if not FULL_REVISION.fullmatch(text):
+        raise argparse.ArgumentTypeError("expected a full 40-character lowercase commit sha")
+    return text
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["install", "check", "enable-history"])
+    parser.add_argument("command", choices=["install", "check", "enable-history",
+                                            "hold", "release", "hold-status"])
+    parser.add_argument("reason", nargs="?",
+                        help="With hold, why this host's automatic updates are paused.")
     parser.add_argument("--home", type=Path, default=Path.home(),
                         help="Account directory used for installation and test environments.")
     parser.add_argument("--compare-branch", metavar="BRANCH",
                         help="With check, compare the installed revision to this branch on origin.")
+    parser.add_argument("--verified", metavar="SHA", type=full_revision,
+                        help="With release, the main revision checked on the canary. A held host "
+                             "needs it, and release refuses if main on origin is anything else.")
     args = parser.parse_args()
     if args.compare_branch and args.command != "check":
         parser.error("--compare-branch requires check")
+    if args.verified and args.command != "release":
+        parser.error("--verified requires release")
+    if args.command == "hold" and not (args.reason and args.reason.strip()):
+        parser.error("hold requires a reason")
+    if args.command != "hold" and args.reason is not None:
+        parser.error("only hold takes a reason")
     try:
-        action = {"install": install, "check": check, "enable-history": enable_history}
-        result = action[args.command](args.home)
+        if args.command == "hold":
+            result = hold(args.home, args.reason)
+        elif args.command == "release":
+            result = release(args.home, args.verified)
+        else:
+            action = {"install": install, "check": check, "enable-history": enable_history,
+                      "hold-status": hold_status}
+            result = action[args.command](args.home)
         if args.compare_branch:
-            branch = "refs/heads/" + args.compare_branch
-            output = subprocess.check_output(
-                ["git", "-C", result["checkout"], "ls-remote", "--exit-code", "origin", branch],
-                text=True, timeout=30,
-            )
-            matches = [line.split()[0] for line in output.splitlines()
-                       if line.split()[1] == branch]
-            if len(matches) != 1:
-                raise ValueError(f"Could not resolve branch {args.compare_branch}.")
-            result["remote_revision"] = matches[0]
-            result["matches_remote"] = result.get("revision") == matches[0]
+            remote = origin_revision(result["checkout"], args.compare_branch)
+            result["remote_revision"] = remote
+            result["matches_remote"] = result.get("revision") == remote
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, indent=2))
-    if not all(result["tools"].values()):
+    if not all(result.get("tools", {}).values()):
         return 1
     return 2 if result.get("matches_remote") is False else 0
 

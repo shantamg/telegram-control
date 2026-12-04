@@ -3,6 +3,7 @@
 import fcntl
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,14 +17,45 @@ def git(checkout, *args, timeout=30):
     ).strip()
 
 
+def hold_reason(deploy):
+    """Return why updates are held on this host, or None when they are not."""
+    try:
+        fd = os.open(deploy / ".hold-updates", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        # The file only stops updates, so anything odd at that path still holds.
+        return "the hold file is not a readable regular file"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "the hold file is not a readable regular file"
+        text = os.read(fd, 1024).decode("utf-8", "replace")
+    except OSError:
+        return "the hold file is not a readable regular file"
+    finally:
+        os.close(fd)
+    return (text.splitlines() or [""])[0].strip() or "no reason given"
+
+
 def refresh(deploy):
+    # A held host skips the lock, so it never waits on an update in progress.
+    if hold_reason(deploy) is None and update(deploy):
+        return
+    print("Herdr updates are on hold on this host. See: herdr-host.py hold-status", file=sys.stderr)
+
+
+def update(deploy):
+    """Install a newer main unless a hold appeared while waiting for the lock."""
     app = deploy / "app"
     with (deploy / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        # Rechecked under the lock: once `herdr-host.py hold` returns, no update can start.
+        if hold_reason(deploy) is not None:
+            return False
         checked = deploy / ".last-update-check"
         restart = deploy / ".receiver-reload-pending"
         if checked.exists() and not restart.exists() and 0 <= time.time() - checked.stat().st_mtime < 300:
-            return
+            return True
         remote = git(app, "ls-remote", "--exit-code", "origin", "refs/heads/main", timeout=8)
         revision, ref = remote.split()
         if ref != "refs/heads/main" or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
@@ -54,6 +86,7 @@ def refresh(deploy):
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             restart.unlink()
         checked.touch()
+    return True
 
 
 def main():
