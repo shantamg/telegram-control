@@ -10,6 +10,7 @@ Start with the path that matches what you are trying to do.
 ## User guides
 
 - [Choose providers and optional capabilities](guides/providers-and-capabilities.md)
+- [Run a Mac-only bot for Mac Herdr sessions](guides/mac-bot.md)
 - [Customize prompts, defaults, and status presentation](guides/customization.md)
 
 ## Reference

@@ -21,6 +21,7 @@ import time
 import detached_worker
 import helper_paths
 import herdr_photos
+import mac_bot
 import telegram_bridge as bridge
 import telegram_formatting
 import voice_responses
@@ -335,6 +336,8 @@ def relay_configuration() -> dict:
 
 
 def relay_call(alias: str, request: dict, timeout: int = 120) -> dict:
+    # A Mac bot delivers only what its own Telegram poll received.
+    mac_bot.refuse_relay()
     if not SSH_ALIAS.fullmatch(alias):
         raise StoreError("Invalid Herdr relay SSH alias.")
     result = subprocess.run(
@@ -1589,6 +1592,8 @@ def outbound_terminal(
 
 
 def serve_relay(peer: str | None) -> dict:
+    # No bot machine may reach a Mac bot's sessions, whatever key it holds.
+    mac_bot.refuse_relay()
     if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
         raise StoreError("The Herdr relay requires its dedicated SSH command.")
     size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT
@@ -1762,7 +1767,8 @@ def main() -> int:
             request["text"] = sys.stdin.read(TEXT_LIMIT + 1).strip()
         elif args.command == "photo":
             request = photo_request(args.file, args.caption, args.key)
-        hub = relay_configuration().get("hub")
+        # A Mac bot's sessions post through this Mac's own receiver, never a hub.
+        hub = None if mac_bot.enabled() else relay_configuration().get("hub")
         if hub:
             request.update(address=terminal.address, target_id=terminal.target_id)
             if terminal.space:

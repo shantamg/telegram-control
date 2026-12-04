@@ -46,6 +46,11 @@ def refresh(deploy):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
             ).returncode == 0:
                 restart.touch()
+            if sys.platform == "darwin" and (
+                Path.home() / "Library/LaunchAgents/local.telegram-control-mac-bot.plist"
+            ).is_file():
+                # A Mac bot's long-running workers reload when they are idle.
+                restart.touch()
             subprocess.run([sys.executable, str(release / "deploy/herdr-host.py"), "install"],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
         if restart.exists():

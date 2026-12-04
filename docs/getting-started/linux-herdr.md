@@ -141,7 +141,10 @@ anyone types. The base name is shortened to keep the whole within Telegram's
 
 Linking, text, voice notes, photos and unlink work, as posts the host sends
 over its own outbound connection. For a conversation on the go, run the work
-in a session on a two-way host instead.
+in a session on a two-way host instead, or give the Mac its own bot: a
+[Mac bot](../guides/mac-bot.md) polls Telegram itself, so Telegram rather
+than a bot machine vouches for the owner, and replies, voice notes and
+button answers reach Mac sessions again.
 
 ### Desk lead topics
 

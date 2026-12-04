@@ -2988,3 +2988,75 @@ by its machine; outbound and worker sessions cannot claim a lead topic; the
 CLI defaults the lead's name, adds the older-hub note, and refuses `--lead`,
 a missing `--name` and `handover` outside a lead. Nothing was run against a
 real receiver.
+
+## Mac bot: a Mac-only receiver for Mac Herdr sessions
+
+Owner decision 2026-12-04 (tooling ask `tc-mac-replies`, option B): a separate
+Mac-only Telegram bot that the Mac itself polls, so Telegram, not a bot
+machine, vouches that a reply came from the owner. Guide:
+`docs/guides/mac-bot.md`.
+
+A Mac bot is the ordinary receiver (`telegram_control.py run`: collector,
+handler, store, outbox) on the Mac with its own token. It is on when the
+private `config.json` says `"mac_bot": true`; without that key nothing
+changes. `mac_bot.py` holds the differences; the shared modules call it at
+four points:
+
+- `telegram_bridge.read_token` / `store_token` use
+  `mac_bot.token_service()`: the Keychain service named by the config key
+  `token_keychain_service` (validated), else the legacy
+  `telegram-bridge-bot-token`. A Mac bot's token lives in
+  `telegram-control-mac-bot-token`, so a legacy item holding a token another
+  receiver now polls is never used. The Linux `0600` file is unchanged.
+- `telegram_bridge.update_authorization_failure`: after the shared chat and
+  owner-id checks pass, a Mac bot also refuses (`mac_bot.update_refusal`)
+  forwarded messages (`forward_origin` and the older `forward_*` fields,
+  `is_automatic_forward`), `via_bot`, `sender_chat`, and any sender or tapper
+  without `is_bot: false`. The collector stores only the id and the reason;
+  the handler-side call refuses them again.
+- `telegram_control.collect_once`: an authorized update reaches the handler
+  only if `mac_bot.admit` says so: a Herdr-bound topic, a callback query
+  (tokens are owner-bound and checked by the handler), or a `/` command in a
+  forum's General topic (to authorize and `/bind` a group). The rest is
+  stored under the existing `held_for_mac` key and never run.
+- `herdr_telegram.relay_call` and `serve_relay` call `mac_bot.refuse_relay()`
+  first, and `main` ignores `hub` on a Mac bot. No bot machine's relay
+  request is handled, no relay is called (so a binding on a peer can never be
+  delivered from the Mac), and session commands post through the Mac's own
+  store.
+
+`deploy/herdr-run.py` queues `request-restart` after a self-update on a Mac
+with the Mac bot's LaunchAgent, as it already did for the Linux receiver
+service, so worker-side code reloads once idle. `mac_bot.py setup` refuses to
+run over an earlier install's `config.json` or store or a
+`local.telegram-bridge` LaunchAgent; it then pre-writes the two config keys,
+runs the shared `telegram_bridge.setup_command` pairing, and points
+`handler_path` at the stable `app/on_message.py`. `launch-agent` renders
+`deploy/local.telegram-control-mac-bot.plist` (label
+`local.telegram-control-mac-bot`, logs `telegram-control-mac-bot*.log`).
+`check` prints a secret-free JSON report.
+
+Switching Mac posts over is the owner moving the Mac-only
+`mac-relay-entry.py` aside: `herdr-run.py` then dispatches `herdr-telegram`
+to the app's `herdr_telegram.py`, which on a Mac bot uses the local store.
+
+No schema change, no new card kind, no new Telegram command. Hub and peers
+are unaffected: every new branch is gated on `"mac_bot": true`, which only a
+Mac bot's config holds. Mixed versions: an older release on the Mac ignores
+`mac_bot` and `token_keychain_service`, so a Mac bot must not run older code
+(it would read the legacy Keychain item and run held updates); the
+LaunchAgent runs the stable `app` link, which only moves forward.
+
+Verified with unit tests only (`tests/test_mac_bot.py`, with fakes for
+Telegram, Herdr Core and the relay): only the owner's own messages are
+ingested, and a non-owner, a forward (three forms), `via_bot`, `sender_chat`
+and a bot sender are refused with their reason and no text stored; the
+handler-side check refuses a forward and the hub's behaviour is unchanged;
+button taps by others or by bots are refused; only Herdr topics, General
+commands and taps reach the handler; relay requests (`deliver`, `inspect`,
+a peer's `text`) are refused before Herdr Core, delivery or the store are
+touched; a peer binding is never delivered or relayed; the CLI ignores a
+configured hub; a typed reply, a transcribed voice note and a button answer
+are each delivered into the local session through `hc send`; the Keychain
+service switch, the setup refusal, and the rendered LaunchAgent. Nothing was
+run on a Mac.
