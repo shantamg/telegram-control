@@ -2729,3 +2729,66 @@ A waiter touches its marker on every poll. Queue order skips any waiter whose
 marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
+
+## Ended sessions close their topics: `prune` and `unlink`
+
+A binding's target is tied to one agent process
+(`address:sha256(core, address, created_ms, pid, start, app, session)`), so
+a resume, restart or `/clear` left the old binding active and pointing at
+nothing, and nothing removed a binding when its session ended. On 2026-12-04
+12 of 14 checkable bindings on the receiver pointed at dead terminals. The
+only cleanup was the confirmed delete (`teardown`, `end-session`, `/teardown`).
+
+A session's end now **closes** its topic: one line, "This session ended; the
+topic is closed.", then `closeForumTopic`. The history stays and the close is
+reversible. Deleting stays `teardown`, `end-session` and the owner's
+`/teardown`. `close_topic` revokes the binding (guarded on `state = 'active'`
+and the exact target, like `tear_down_topic`) and queues
+`herdr-topic:<binding>:ended` and `herdr-topic:<binding>:close` in the same
+transaction, sharing one serialize key, the close one second later so the
+line is claimed first. Both go through the generic outbox: the running sender
+sends any method (only `herdr-photo` rows are checked against the binding),
+so no card kind, route shape or schema changed. If the group is no longer
+bound, the binding is revoked and nothing is queued.
+
+`herdr-telegram prune [--address M/tN] [--dry-run] [--outbound-idle-days 7]`
+runs on the receiver. It refuses on a host whose `herdr-relay.json` names a
+`hub`, and on a host with no store, so it never creates one. For each active
+Herdr binding (or those of the named terminal) it checks the terminal itself
+through `inspect_terminal` or the peer's `inspect` relay, exactly as delivery
+does; the caller's word is never used, so any machine may ask for a prune.
+Only Herdr's own answer that the session ended (`STALE_LINK`) or a different
+target id counts as gone. A timeout, an ssh failure, a Herdr Core error, or a
+peer missing from `herdr-relay.json` keeps the binding ("unknown"):
+`linked_terminal` maps `OSError` and timeouts to `STALE_LINK` for delivery,
+which prune deliberately does not reuse. Outbound-only bindings cannot be
+checked; they close only after `--outbound-idle-days` without a post (the
+latest of the binding's own times and its `herdr-topic`, `herdr-text`,
+`herdr-photo`, `herdr-voice` and `herdr-ask` outbox rows) or when the session
+unlinks itself. The JSON lists every binding checked with its action and
+reason, and `revoked` (or `would_revoke` under `--dry-run`, which writes
+nothing). Undo, on the receiver: `UPDATE surface_bindings SET state='active'
+WHERE binding_id IN (…)` and `reopenForumTopic` for each topic.
+
+`herdr-telegram unlink` closes the calling session's own bindings (exact
+target id) with no confirmation, since nothing is deleted. The outbound relay
+accepts it, so the Mac can close its own topic; it never touches another
+binding, even one at the same address from an earlier process. A two-way
+peer whose session has already ended by the time the hub inspects it gets a
+prune of that address instead, which the hub checks itself. Mixed versions:
+a hub older than this change answers "Unsupported Herdr action." (two-way)
+or its outbound refusal; the caller turns either into "The Telegram hub runs
+an older Telegram Control without unlink. The topic stays open until the hub
+is updated and prunes it." and exits 1. Old peers never send `unlink`. The
+Mac's `mac-relay-entry.py` (outside the repo) must pass `unlink` through.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrPruneTests`): a gone and a changed terminal are closed and a live one
+kept, with the line queued before the close and no delete; unreachable,
+erroring and unconfigured checks keep the binding; `--address` checks only
+that terminal through the peer's `inspect`; `--dry-run` changes nothing;
+outbound bindings close only past the idle days; outbound `unlink` revokes
+only its own binding and is idempotent; a two-way `unlink` of an ended
+session is checked by the receiver; both refusals of an older hub become the
+clean error; the CLI `prune` refuses on a host that relays to a hub. Nothing
+was run against a real receiver.

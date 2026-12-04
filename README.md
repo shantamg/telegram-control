@@ -153,6 +153,9 @@ the bot or delete the group in Telegram after cleanup finishes.
   agent to **end this session and delete its Telegram topic**. It previews
   the topic with `herdr-telegram end-session` and confirms deletion before
   ending the terminal. Closing a client window leaves the topic in place.
+  `herdr-telegram unlink` closes the session's own topic and keeps its
+  history; on the receiver, `herdr-telegram prune` closes the topics of
+  sessions that have ended.
   Typed messages in two-way topics receive a queued receipt that updates on
   delivery and becomes the answer. Use `/status` for the terminal address.
 - Optional detached workers use tmux for work that must outlive one turn. The

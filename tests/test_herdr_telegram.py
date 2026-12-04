@@ -796,3 +796,201 @@ class HerdrTelegramTests(unittest.TestCase):
                     "action": "ask", "key": "q", "text": "Now?", "options": ["Now", "Wait"],
                 })
         self.assertEqual(self.standalone_rows("herdr-ask:"), [])
+
+
+class HerdrPruneTests(unittest.TestCase):
+    """Defect 3: ended sessions close their topics; nothing is deleted."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.store = DurableStore(self.root / "controller.sqlite3")
+        self.addCleanup(self.store.close)
+        self.store.authorize_and_bind_forum_workspace(
+            chat_id=-10012345, display_name="Example project", project_path=str(self.root),
+        )
+        self.config = {"peers": {
+            "peer": {"ssh": "tc-peer", "group": "Example project"},
+            "mac": {"outbound_only": True, "group": "Example project"},
+        }}
+        relay = patch.object(handoff, "relay_configuration", return_value=self.config)
+        relay.start()
+        self.addCleanup(relay.stop)
+
+    def bind(self, target_id, thread_id):
+        return self.store.ensure_surface_binding(-10012345, "task", f"Topic {thread_id}", "herdr", target_id, thread_id)
+
+    def state(self, binding):
+        return self.store.connection.execute(
+            "SELECT state FROM surface_bindings WHERE binding_id = ?", (binding.binding_id,)
+        ).fetchone()["state"]
+
+    def outbox(self):
+        return [
+            (row["operation_id"], row["method"], json.loads(row["params_json"]))
+            for row in self.store.connection.execute(
+                "SELECT operation_id, method, params_json FROM outbox_messages ORDER BY message_id"
+            )
+        ]
+
+    def inspect_local(self, live):
+        def inspect(address, **_):
+            if address not in live:
+                raise StoreError(handoff.STALE_LINK)
+            return handoff.Terminal(address, live[address], self.root, "idle")
+        return inspect
+
+    def test_prune_revokes_a_binding_whose_terminal_is_gone_and_keeps_a_live_one(self):
+        live = self.bind("t1:alive", 7)
+        gone = self.bind("t2:ended", 8)
+        changed = self.bind("t3:old-process", 9)
+        with patch.object(handoff, "inspect_terminal", side_effect=self.inspect_local(
+            {"t1": "t1:alive", "t3": "t3:new-process"}
+        )):
+            result = handoff.prune_topics(self.store)
+        self.assertEqual(result["revoked"], [gone.binding_id, changed.binding_id])
+        self.assertEqual(self.state(live), "active")
+        self.assertEqual((self.state(gone), self.state(changed)), ("revoked", "revoked"))
+        operations = self.outbox()
+        self.assertEqual(
+            [(operation, method) for operation, method, _ in operations[:2]],
+            [(f"herdr-topic:{gone.binding_id}:ended", "sendMessage"),
+             (f"herdr-topic:{gone.binding_id}:close", "closeForumTopic")],
+        )
+        self.assertEqual(operations[0][2]["text"], "This session ended; the topic is closed.")
+        self.assertEqual(operations[1][2], {"chat_id": -10012345, "message_thread_id": 8})
+        self.assertNotIn("deleteForumTopic", [method for _, method, _ in operations])
+        # The closing line goes out before the close.
+        self.assertEqual(self.store.claim_outbox("sender").method, "sendMessage")
+
+    def test_prune_keeps_a_binding_it_cannot_check(self):
+        unreachable = self.bind("peer/t4:" + "a" * 64, 7)
+        unconfigured = self.bind("gone-peer/t5:" + "b" * 64, 8)
+        busy = self.bind("t6:local", 9)
+        with patch.object(handoff, "relay_call", side_effect=handoff.subprocess.TimeoutExpired("ssh", 20)), \
+                patch.object(handoff, "inspect_terminal",
+                             side_effect=StoreError("Could not confirm the result from Herdr Core.")):
+            result = handoff.prune_topics(self.store)
+        self.assertEqual(result["revoked"], [])
+        self.assertEqual([entry["action"] for entry in result["bindings"]], ["keep"] * 3)
+        for binding in (unreachable, unconfigured, busy):
+            self.assertEqual(self.state(binding), "active")
+        self.assertEqual(self.outbox(), [])
+
+    def test_prune_checks_a_peer_terminal_itself_and_scopes_to_an_address(self):
+        other = self.bind("peer/t8:" + "c" * 64, 6)
+        named = self.bind("peer/t9:" + "d" * 64, 7)
+        with patch.object(handoff, "relay_call", side_effect=StoreError(handoff.STALE_LINK)) as call:
+            result = handoff.prune_topics(self.store, address="peer/t9")
+        call.assert_called_once_with("tc-peer", {"action": "inspect", "address": "t9"}, timeout=20)
+        self.assertEqual(result["revoked"], [named.binding_id])
+        self.assertEqual(self.state(other), "active")
+        with self.assertRaisesRegex(StoreError, "tN or MACHINE/tN"):
+            handoff.prune_topics(self.store, address="peer/t9; rm -rf")
+
+    def test_prune_dry_run_writes_nothing(self):
+        gone = self.bind("t2:ended", 8)
+        before = self.store.connection.total_changes
+        with patch.object(handoff, "inspect_terminal", side_effect=self.inspect_local({})):
+            result = handoff.prune_topics(self.store, dry_run=True)
+        self.assertEqual((result["would_revoke"], result["revoked"]), ([gone.binding_id], []))
+        self.assertEqual(result["bindings"][0]["action"], "close")
+        self.assertEqual(self.store.connection.total_changes, before)
+        self.assertEqual(self.state(gone), "active")
+        self.assertEqual(self.outbox(), [])
+
+    def test_outbound_binding_is_closed_only_after_the_idle_days(self):
+        quiet = self.bind("mac/t1:" + "a" * 64, 7)
+        posting = self.bind("mac/t2:" + "b" * 64, 8)
+        start = handoff.time.time()
+        self.store.enqueue_api_call(
+            f"herdr-text:{posting.binding_id}:standalone-x:0", "sendMessage",
+            {"chat_id": -10012345, "message_thread_id": 8, "text": "still here"}, now=start + 6 * 86400,
+        )
+        with patch.object(handoff, "inspect_terminal") as inspect, patch.object(handoff, "relay_call") as call:
+            early = handoff.prune_topics(self.store, now=start + 6.9 * 86400)
+            self.assertEqual(early["revoked"], [])
+            late = handoff.prune_topics(self.store, now=start + 7.1 * 86400)
+            self.assertEqual(late["revoked"], [quiet.binding_id])
+            shorter = handoff.prune_topics(self.store, now=start + 7.1 * 86400, outbound_idle_days=1)
+            self.assertEqual(shorter["revoked"], [posting.binding_id])
+        inspect.assert_not_called()
+        call.assert_not_called()
+
+    def serve(self, request):
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch.object(
+            handoff.bridge, "CONFIG_DIR", self.root
+        ), patch("sys.stdin", io.StringIO(json.dumps(request))):
+            return handoff.serve_relay("mac")
+
+    def test_unlink_from_an_outbound_peer_touches_only_its_own_binding(self):
+        identity = "t1:" + "a" * 64
+        own = self.bind("mac/" + identity, 7)
+        sibling = self.bind("mac/t1:" + "b" * 64, 8)
+        neighbour = self.bind("mac/t2:" + "c" * 64, 9)
+        local = self.bind("t1:" + "a" * 64, 10)
+        with patch.object(handoff, "relay_call") as call, patch.object(handoff, "inspect_terminal") as inspect:
+            result = self.serve({"action": "unlink", "address": "t1", "target_id": identity})
+            again = self.serve({"action": "unlink", "address": "t1", "target_id": identity})
+        call.assert_not_called()
+        inspect.assert_not_called()
+        self.assertEqual(result, {"unlink": "closed", "revoked": [own.binding_id]})
+        self.assertEqual(again, {"unlink": "not linked", "revoked": []})
+        self.assertEqual(self.state(own), "revoked")
+        for binding in (sibling, neighbour, local):
+            self.assertEqual(self.state(binding), "active")
+        self.assertEqual(
+            [method for _, method, _ in self.outbox()], ["sendMessage", "closeForumTopic"]
+        )
+        with self.assertRaisesRegex(StoreError, "linked Herdr agent changed"):
+            self.serve({"action": "unlink", "address": "t1", "target_id": "mac/../t9"})
+
+    def test_unlink_from_a_two_way_peer_whose_session_ended_is_checked_by_the_receiver(self):
+        identity = "t3:" + "e" * 64
+        binding = self.bind("peer/" + identity, 7)
+        request = {"action": "unlink", "address": "t3", "target_id": identity}
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch.object(
+            handoff.bridge, "CONFIG_DIR", self.root
+        ), patch.object(handoff, "relay_call", side_effect=StoreError(handoff.STALE_LINK)), patch(
+            "sys.stdin", io.StringIO(json.dumps(request))
+        ):
+            result = handoff.serve_relay("peer")
+        self.assertEqual(result, {"unlink": "closed", "revoked": [binding.binding_id]})
+
+    def test_older_hub_refuses_unlink_with_a_clean_error(self):
+        terminal = handoff.Terminal("t1", "t1:" + "a" * 64, self.root, "idle")
+        # The refusals a hub at 4907789 gives, for a two-way and an outbound peer.
+        refusals = [
+            "Unsupported Herdr action.",
+            "This outbound Herdr relay supports linking, posting text and media, and confirmed session teardown.",
+        ]
+        for refusal in refusals:
+            stderr = io.StringIO()
+            with patch.object(handoff, "relay_configuration", return_value={"hub": "tc-hub"}), patch.object(
+                handoff, "current_terminal_address", return_value="t1"
+            ), patch.object(handoff, "inspect_terminal", return_value=terminal), patch.object(
+                handoff, "relay_call", side_effect=StoreError(refusal)
+            ) as call, patch("sys.argv", ["herdr-telegram", "unlink"]), patch("sys.stderr", stderr):
+                self.assertEqual(handoff.main(), 1)
+            self.assertEqual(call.call_args.args[1]["action"], "unlink")
+            self.assertEqual(
+                stderr.getvalue().strip(),
+                "Error: The Telegram hub runs an older Telegram Control without unlink. "
+                "The topic stays open until the hub is updated and prunes it.",
+            )
+
+    def test_prune_command_runs_only_on_the_receiver(self):
+        gone = self.bind("t2:ended", 8)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(handoff.bridge, "CONFIG_DIR", self.root), patch.object(
+            handoff, "inspect_terminal", side_effect=self.inspect_local({})
+        ), patch("sys.argv", ["herdr-telegram", "prune", "--dry-run"]), patch("sys.stdout", stdout):
+            self.assertEqual(handoff.main(), 0)
+        self.assertEqual(json.loads(stdout.getvalue())["would_revoke"], [gone.binding_id])
+        with patch.object(handoff, "relay_configuration", return_value={"hub": "tc-hub"}), patch(
+            "sys.argv", ["herdr-telegram", "prune"]
+        ), patch("sys.stderr", stderr):
+            self.assertEqual(handoff.main(), 1)
+        self.assertIn("Run prune on the Telegram receiver", stderr.getvalue())
+        self.assertEqual(self.state(gone), "active")
