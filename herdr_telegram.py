@@ -275,7 +275,21 @@ def current_terminal_address() -> str:
     return matches[0]
 
 
-def inspect_terminal(address: str, *, from_agent: bool = False) -> Terminal:
+def same_user_processes(*pids: int) -> bool:
+    """Whether every process runs as this process's Unix user."""
+    owners = subprocess.check_output(
+        ["/bin/ps", "-o", "uid=", "-p", ",".join(str(pid) for pid in pids)], text=True, timeout=5
+    ).split()
+    return len(owners) == len(set(pids)) and all(owner == str(os.getuid()) for owner in owners)
+
+
+def inspect_terminal(address: str, *, from_agent: bool = False, same_user: bool = False) -> Terminal:
+    """Inspect a live Herdr terminal and identify its agent.
+
+    from_agent requires the caller to descend from that agent. same_user is
+    the weaker check for the explicit lead-topic path (`--terminal`, `--to`):
+    the terminal's processes run as the caller's Unix user.
+    """
     if not ADDRESS.fullmatch(address):
         raise StoreError("Run this from an agent in a local Herdr terminal.")
     row = hc("get", address)
@@ -287,6 +301,8 @@ def inspect_terminal(address: str, *, from_agent: bool = False) -> Terminal:
     pid = agent_process(
         int(row["pid"]), status["app"], caller=os.getpid() if from_agent else None
     )
+    if same_user and not same_user_processes(int(row["pid"]), pid):
+        raise StoreError(f"Herdr terminal {address} does not run as this user.")
     started = subprocess.check_output(
         ["/bin/ps", "-p", str(pid), "-o", "lstart="],
         env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
@@ -1650,33 +1666,57 @@ def dispatch_installed_script(script: Path, command: str) -> None:
         os.execv(sys.executable, [sys.executable, str(runner), command, *sys.argv[1:]])
 
 
+NOT_CONFIGURED = "Telegram is not configured on this host; nothing to do"
+EXPLICIT_REFUSAL = (
+    "--terminal names another session only for the lead-topic actions "
+    "`link --lead --terminal tN` and `handover --from tOld --to tNew`."
+)
+
+
+def telegram_configured() -> bool:
+    """A hub to relay to, or this host's own Telegram Control store."""
+    return bool(relay_configuration().get("hub")) or (bridge.CONFIG_DIR / "controller.sqlite3").is_file()
+
+
+def lead_action(args: argparse.Namespace) -> bool:
+    return args.command == "handover" or (args.command == "link" and args.lead)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    # Every agent command accepts --terminal so the refusal names the one
+    # place it is allowed; main() refuses it for anything but a lead action.
+    explicit = argparse.ArgumentParser(add_help=False)
+    explicit.add_argument("--terminal", metavar="tN", help=argparse.SUPPRESS)
     link = commands.add_parser("link", help="Create or reopen this Herdr agent's Telegram topic.")
     link.add_argument("--name", help="Topic name. Optional for a desk lead, whose topic is named after it.")
     link.add_argument("--group")
     link.add_argument("--lead", action="store_true",
                       help="Require the desk's lead topic (automatic in a terminal labelled role=lead).")
+    link.add_argument("--terminal", metavar="tN",
+                      help="With --lead: link the lead topic of this local terminal, not the caller's own.")
     handover = commands.add_parser(
         "handover", help="As a desk's new lead, take over the lead topic of the previous lead's terminal.")
     handover.add_argument("--from", dest="previous", required=True, metavar="tN")
-    reply = commands.add_parser("reply", help="Post the response for one linked Telegram turn.")
+    handover.add_argument("--to", dest="terminal", metavar="tN",
+                          help="The new lead's local terminal, when not run from that agent.")
+    reply = commands.add_parser("reply", parents=[explicit], help="Post the response for one linked Telegram turn.")
     reply.add_argument("ticket")
-    voice = commands.add_parser("voice", help="Send a voice note to this Herdr agent's linked topic.")
+    voice = commands.add_parser("voice", parents=[explicit], help="Send a voice note to this Herdr agent's linked topic.")
     voice.add_argument("--key", required=True)
-    text = commands.add_parser("text", help="Send a text message (on stdin) to this Herdr agent's linked topic.")
+    text = commands.add_parser("text", parents=[explicit], help="Send a text message (on stdin) to this Herdr agent's linked topic.")
     text.add_argument("--key", required=True)
-    ask = commands.add_parser("ask", help="Ask the owner a button question (on stdin); the answer returns to this pane.")
+    ask = commands.add_parser("ask", parents=[explicit], help="Ask the owner a button question (on stdin); the answer returns to this pane.")
     ask.add_argument("--key", required=True)
     ask.add_argument("--option", action="append", required=True, dest="options", metavar="LABEL")
-    photo = commands.add_parser("photo", help="Send a PNG or JPEG to this Herdr agent's linked topic.")
+    photo = commands.add_parser("photo", parents=[explicit], help="Send a PNG or JPEG to this Herdr agent's linked topic.")
     add_photo_arguments(photo)
-    teardown = commands.add_parser("teardown", help="Preview or confirm removal of this agent's linked Telegram topic.")
+    teardown = commands.add_parser("teardown", parents=[explicit], help="Preview or confirm removal of this agent's linked Telegram topic.")
     teardown.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
-    end = commands.add_parser("end-session", help="Preview or confirm ending this linked session and deleting its topic.")
+    end = commands.add_parser("end-session", parents=[explicit], help="Preview or confirm ending this linked session and deleting its topic.")
     end.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
-    commands.add_parser("unlink", help="Close this agent's linked Telegram topic (history kept).")
+    commands.add_parser("unlink", parents=[explicit], help="Close this agent's linked Telegram topic (history kept).")
     prune = commands.add_parser("prune", help="On the receiver: close the topics of ended Herdr sessions.")
     prune.add_argument("--address", metavar="MACHINE/tN", help="Check only this terminal's bindings.")
     prune.add_argument("--dry-run", action="store_true", help="Report what would close; change nothing.")
@@ -1692,8 +1732,22 @@ def main() -> int:
         if args.command == "prune":
             print(json.dumps(run_prune(args)))
             return 0
-        terminal = inspect_terminal(current_terminal_address(), from_agent=True)
-        request = {key: value for key, value in vars(args).items() if key != "command"}
+        if args.terminal is not None and not lead_action(args):
+            raise StoreError(EXPLICIT_REFUSAL)
+        if lead_action(args) and not telegram_configured():
+            # desk renew calls these on every host; without Telegram there is nothing to move.
+            print(NOT_CONFIGURED)
+            return 0
+        if args.terminal is not None:
+            # A desk lead topic only: the caller need not be the agent, but the
+            # terminal runs as this user, and the receiver still inspects both
+            # terminals and checks their desk labels.
+            if not ADDRESS.fullmatch(args.terminal):
+                raise StoreError("Name the terminal as tN.")
+            terminal = inspect_terminal(args.terminal, same_user=True)
+        else:
+            terminal = inspect_terminal(current_terminal_address(), from_agent=True)
+        request = {key: value for key, value in vars(args).items() if key not in {"command", "terminal"}}
         request["action"] = args.command
         if args.command == "link":
             if args.lead and not is_lead(terminal):

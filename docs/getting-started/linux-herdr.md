@@ -156,7 +156,10 @@ through its own `inspect` of the terminal, never from the request. `unlink`
 from a lead keeps the topic; `prune` closes it only when the desk's `DESK.md`
 is gone, which it asks the peer through the relay's `desk` action (an older
 peer, or one it cannot reach, keeps the topic). Outbound-only hosts cannot
-hold a lead topic.
+hold a lead topic. `desk` can also make these calls for a lead it starts or
+renews, naming the terminal: `link --lead --terminal tN` and
+`handover --from tOld --to tNew` (same Unix user only; a host without
+Telegram prints that there is nothing to do and exits 0).
 
 ## Roll out the same commands across the fleet
 

@@ -46,6 +46,13 @@ outbound-only host such as the Mac cannot have a lead topic: replies cannot
 reach it, so it links an ordinary "posts only" topic. If the result carries a
 `note` that the hub has no lead topics yet, it linked an ordinary topic.
 
+`desk` itself, which is not the agent, links or hands over a lead topic by
+naming the terminal: `link --lead --terminal tN` and
+`handover --from tOld --to tNew`. Only these two accept a terminal other than
+the caller's; the terminal must run as the same Unix user, and the receiver
+checks the desk labels as above. On a host with no Telegram configuration both
+print `Telegram is not configured on this host; nothing to do` and exit 0.
+
 ## Send a text message from Herdr
 
 Use this for plans, status reports and anything the user should read. Open the
