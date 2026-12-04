@@ -2783,3 +2783,650 @@ Verified on the Mac with Codex 0.172, in throwaway homes that had their own
   `modified`.
 - A second install changed nothing. Uninstall removed the hook and the
   trust record, and `hooks/list` then listed no hooks.
+
+## The voice skill names the Herdr route
+
+`skills/telegram-voice-message/SKILL.md` now reads like
+`telegram-text-update`: it keeps the managed-turn `agent_telegram.py voice`
+command, whose `{{TELEGRAM_CONTROL_ROOT}}` placeholder stays in the source and
+is rendered by `install_managed_skills`, and says that a Herdr session linked
+to a topic uses `herdr-telegram voice` from the herdr-telegram-handoff skill.
+The managed-turn command fails outside a managed turn, and the skill used to
+give no other route.
+
+A Mac copy of this skill was found holding the placeholder literally. The
+installer cannot leave one, so the copy came from elsewhere; the repair there
+is by hand. To keep the source side honest, `tests/test_durable_store.py`
+installs the repository's real `skills/` into a temporary home and asserts that
+no installed file of any managed skill contains `{{`, that every
+`skills/*/SKILL.md` carrying a placeholder is in `MANAGED_SHARED_SKILLS`, and
+that the installed voice skill names both `agent_telegram.py voice` and
+`herdr-telegram voice`. Verified with the durable-store module and the full
+suite under `gate run`.
+
+## Host check reports broken and legacy skills
+
+`herdr-host.py check` (and the report `install` prints) adds a `skills` object:
+`unrendered_skills` lists every installed `SKILL.md` directly under
+`~/.agents/skills/*/` or `~/.claude/skills/*/` that still contains `{{`, as a
+`~/`-relative path (a Claude link to a shared skill is listed under both
+folders); `legacy_skills` lists the installed `telegram-*` skill names, which
+belong to the managed-turn model and fail in a Herdr session.
+`herdr-telegram-handoff` is never legacy. `ok` is false when either list is
+non-empty. The scan only reads; unreadable or dangling entries are skipped.
+
+A finding fails only `check` itself: after the existing codes (1 for a missing
+tool, 2 for a revision that differs from `--compare-branch`) it exits 3 and
+names the findings on stderr. `install` and `enable-history` report the same
+object but keep their exit codes, so the self-updater (`herdr-run.py`, which
+runs `install` with `check=True`) is never blocked by a skill finding.
+
+Verified with `tests/test_herdr_host.py` (findings in a temp HOME, a clean and
+a missing skill folder, exit 1 still wins over 3, `check` exits 3 while
+`install` exits 0 on the same findings) and a real `check` with `HOME` set to
+a temp folder holding one unrendered and one legacy skill.
+
+## Codex template commands are unquoted shell lines
+
+Herdr does not YAML-parse a template's front matter. Its own reader takes the text after `command: ` as it is, quotes included, and starts it as a shell line (`sh -c`). On hq-bot, `hc templates` showed the installed review command as `"/home/ubuntu/.local/bin/codex --herdr-review"`, with the quotes. `sh -c '"/bin/echo hi"'` exits 127 because the shell looks for one program named `/bin/echo hi`. TIMEZONE.md recorded the same failure when a Claude template was quoted. `codex.md` worked only because its quoted value was a single word.
+
+`deploy/herdr-codex-template.md` now holds `command: {{CODEX_COMMAND}}` without quotes. `herdr-host.py install` fills it with `template_command(argv)`. That function backslash-escapes every character outside `[\w@%+=:,./-]` instead of wrapping words in quotes. The value then never starts with a quote, has no `: ` or ` #`, and reads the same as a YAML plain scalar and as a shell line. A home folder with a space gives `/home/a\ b/.local/bin/codex --herdr-review`. Control characters, including newlines, and empty words raise `ValueError`. The Claude template is still left alone: `wrap_claude_template` only adds a prefix to it, and refuses quoted values and launcher paths that need quoting.
+
+Verified in `tests/test_herdr_host.py`. The tests install into a temporary HOME, once plainly and once under a folder named with a space, `#` and `: `. For each Codex template they check that `shlex.split` of the command gives `[wrapper]`, `[wrapper, "--herdr-review"]` or `[wrapper, "--herdr-writer"]`, and that PyYAML reads the same command value as the raw line. A separate test runs a `template_command` line through `sh -c` and checks the arguments the program receives. Without PyYAML, the test skips only the YAML assertions. hq-bot has PyYAML, but CI does not install it yet, so on CI only the shell checks run. Hosts pick up the fix the next time the Herdr host installer runs. Until then they keep the quoted review and writer templates.
+
+## Ended sessions close their topics: `prune` and `unlink`
+
+A binding's target is tied to one agent process
+(`address:sha256(core, address, created_ms, pid, start, app, session)`), so
+a resume, restart or `/clear` left the old binding active and pointing at
+nothing, and nothing removed a binding when its session ended. On 2026-12-04
+12 of 14 checkable bindings on the receiver pointed at dead terminals. The
+only cleanup was the confirmed delete (`teardown`, `end-session`, `/teardown`).
+
+A session's end now **closes** its topic: one line, "This session ended; the
+topic is closed.", then `closeForumTopic`. The history stays and the close is
+reversible. Deleting stays `teardown`, `end-session` and the owner's
+`/teardown`. `close_topic` revokes the binding (guarded on `state = 'active'`
+and the exact target, like `tear_down_topic`) and queues
+`herdr-topic:<binding>:ended` and `herdr-topic:<binding>:close` in the same
+transaction, sharing one serialize key, the close one second later so the
+line is claimed first. Both go through the generic outbox: the running sender
+sends any method (only `herdr-photo` rows are checked against the binding),
+so no card kind, route shape or schema changed. If the group is no longer
+bound, the binding is revoked and nothing is queued.
+
+`herdr-telegram prune [--address M/tN] [--dry-run] [--outbound-idle-days 7]`
+runs on the receiver. It refuses on a host whose `herdr-relay.json` names a
+`hub`, and on a host with no store, so it never creates one. For each active
+Herdr binding (or those of the named terminal) it checks the terminal itself
+through `inspect_terminal` or the peer's `inspect` relay, exactly as delivery
+does; the caller's word is never used, so any machine may ask for a prune.
+Only Herdr's own answer that the session ended (`STALE_LINK`) or a different
+target id counts as gone. A timeout, an ssh failure, a Herdr Core error, or a
+peer missing from `herdr-relay.json` keeps the binding ("unknown"):
+`linked_terminal` maps `OSError` and timeouts to `STALE_LINK` for delivery,
+which prune deliberately does not reuse. Outbound-only bindings cannot be
+checked; they close only after `--outbound-idle-days` without a post (the
+latest of the binding's own times and its `herdr-topic`, `herdr-text`,
+`herdr-photo`, `herdr-voice` and `herdr-ask` outbox rows) or when the session
+unlinks itself. The JSON lists every binding checked with its action and
+reason, and `revoked` (or `would_revoke` under `--dry-run`, which writes
+nothing). Undo, on the receiver: `UPDATE surface_bindings SET state='active'
+WHERE binding_id IN (…)` and `reopenForumTopic` for each topic.
+
+`herdr-telegram unlink` closes the calling session's own bindings (exact
+target id) with no confirmation, since nothing is deleted. The outbound relay
+accepts it, so the Mac can close its own topic; it never touches another
+binding, even one at the same address from an earlier process. A two-way
+peer whose session has already ended by the time the hub inspects it gets a
+prune of that address instead, which the hub checks itself. Mixed versions:
+a hub older than this change answers "Unsupported Herdr action." (two-way)
+or its outbound refusal; the caller turns either into "The Telegram hub runs
+an older Telegram Control without unlink. The topic stays open until the hub
+is updated and prunes it." and exits 1. Old peers never send `unlink`. The
+Mac's `mac-relay-entry.py` (outside the repo) must pass `unlink` through.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrPruneTests`): a gone and a changed terminal are closed and a live one
+kept, with the line queued before the close and no delete; unreachable,
+erroring and unconfigured checks keep the binding; `--address` checks only
+that terminal through the peer's `inspect`; `--dry-run` changes nothing;
+outbound bindings close only past the idle days; outbound `unlink` revokes
+only its own binding and is idempotent; a two-way `unlink` of an ended
+session is checked by the receiver; both refusals of an older hub become the
+clean error; the CLI `prune` refuses on a host that relays to a hub. Nothing
+was run against a real receiver.
+
+## Herdr spaces choose the topic's group
+
+Every link used to open in the receiver's one bound group: `select_group`
+matched only an explicit name or the cwd, and the relay filled a missing
+group from the peer's `group` before `select_group` ran, so a peer never
+reached the cwd match at all. On 2026-12-04 all three peers named "Lovely".
+
+`Terminal.space` comes from the Herdr labels `space`, else
+`agent.space_name` (whitespace collapsed, 1 to 64 characters, else `None`).
+The relay's `inspect` returns it, and `peer_terminal` reads it, so the
+receiver learns a two-way peer's space itself. The receiver's
+`herdr-relay.json` may carry `"spaces": {"<space>": "<group display name>"}`
+(exact key first, then case-insensitive). `select_group(store, cwd, name, *,
+space, default)` tries, in order: the exact `name`; the mapped group, when
+exactly one bound group has that name (a mapped group not bound yet falls
+through); the cwd match (project path, then git common dir), as before; the
+exact `default`. Errors are unchanged.
+
+Space routing applies only when the receiver has a `spaces` dict **and** the
+session has a space (`routes_by_space`). Otherwise `serve_relay` still puts
+the peer's `group` into the request as before, so a hub without `spaces` and
+a peer that reports no space choose exactly as today. The peer default
+reaches `select_group` as `handle_action(default_group=...)`, a keyword the
+receiver fills from its own peer config; a request field of that name is
+ignored.
+
+Outbound-only peers cannot be inspected, so their space is a claim. The peer
+entry may list `"groups": [...]`. `outbound_terminal(peer, request, group,
+groups)` accepts an explicit group equal to `group` or on `groups`
+(case-insensitive). With no explicit group, a claimed `space` is honoured only
+if its mapped group is on that list: the terminal carries the space and the
+request's group is cleared, so `select_group` tries the mapped group, then
+`group`. Otherwise the group is forced to `group` as before. `end-session`
+resolves its scope the same way, so it finds a topic opened in a mapped
+group. The CLI on a host with a `hub` now sends `space` with each request;
+older hubs ignore unknown fields, and a two-way hub uses its own `inspect`.
+The Mac's `mac-relay-entry.py` (outside the repo) must pass `space` for Mac
+sessions to use a mapped group. Mixed versions: an old peer's `inspect` lacks
+`space` (routes as before); an old receiver ignores `space` in requests and in
+`inspect` replies. No schema, card kind or worker-side code changed.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrSpaceGroupTests`): labels give the space; `inspect` returns it and
+`peer_terminal` reads it; space Akasha maps to "Scheduler 4" over a matching
+cwd and the peer default, and an explicit `--group` still wins; `link_topic`
+creates the topic in the mapped group; an unmapped space (or a mapped group
+not bound) falls back to the cwd, then to the peer default; an outbound peer
+cannot claim a group outside `groups`, cannot pass `default_group`, and with
+only `group` keeps today's behaviour; outbound `end-session` finds the topic
+in its mapped group; a hub without `spaces` and a peer that sends no space
+choose as before. Nothing was run against a real receiver. To deploy: bind
+the target groups in Telegram, then add `spaces` (and the Mac's `groups`) to
+the receiver's `herdr-relay.json`, keeping a `.before-spaces` copy; undo by
+restoring it.
+
+## Outbound topics say "posts only" in their name
+
+A topic linked from an outbound-only peer (the Mac) looked conversational:
+the owner typed or spoke into it and got only the fixed notice back (inbox
+jobs 32, 33, 41, 42, 56 and 84 on lovely-bot). The limit now shows before
+anyone types. `link_topic(..., outbound_only=True)` names the topic through
+`outbound_topic_name(name, peer)`: the base name plus `" · <peer>, posts only"`,
+where `<peer>` is the receiver's config key for the peer, taken from the
+terminal address `<peer>/<tN>` (so the Mac's topics read "· mac, posts only").
+The peer name is used rather than a fixed "Mac" so the label is true for any
+outbound peer. A peer key over 32 characters falls back to `" · posts only"`.
+The whole name stays within Telegram's 128 characters: the base name is cut
+(and right-stripped) before the suffix, never the suffix. The user's own name
+is still checked against 1 to 128 characters first, so the error is unchanged.
+The binding's `display_name` and the reserved `herdr-topic:` state carry the
+suffixed name. Two-way links are unchanged. The outbound intro ("receives
+photos and voice notes") and the receiver's notice for typed messages are
+kept.
+
+Only new links get the suffix; existing Mac topics keep their names until they
+are re-linked. No schema, card kind or worker-side code changed: the name is
+chosen in the relay call on the receiver, which runs per request.
+
+Verified with `tests.test_herdr_telegram`: an outbound link's topic name is
+"Plates · mac, posts only", within 128 characters, with the outbound intro; a
+128-character name is cut to fit the suffix exactly; an oversized peer key
+falls back; a two-way link of 128 characters keeps its name and the two-way
+intro.
+
+## Desk leads keep one durable topic
+
+The owner wants every desk lead reachable from Telegram through one topic in
+the group for its project, kept across the lead's restarts. A binding's
+target id is tied to one process, so before this change every resume,
+`/clear` or desk renewal left the lead with a dead topic and a new one.
+
+**Identity.** `inspect_terminal` now reads the labels `desk` sets on a
+terminal: `desk` (an absolute folder; relative paths, `..` and control
+characters are dropped), `role` (`[a-z][a-z-]{0,31}`), the session name
+(Herdr's `name`, else the part of `where` after " / ") and `created_ms`. The
+relay's `inspect` returns them and `peer_terminal` reads them, so for a
+two-way peer they come from the receiver's own inspect; an older peer
+returns none and its sessions stay ordinary. `outbound_terminal` sets none:
+the receiver cannot check an outbound host, so a Mac lead links an ordinary
+"posts only" topic, and `link --lead` or `handover` from it is refused.
+
+**Binding.** A lead's binding is an ordinary Herdr `surface_bindings` row
+plus a `controller_state` row `herdr-lead:<machine>:<desk>` (machine "" on
+the receiver itself) holding `{binding_id, machine, desk, lead}`. No schema
+changed and nothing a running daemon reads changed shape: older code sees a
+normal Herdr binding and ignores the new state key (only
+`herdr-voice-pending:*` is enumerated elsewhere).
+
+**`link`** in a lead terminal (automatic for `role=lead`; `--lead` makes it
+an error otherwise) goes through `link_lead_topic`: an active lead binding
+already on this target is returned; one on another target is taken over;
+otherwise a topic this session already had becomes the lead topic, or a new
+one is created (name defaults to the lead's name, "(lead)" appended unless it
+says lead; group as for any link). The CLI fills the default name itself, so
+an older hub, which requires one, links an ordinary topic and the CLI adds a
+`note` saying so.
+
+**Takeover** (`take_over_lead_topic`) rewrites the row's `target_id` in one
+guarded `UPDATE` (exact old target, `state = 'active'`) and queues one line,
+`herdr-topic:<binding>:lead:<sha256(new target)[:16]>`, naming the new
+terminal. The topic, its history and the binding id stay. Before moving, the
+receiver checks the terminal that holds it: ended or changed is fine; a live
+lead of the same desk with a later `created_ms` keeps it ("A newer lead
+session of this desk … holds the lead topic"), so an old session cannot take
+it back from a renewal; a check that fails for another reason refuses. A
+session that already has a different topic is refused until it unlinks.
+
+**`handover --from tN`** names the previous lead's terminal on the caller's
+machine. Its single active binding moves to the caller when it is already
+this desk's lead topic, or, for a topic linked before lead topics existed,
+when the receiver finds that terminal live and labelled a lead of the same
+desk. An ended terminal holding an ordinary topic cannot be checked and is
+refused. A hub without `handover` gives its usual refusal, which the CLI turns
+into "The Telegram hub runs an older Telegram Control without lead topics.
+Nothing was moved."
+
+**`unlink`** keeps a lead binding (`"unlink": "kept"`), closing any other
+binding of the session as before. **`prune`** does not check a lead
+binding's terminal; it asks whether the desk still exists: on the receiver
+`<desk>/DESK.md`, on a two-way peer the new relay action `desk`, which
+answers `{"exists": bool}` for an absolute folder and reads nothing else.
+Only "does not exist" closes it; an older peer (which refuses the action), an
+unreachable one, or an unconfigured one keeps it. Owner's ad-hoc topics,
+`teardown` and `/teardown` are unchanged; a deleted lead topic leaves a
+revoked binding, and the desk's next lead link opens a new one.
+
+Not done here: the owner writing into a lead topic while no lead runs still
+gets `STALE_LINK`; `desk`'s renewal and session start do not yet call
+`link`/`handover` (workflow-design); hq-bot has no receiver config, so its
+leads (HQ, Tooling) cannot link until the hub moves there.
+
+**Explicit lead-topic calls from `desk`.** `desk` renews and starts leads
+from outside the agent, so it cannot pass the agent-ancestry check
+(`agent_process` with a caller). Two calls name the terminal instead:
+`link --lead --terminal tN` and `handover --from tOld --to tNew`. For these
+only, the CLI inspects the named terminal with `same_user=True` instead of
+`from_agent=True`: the terminal's root process and its agent must run as the
+caller's Unix uid (`ps -o uid=`). Nothing else is relaxed: the request still
+carries the inspected `target_id`, and the receiver inspects the new terminal
+and the previous holder itself and checks `role=lead` and the same desk, as
+above. Every other command, and `link` without `--lead`, refuses `--terminal`
+before inspecting anything. On a host with neither a relay hub nor a
+`controller.sqlite3` in the Telegram config folder (hq-bot today), `link
+--lead` and `handover` print `Telegram is not configured on this host;
+nothing to do` and exit 0, so `desk renew` does not fail there. An older
+build rejects `--terminal`/`--to` in argparse (exit 2); handling that is
+`desk`'s concern.
+
+Verified with unit tests: explicit link (through a hub and locally) and
+handover never call `current_terminal_address` and inspect with
+`same_user=True`, the receiver still inspects the previous holder; a worker
+terminal, a lead of another desk (both as `--from` holder and as `--to`) are
+refused; `--terminal` on `link` without `--lead`, `text`, `unlink`, `reply`,
+`teardown` is refused, and a malformed address too; the four lead calls exit 0
+with the one-line message and send nothing when Telegram is not configured;
+`same_user_processes` refuses another uid or a vanished process, and
+`inspect_terminal(same_user=True)` refuses such a terminal without a caller
+check. Nothing was run against a real receiver.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrLeadTopicTests`): labels parsed and carried through `inspect` and
+`peer_terminal`, an older peer stays ordinary; a lead link creates the
+topic in the space's group and re-linking reuses it, another desk gets its
+own; a resumed session and a renewal take the topic over, an older session
+cannot take it back; `handover` moves an ordinary topic from a live lead of
+the same desk and refuses a worker, another desk's terminal, an ended
+terminal and bad addresses; `unlink` keeps a lead topic and still closes a
+worker's; `prune` keeps a lead topic while `DESK.md` exists and closes it
+once removed, after which the next lead gets a new topic; a peer desk is
+checked through the relay and kept when the peer is old or unreachable; the
+relay `desk` action answers only for absolute folders; a peer lead is keyed
+by its machine; outbound and worker sessions cannot claim a lead topic; the
+CLI defaults the lead's name, adds the older-hub note, and refuses `--lead`,
+a missing `--name` and `handover` outside a lead. Nothing was run against a
+real receiver.
+
+## Pull relay: a hub no peer can reach (hq-bot)
+
+The hub moves to hq-bot, which accepts no inbound connections (PLAN.md
+defect 2, PRs 10 and 11, built together on `tooling/telegram-hub-pull`). The
+peer-to-hub push is turned around; the hub-to-peer `inspect` and `deliver`
+are unchanged.
+
+**Peer side (`herdr_telegram.py`).** Every peer-to-hub request now goes
+through `hub_call()`. With `{"hub_mode": "pull"}` in `herdr-relay.json`,
+`pull_call()` writes the request to `CONFIG_DIR/relay-spool/<id>.json`
+(mode 0600, written to a temp name and renamed in; the 32-hex id starts with
+the time so names sort in request order) and polls for `<id>.answer` for
+`PULL_WAIT` (30 s). An answer with `error` raises the same `StoreError` a
+push would; no answer returns `{"queued": true, "request_id": …}`, and the
+CLI adds a note and exits 0 (and skips `end-session`'s local kill, which
+needs `deletion: sent`). `sweep_spool()` drops answers nobody collected after
+an hour and unanswered requests after a day. Without `hub_mode`, `hub_call`
+is the old `relay_call(hub, …)`. `telegram_configured()` and `run_prune`
+treat a pull peer like a push peer (`hub_configured()`).
+
+**The peer's forced command.** `serve_relay(None)` now serves only
+`PEER_RELAY_ACTIONS` = `inspect`, `deliver`, `desk`, `watch`, `answer` and
+refuses anything else before inspecting a terminal (before, an unknown action
+inspected the address and failed as `STALE_LINK`). `read_relay_request` reads
+the first line and, if it is `watch`, returns without waiting for EOF; every
+other request is still read to EOF, so a pushed request with embedded
+newlines is unaffected. `watch` (`serve_watch` over `LineChannel`, raw
+descriptors and `select`, newline-delimited JSON) sends `{"watch": "ready",
+"protocol": 1}`, then each unanswered spooled request once per session as
+`{"request", "id", "created"}`, a `ping` after 20 s of quiet, and ends after
+15 minutes (so the next session runs the current release) or at EOF. It
+accepts only `{"action": "answer", "id", "result"}` lines; anything else gets
+an error line and is ignored. `store_answer` writes the answer with
+`os.link` from a temp file, so a second answer for the same id (or for an
+unknown or collected id) is `ignored`, then removes the request file. The
+protocol relies on the hub sending nothing after `watch` until `ready`
+arrives: the first line is read through Python's buffered stdin and the rest
+through the raw descriptor.
+
+**Hub side (`relay_poll.py`, `deploy/telegram-relay-poll.service`).** One
+thread per peer marked `"pull": true` (two-way only; outbound-only peers are
+skipped) holds `ssh … <alias> telegram-control` with `ServerAliveInterval`
+and sends `watch`. Each request runs through
+`herdr_telegram.serve_peer_request(peer, request)`, the body of the old
+peer-key branch of `serve_relay`, split out: the peer's name comes from the
+hub's config, never the request, and two-way requests still inspect the live
+terminal through the relay first. The result (or `{"error": …}` for a
+`StoreError`, OS, SSH or malformed request) is recorded under
+`controller_state` `herdr-pull:<peer>:<id>` before it is sent back, so a
+request streamed again after a dropped session is answered from the record
+and runs once; rows older than 7 days are deleted at start. A peer that
+answers `watch` with nothing in 20 s gets its stdin closed; an older relay
+then fails on the missing `address`, and the poller logs it and retries in 10
+minutes. Other failures back off 2, 5, 15, 30, 60 s; silence over 60 s ends
+a session. The process exits after 6 hours (`Restart=always` starts the
+current release) and idles, rather than exiting, when no peer is marked pull.
+It is a separate user unit, outside the controller's supervisor: installing
+or restarting it never restarts the controller. No schema change, no card
+kind, and nothing the running daemons read.
+
+Delivery is at least once between "ran" and "recorded": a hub crash after
+`handle_action` and before the `controller_state` write runs the request
+again on the next session. The keyed actions (`text`, `voice`, `photo`
+with their keys; `link` reusing the active binding) are idempotent; a
+`reply` would be queued again.
+
+**alert-owner (merged from tooling/owner-alert, #50).** `serve_owner_alert`
+is registered as `PEER_REQUEST_HANDLERS["owner-alert"]`, so a pushed alert
+and one pulled by `watch` are served by the same code with the peer name the
+hub supplies. `send_owner_alert` calls `hub_call(request, timeout=40)`
+whenever `hub_configured()`: a pull peer spools the alert and, if the hub
+has not answered in 30 s, `alert()` records it as sent with the outcome
+`queued for the hub`; its event id makes the receiver's
+`owner-alert:<source>:<key>:<event>` operation deliver it once. The peer's
+forced command now refuses an `owner-alert` sent into it with the generic
+"supports only …" (the #50 test asserting its own wording was updated).
+
+**Hub cutover: delete every topic, keep the icons** (owner, 2026-12-04:
+fresh start, option B). `herdr-telegram retire-topics --dry-run` (in
+`topic_icons.py` and `retire_topics`) lists every topic the receiver knows
+in its active bound groups: every `surface_bindings` thread above 1 in any
+state, plus threads seen only in `telegram_updates` (topics made by hand),
+minus those whose `deleteForumTopic` the outbox already sent. The Bot API
+cannot read a topic's icon, so the icon comes from the receiver's stored
+updates: `forum_topic_created` (on the service message, or as
+`reply_to_message` of ordinary messages in the topic) gives name,
+`icon_color` and `icon_custom_emoji_id`; the latest `forum_topic_edited`
+wins for the emoji (`""` = removed) and name. A topic with no such message
+is `icon_known: false`. Each entry also has `kind` (`lead` from the
+`herdr-lead:*` rows, `herdr`, or `other`), `machine` (the peer, or
+`--machine`/the hostname for the receiver's own terminals), `desk`, and
+`space` (inverse of the receiver's `spaces` map). The dry run writes this to
+`topic-icons.json` (0600) and queues nothing. `--delete` refuses without
+that record or if a topic appeared since, then in one transaction revokes
+every active binding on those threads and queues `deleteForumTopic` as
+`retire-topic:<chat>:<thread>` (plain outbox calls the running sender
+already handles; a missing topic converges). It is its own command: no
+install or other command runs it. Group photos are not touched.
+
+On the new hub, `link_topic` passes `topic_icons.icon_for(group, name,
+machine, desk)` to `createForumTopic`: a lead topic takes the recorded lead
+icon of the same desk (same machine first, else the only one), any topic the
+recorded icon of the same name in the same group. If Telegram rejects the
+icon (a bot may only use the forum-topic icon stickers; `icon_color` is one
+of six values), the topic is created without it. This replaces the earlier
+`prune --all` (close), which is gone.
+
+Runbook: [docs/guides/hub-cutover.md](guides/hub-cutover.md).
+
+Verified with unit tests (`tests/test_relay_pull.py`, 23;
+`tests/test_topic_icons.py`, 10): no hub returns `queued` within the wait, exit 0, the
+request kept; an answer reaches the waiting caller and is cleaned up; an
+error answer raises; a duplicate, unknown, collected or malformed answer is
+ignored or refused; the sweep; push unchanged without `hub_mode`; prune
+refused on a pull peer; the peer refuses `link`, `text`, `reply`,
+`owner-alert`, `prune` and no action without inspecting; a real
+`herdr_telegram.py relay` process streams a request, refuses a `deliver`
+line inside `watch` and stores the answer; `pull_peers` takes only two-way
+peers marked pull with a valid alias; a repeated request runs once per peer;
+errors become error answers; the handler hook; against real peer processes,
+five requests answered in order, a session killed mid-request resumes
+without loss or a second run, a crashed caller's request answered once over
+two sessions, an older peer recognised and backed off; a pull peer's
+`alert-owner` spooled, collected by a real watch session and queued once to
+the owner's chat on the hub, and with no hub reported `queued for the hub`.
+Icons: the latest edit wins and an empty edit clears; lead, Herdr and
+hand-made topics are listed with icons, space and desk, already-deleted and
+unbound-group topics left out, unseen ones `icon_known: false`; the dry run
+writes a 0600 record and queues nothing; `--delete` refuses without the
+record or with a new topic, then revokes and queues one delete per topic;
+refused on a relaying host and absent from `herdr-host.py`; `icon_for`
+matches a lead by desk and a topic by group and name; a link passes the icon
+to `createForumTopic` and retries without it when Telegram rejects it. Nothing was run
+against a real hub, peer or Telegram.
+
+## Owner alerts from unattended jobs (December 2026)
+
+Every `herdr-telegram` command needed a live Herdr agent, so a systemd timer
+could not tell the owner a website was down (the 2026-12-03 reservations
+outage went unnoticed for 6 h 20 min). `herdr-telegram alert-owner --key K
+--state down|up [--text T] [--remind-minutes N]` (`owner_alert.py`) is
+dispatched before `main` inspects a terminal, so it needs none.
+
+**Sender.** One JSON record per key under
+`$XDG_STATE_HOME/telegram-control/owner-alerts/` (default
+`~/.local/state/…`), updated under an `flock` on `.lock`. `transition`
+starts a new record on each state change and `due` decides what to send:
+an un-notified `down` sends the down alert, a notified `down` sends a
+reminder once `last_sent` is `--remind-minutes` old, an un-notified `up`
+that follows a notified outage sends the recovery with
+`since - down_since`. A first `up`, or an `up` after an outage the owner
+never heard about, is recorded as already notified. The record keeps the
+last hour of send times across changes, so a flapping key stays limited (6
+per key per hour); `.overall.json` limits all keys to 20 per hour. A
+message that is limited or fails is not marked notified and is retried on
+the next run. Each message gets an event id stored in the record before
+sending and reused on retries.
+
+**Transport.** With `hub` in `herdr-relay.json` (or `hub_mode: pull`, see
+the pull relay notes), `send_owner_alert` calls `hub_call(…, timeout=40)` with `{"action":"owner-alert","key","event","text"}`.
+Without a hub but with a paired `config.json`, the host is the receiver and
+the message is queued locally under the short hostname. Otherwise it raises
+`NotConfigured`.
+
+**Receiver.** `serve_relay` handles `owner-alert` before it reads
+`address`, so the action needs no terminal. `serve_owner_alert` refuses
+the hub→peer direction (no `--peer`) and peers not in `peers`.
+`queue_owner_alert` accepts exactly the four keys, a key matching the
+text-key pattern and an event id of `[a-z0-9-]{1,40}`, and sends to
+`config["chat_id"]` only if it is positive and equals `owner_user_id`
+(a private chat with the owner, never a group). It cleans the text
+(printable characters only, no bidi overrides, whitespace collapsed),
+prefixes the authenticated peer name, caps it at 1,000 characters, sends
+no `parse_mode`, and disables link previews. Operation id
+`owner-alert:<peer>:<key>:<event>` makes a retry a no-op. A
+`controller_state` row `owner-alert-rate:<peer>` caps each peer at 30 per
+hour. Opening the action to outbound-only peers does not change
+`outbound_terminal`'s list: the other actions still go through it.
+
+**Failure semantics.** `owner_alert.run` catches everything and exits 0
+with one `alert-owner: …` line on stderr. Only argparse errors (bad key,
+state, missing flag, non-positive interval) exit 2.
+
+**Mixed versions.** No schema change, no new card kind and no worker-side
+code: the receiver handles the action in the per-call relay process, and
+the outbox carries an ordinary `sendMessage`. An older receiver fails the
+request with a `KeyError` on `address`; the sender logs it, keeps the alert
+pending and retries each run until the receiver is updated.
+
+**Example.** `docs/examples/owner-alert/` has `owner-alert-check KEY
+COMMAND...` (exit 0 is up; the last five output lines become the detail)
+and a 60 s user service and timer. `docs/guides/owner-alerts.md` explains
+installation. Verified with `tests/test_owner_alert.py`: change-only
+alerts, reminder spacing and its option, recovery duration, no recovery
+for an unreported outage, retry with the same event id, per-key and
+overall limits, text cleaning and caps, the receiver's owner-only chat and
+field allow-list, peer relay from two-way and outbound-only peers, refusal
+of unknown peers and the hub direction, and the not-configured exit 0 via
+a real subprocess.
+
+## Desk groups: a desk's own group before its space's (December 2026)
+
+Owner decisions 2026-12-04 (`tc-water-group`: one Telegram group per MMC
+project; `tc-hq-group`: HQ gets its own group) need a finer key than the
+Herdr space: every MMC project desk runs in space "MMC". The receiver's
+`herdr-relay.json` may carry `"desk_groups": {"<key>": <group>}`.
+
+`desk_group_map()` reads and validates it on every load. A key is an absolute
+desk folder (checked with `desk_path`, so no `..` or control characters) or
+`<machine>:<folder>` with a host-name-shaped machine. A value is a non-empty
+group display name (whitespace collapsed), or a chat id: an integer, or a
+string of digits with an optional leading `-` (so a group literally named
+"2024" must be given by chat id). A bad entry, a duplicate after
+normalisation, or a `desk_groups` that is not an object is skipped and
+returned as a problem line; each line is printed to stderr once per process.
+Nothing is fatal. `desk_group(terminal)` tries `<machine>:<desk>` then the
+bare desk, where the machine is `terminal_machine(address)` (the receiver's
+peer key) or, for a local terminal, `topic_icons.local_machine()`.
+
+`select_group(..., desk=, notes=)` now tries: explicit `name`; the desk group
+when exactly one bound group matches (by chat id, else case-insensitive
+name); the space group; cwd; `default`. A desk group that matches no bound
+group, or several, falls through exactly like an unbound space group and
+appends a sentence to `notes`. `link_topic` passes `desk_group(terminal)`
+(never for an outbound-only terminal, which has no desk label the receiver
+checked), and `handle_action`'s `link` returns the notes as `group_note`.
+Lead topics go through `link_topic`, so they use it too; so does any session
+whose terminal carries a `desk` label, lead or not. In `serve_peer_request`
+the peer's `group` is filled in for `--group` only when `routes_by_map` is
+false (no desk entry for the terminal and no space routing), so a mapped desk
+on a hub without `spaces` still reaches its group. A desk with no entry, and
+a hub with no `desk_groups`, route exactly as before.
+
+`herdr-telegram check-groups` (receiver only, read-only) prints each
+`desk_groups` and `spaces` entry with the bound group it resolves to, the
+bound group names, and every problem (bad entries, groups not bound or
+ambiguous, non-string space values); it exits 1 when there are problems.
+
+Mixed versions: the map lives only in the receiver's config, and no schema,
+card kind or worker-side state changed. An older receiver ignores the key.
+An older peer's `inspect` has no desk labels, so its sessions go by `spaces`.
+`group_note` is a new reply field; older CLIs print the reply as JSON, so it
+shows as is.
+
+Verified with unit tests only (`tests/test_herdr_telegram.py`,
+`HerdrDeskGroupTests`): the desk group wins over space, cwd and peer default
+for a lead and for a worker with the label, an explicit `--group` still wins,
+and an unlabelled session goes by space; a lead topic is created in the desk
+group through `handle_action`; `machine:desk` beats the bare folder and a
+local terminal uses the host's short name; a chat id (int or string) names
+the group; an unbound desk group falls back to the space with a
+`group_note`, and without `spaces` to cwd then the peer default; an unmapped
+desk with no `spaces` still gets the peer's group; six kinds of bad entry are
+reported and skipped while the good one routes, and a non-object map is
+ignored; `check_groups` reports bound and unbound entries. Nothing was run
+against a real receiver; the cutover runbook (`docs/guides/hub-cutover.md`)
+carries the example map for hq-bot.
+
+## Mac bot: a Mac-only receiver for Mac Herdr sessions
+
+Owner decision 2026-12-04 (tooling ask `tc-mac-replies`, option B): a separate
+Mac-only Telegram bot that the Mac itself polls, so Telegram, not a bot
+machine, vouches that a reply came from the owner. Guide:
+`docs/guides/mac-bot.md`.
+
+A Mac bot is the ordinary receiver (`telegram_control.py run`: collector,
+handler, store, outbox) on the Mac with its own token. It is on when the
+private `config.json` says `"mac_bot": true`; without that key nothing
+changes. `mac_bot.py` holds the differences; the shared modules call it at
+four points:
+
+- `telegram_bridge.read_token` / `store_token` use
+  `mac_bot.token_service()`: the Keychain service named by the config key
+  `token_keychain_service` (validated), else the legacy
+  `telegram-bridge-bot-token`. A Mac bot's token lives in
+  `telegram-control-mac-bot-token`, so a legacy item holding a token another
+  receiver now polls is never used. The Linux `0600` file is unchanged.
+- `telegram_bridge.update_authorization_failure`: after the shared chat and
+  owner-id checks pass, a Mac bot also refuses (`mac_bot.update_refusal`)
+  forwarded messages (`forward_origin` and the older `forward_*` fields,
+  `is_automatic_forward`), `via_bot`, `sender_chat`, and any sender or tapper
+  without `is_bot: false`. The collector stores only the id and the reason;
+  the handler-side call refuses them again.
+- `telegram_control.collect_once`: an authorized update reaches the handler
+  only if `mac_bot.admit` says so: a Herdr-bound topic, a callback query
+  (tokens are owner-bound and checked by the handler), or a `/` command in a
+  forum's General topic (to authorize and `/bind` a group). The rest is
+  stored under the existing `held_for_mac` key and never run.
+- `herdr_telegram.relay_call` and `serve_relay` call `mac_bot.refuse_relay()`
+  first, and `main` ignores `hub` on a Mac bot. No bot machine's relay
+  request is handled, no relay is called (so a binding on a peer can never be
+  delivered from the Mac), and session commands post through the Mac's own
+  store.
+
+`deploy/herdr-run.py` queues `request-restart` after a self-update on a Mac
+with the Mac bot's LaunchAgent, as it already did for the Linux receiver
+service, so worker-side code reloads once idle. `mac_bot.py setup` refuses to
+run over an earlier install's `config.json` or store or a
+`local.telegram-bridge` LaunchAgent; it then pre-writes the two config keys,
+runs the shared `telegram_bridge.setup_command` pairing, and points
+`handler_path` at the stable `app/on_message.py`. `launch-agent` renders
+`deploy/local.telegram-control-mac-bot.plist` (label
+`local.telegram-control-mac-bot`, logs `telegram-control-mac-bot*.log`).
+`check` prints a secret-free JSON report.
+
+Switching Mac posts over is the owner moving the Mac-only
+`mac-relay-entry.py` aside: `herdr-run.py` then dispatches `herdr-telegram`
+to the app's `herdr_telegram.py`, which on a Mac bot uses the local store.
+
+No schema change, no new card kind, no new Telegram command. Hub and peers
+are unaffected: every new branch is gated on `"mac_bot": true`, which only a
+Mac bot's config holds. Mixed versions: an older release on the Mac ignores
+`mac_bot` and `token_keychain_service`, so a Mac bot must not run older code
+(it would read the legacy Keychain item and run held updates); the
+LaunchAgent runs the stable `app` link, which only moves forward.
+
+Verified with unit tests only (`tests/test_mac_bot.py`, with fakes for
+Telegram, Herdr Core and the relay): only the owner's own messages are
+ingested, and a non-owner, a forward (three forms), `via_bot`, `sender_chat`
+and a bot sender are refused with their reason and no text stored; the
+handler-side check refuses a forward and the hub's behaviour is unchanged;
+button taps by others or by bots are refused; only Herdr topics, General
+commands and taps reach the handler; relay requests (`deliver`, `inspect`,
+a peer's `text`) are refused before Herdr Core, delivery or the store are
+touched; a peer binding is never delivered or relayed; the CLI ignores a
+configured hub; a typed reply, a transcribed voice note and a button answer
+are each delivered into the local session through `hc send`; the Keychain
+service switch, the setup refusal, and the rendered LaunchAgent. Nothing was
+run on a Mac.
+
+With the pull relay (`tooling/telegram-hub-pull`) on the same branch, the Mac
+bot's guard sits in `hub_configured()`: on a Mac bot it is always false, so
+posts, `alert-owner`, `prune`, `retire-topics` and `check-groups` all act on
+the Mac's own receiver whatever `hub` or `hub_mode` says. `hub_call` (push or
+pull spool) and the refactored `serve_relay` call `mac_bot.refuse_relay()`
+first, as `relay_call` does. Resolved in the rollup branch
+`tooling/rollup-2026-12-04`; verified by the full suite there, not on a Mac.

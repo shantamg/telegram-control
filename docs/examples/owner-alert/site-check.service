@@ -1,0 +1,12 @@
+# Example: check a website every minute and alert only the owner on a change.
+# Install as a systemd user unit; see docs/guides/owner-alerts.md.
+[Unit]
+Description=Website check that alerts the owner when it goes down or comes back
+
+[Service]
+Type=oneshot
+# Replace the key, the check script, the URL and the expected text.
+ExecStart=%h/.local/bin/owner-alert-check example-site %h/.local/libexec/check-site.sh https://www.example.org/ "Expected page text"
+# A check that hangs must not overlap the next run.
+TimeoutStartSec=55
+Nice=10

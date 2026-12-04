@@ -1,0 +1,19 @@
+#!/bin/sh
+# Run a check and tell the owner when its result changes.
+#
+#   owner-alert-check KEY CHECK_COMMAND [ARG...]
+#
+# The check passes when it exits 0 (state "up") and fails otherwise ("down").
+# The last lines of its output go to alert-owner on stdin as plain detail.
+# alert-owner sends only on a change, a reminder while still down, and one
+# recovery message; it exits 0 when Telegram is unreachable or not set up.
+set -u
+if [ "$#" -lt 2 ]; then
+    echo "usage: owner-alert-check KEY CHECK_COMMAND [ARG...]" >&2
+    exit 2
+fi
+key=$1
+shift
+if output=$("$@" 2>&1); then state=up; else state=down; fi
+printf '%s\n' "$output" | tail -n 5 |
+    exec "$HOME/.local/bin/herdr-telegram" alert-owner --key "$key" --state "$state"

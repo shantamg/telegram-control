@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -8,6 +9,11 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+
+try:
+    import yaml
+except ImportError:  # Not on CI: the shell checks still run there.
+    yaml = None
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -18,6 +24,58 @@ SPEC.loader.exec_module(herdr_host)
 
 
 class HerdrHostInstallTest(unittest.TestCase):
+    def install_codex_templates(self, home: Path) -> dict:
+        binary = home / ".local/bin"
+        binary.mkdir(parents=True)
+        hc = binary / "hc"
+        hc.write_text("#!/bin/sh\nexit 0\n")
+        hc.chmod(0o755)
+        cli = home / ".local/share/herdr-tools/bin/codex"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("#!/bin/sh\necho --no-daemon\n")
+        cli.chmod(0o755)
+        with patch.dict("os.environ", {"XDG_CONFIG_HOME": "", "XDG_DATA_HOME": ""}):
+            herdr_host.base_paths(home)[2].mkdir(parents=True)
+            herdr_host.install(home)
+        templates = home / ".config/herdr-core/templates"
+        commands = {}
+        for name in ("codex", "codex-review", "codex-writer"):
+            text = (templates / f"{name}.md").read_text()
+            self.assertTrue(text.startswith("---\n"))
+            # Herdr reads the value raw and hands it to sh -c, so the YAML value
+            # and the raw text after "command: " must be the same line.
+            raw = next(line for line in text.splitlines() if line.startswith("command: "))
+            command = raw[len("command: "):]
+            if yaml is not None:
+                front = yaml.safe_load(text.split("---\n")[1])
+                self.assertEqual(front["command"], command)
+                self.assertEqual(front["description"], text.split("description: ")[1].split("\n")[0])
+            commands[name] = command
+        return commands
+
+    def test_codex_templates_hold_a_shell_command_line(self):
+        for prefix in ("home-", "home with space #x: "):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory(prefix=prefix) as directory:
+                home = Path(directory)
+                wrapper = str(home / ".local/bin/codex")
+                commands = self.install_codex_templates(home)
+                self.assertEqual(shlex.split(commands["codex"]), [wrapper])
+                self.assertEqual(shlex.split(commands["codex-review"]), [wrapper, "--herdr-review"])
+                self.assertEqual(shlex.split(commands["codex-writer"]), [wrapper, "--herdr-writer"])
+                self.assertNotIn('"', commands["codex-review"])
+
+    def test_template_command_runs_through_sh(self):
+        with tempfile.TemporaryDirectory(prefix="dir with 'quote\" #: ") as directory:
+            program = Path(directory) / "echo args"
+            program.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n')
+            program.chmod(0o755)
+            line = herdr_host.template_command([str(program), "--herdr-review"])
+            self.assertFalse(line.startswith(("'", '"')))
+            output = subprocess.run(["sh", "-c", line], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(output.splitlines(), [str(program), "--herdr-review"])
+        with self.assertRaises(ValueError):
+            herdr_host.template_command(["/bin/codex\n--evil"])
+
     def test_install_keeps_relay_and_is_repeatable(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -55,6 +113,9 @@ class HerdrHostInstallTest(unittest.TestCase):
                 skill = home / ".agents/skills/herdr-telegram-handoff/SKILL.md"
                 self.assertIn("herdr-telegram link", skill.read_text())
                 self.assertNotIn("{{TELEGRAM_CONTROL_ROOT}}", skill.read_text())
+                self.assertEqual(first["skills"], {
+                    "ok": True, "unrendered_skills": [], "legacy_skills": [],
+                })
 
     def test_normal_command_installs_new_main_and_works_offline(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -114,3 +175,77 @@ class HerdrHostInstallTest(unittest.TestCase):
             result = invoke()
             self.assertEqual(result.stdout, "new voice\n")
             self.assertIn("Using the installed release", result.stderr)
+
+
+class HerdrHostSkillCheckTest(unittest.TestCase):
+    def make_skill(self, home, relative, name, text):
+        folder = home / relative / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(text)
+        return folder
+
+    def test_reports_unrendered_and_legacy_skills(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            voice = self.make_skill(home, ".agents/skills", "telegram-voice-message",
+                                    "run {{TELEGRAM_CONTROL_ROOT}}/agent_telegram.py\n")
+            (home / ".claude/skills").mkdir(parents=True)
+            (home / ".claude/skills/telegram-voice-message").symlink_to(voice)
+            self.make_skill(home, ".claude/skills", "telegram-ask-owner", "rendered\n")
+            self.make_skill(home, ".agents/skills", "herdr-telegram-handoff", "herdr-telegram\n")
+            self.make_skill(home, ".agents/skills", "other", "Hello {{name}}\n")
+            (home / ".agents/skills/telegram-empty").mkdir()
+
+            self.assertEqual(herdr_host.skill_findings(home), {
+                "ok": False,
+                "unrendered_skills": [
+                    "~/.agents/skills/other/SKILL.md",
+                    "~/.agents/skills/telegram-voice-message/SKILL.md",
+                    "~/.claude/skills/telegram-voice-message/SKILL.md",
+                ],
+                "legacy_skills": ["telegram-ask-owner", "telegram-empty", "telegram-voice-message"],
+            })
+
+    def test_clean_or_missing_skill_folders_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.assertTrue(herdr_host.skill_findings(home)["ok"])
+            self.make_skill(home, ".agents/skills", "herdr-telegram-handoff", "herdr-telegram\n")
+            (home / ".claude/skills").mkdir(parents=True)
+            (home / ".claude/skills/dangling").symlink_to(home / "missing")
+            self.assertEqual(herdr_host.skill_findings(home), {
+                "ok": True, "unrendered_skills": [], "legacy_skills": [],
+            })
+
+    def run_command(self, home, command):
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME="", XDG_DATA_HOME="")
+        return subprocess.run(
+            [sys.executable, str(herdr_host.ROOT / "deploy/herdr-host.py"), command,
+             "--home", str(home)],
+            capture_output=True, text=True, env=env,
+        )
+
+    def test_check_exit_code_reports_skills_without_hiding_tool_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            # Tools missing: exit 1 as before, with the skills still reported.
+            self.make_skill(home, ".agents/skills", "telegram-text-update", "{{X}}\n")
+            result = self.run_command(home, "check")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["skills"]["legacy_skills"], ["telegram-text-update"])
+
+            # All tools present: the skill finding alone fails the check with 3.
+            info = {"checkout": "x", "tools": {"hc": True}, "skills": herdr_host.skill_findings(home)}
+            with patch.object(herdr_host, "check", return_value=info), \
+                    patch.object(sys, "argv", ["herdr-host.py", "check", "--home", str(home)]), \
+                    patch("sys.stdout"), patch("sys.stderr") as stderr:
+                self.assertEqual(herdr_host.main(), 3)
+            self.assertIn("telegram-text-update", "".join(
+                call.args[0] for call in stderr.write.call_args_list))
+
+            # The same findings never fail install's exit code.
+            with patch.object(herdr_host, "install", return_value=info), \
+                    patch.object(sys, "argv", ["herdr-host.py", "install", "--home", str(home)]), \
+                    patch("sys.stdout"):
+                self.assertEqual(herdr_host.main(), 0)

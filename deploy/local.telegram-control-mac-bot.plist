@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Mac bot receiver (docs/guides/mac-bot.md). `python3 mac_bot.py launch-agent`
+  fills the placeholders and writes ~/Library/LaunchAgents/local.telegram-control-mac-bot.plist.
+  It runs the ordinary receiver supervisor through the stable `app` release link.
+  The process only connects outward (HTTPS to api.telegram.org); it listens on nothing.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.telegram-control-mac-bot</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{PYTHON}}</string>
+    <string>{{APP}}/telegram_control.py</string>
+    <string>--db</string>
+    <string>{{DATABASE}}</string>
+    <string>run</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>{{APP}}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>{{HOME}}/Library/Logs/telegram-control-mac-bot.log</string>
+  <key>StandardErrorPath</key>
+  <string>{{HOME}}/Library/Logs/telegram-control-mac-bot.error.log</string>
+</dict>
+</plist>

@@ -15,9 +15,49 @@ Choose a short topic name that describes the work and run:
 /usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" link --name "Project conversation"
 ```
 
-The command identifies the agent from the terminal environment, checks its process, and chooses the private Telegram Control group bound to the workspace. If it asks for a group, use `--group "Exact group name"` once the user has chosen the destination. Reusing the skill for the same running agent returns the existing topic. Report the URL from the command so the user can open the topic on their phone.
+The command identifies the agent from the terminal environment, checks its process, and chooses the private Telegram Control group: the group the receiver maps to this session's Herdr space if there is one, otherwise the group bound to the workspace. In a mapped space, leave out `--group`. If it asks for a group, use `--group "Exact group name"` once the user has chosen the destination. Reusing the skill for the same running agent returns the existing topic. Report the URL from the command so the user can open the topic on their phone.
 
 Keep working in the current conversation. The Telegram topic routes text and transcribed voice notes back to this pane. A prompt delivered from the topic contains a reply command for that message. For a Telegram prompt, use its reply command once with the actual answer on stdin. An incoming voice note already receives a spoken answer. For typed input requesting audio, append `:voice` to the reply ticket. This completes the turn. Then give the same answer in Herdr. Report any delivery error in Herdr.
+
+On a host whose hub collects requests instead of being called (a pull peer),
+any command may print `{"queued": true, ...}` after about 30 seconds. That
+means the hub has not answered yet and will carry the request out when it
+next connects: report it as queued in one line and carry on. Do not repeat the
+command to retry.
+
+## A desk lead's topic
+
+A session whose Herdr terminal carries the desk labels `role=lead` and `desk`
+(set by `desk`) gets its desk's lead topic from `link`, with or without
+`--lead`; `--name` is optional and defaults to the lead's name:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" link --lead
+```
+
+The topic belongs to the desk, not to this process. It survives a restart,
+resume, `/clear` or renewal: the desk's next lead session runs `link` and
+takes it over, and the topic gets one line naming the new terminal. A lead
+renewing into a new terminal can also move it explicitly, naming the previous
+lead's terminal on the same machine:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" handover --from t1b
+```
+
+The receiver checks both terminals itself; an older session cannot take the
+topic back from a newer lead. `unlink` from a lead keeps the topic open for
+the next lead, and `prune` closes it only once the desk is gone. A lead on an
+outbound-only host such as the Mac cannot have a lead topic: replies cannot
+reach it, so it links an ordinary "posts only" topic. If the result carries a
+`note` that the hub has no lead topics yet, it linked an ordinary topic.
+
+`desk` itself, which is not the agent, links or hands over a lead topic by
+naming the terminal: `link --lead --terminal tN` and
+`handover --from tOld --to tNew`. Only these two accept a terminal other than
+the caller's; the terminal must run as the same Unix user, and the receiver
+checks the desk labels as above. On a host with no Telegram configuration both
+print `Telegram is not configured on this host; nothing to do` and exit 0.
 
 ## Send a text message from Herdr
 
@@ -88,6 +128,25 @@ upload to the linked topic and returns `queued`, `leased`, `sent`, or
 upload and returns a message link once sent. Use a distinct lowercase
 `--key` when the user wants the same photo and caption posted again.
 If a Telegram prompt supplied a reply ticket, answer it separately.
+
+## Close the linked Telegram topic when the session is done
+
+When the user asks to unlink, or this session's work is finished and its topic
+should stop receiving messages, run:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" unlink
+```
+
+It posts "This session ended; the topic is closed." and closes the topic. The
+history stays and nothing is deleted, so no confirmation is needed. It touches
+only this session's own topic, and it works from outbound-only hosts such as
+the Mac. The command returns `closed` with the revoked binding id, or `not
+linked`. A later `link` opens a new topic. A desk lead's `unlink` returns
+`kept`: its topic stays for the desk's next lead. If it reports that the hub runs an
+older Telegram Control, the topic stays open until the receiver closes it;
+nothing else is needed. Telegram is optional: report a failure in one line and
+carry on.
 
 ## Remove the linked Telegram topic
 

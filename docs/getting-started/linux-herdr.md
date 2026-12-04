@@ -61,7 +61,123 @@ Put `{"hub":"receiver-ssh-alias"}` in the peer's
 ```
 
 The group is a default for links from that peer. Use an exact group name when
-the peer serves multiple projects. Start a session on the peer in Herdr and ask
+the peer serves multiple projects.
+
+### A peer that cannot reach the receiver (pull)
+
+When the receiver accepts no inbound connections, turn the peer-to-receiver
+call around. The peer's `herdr-relay.json` is just `{"hub_mode": "pull"}`.
+Every request its sessions make (link, text, voice, photo, reply, unlink,
+handover, teardown) is written to `~/.config/telegram-bridge/relay-spool/` as
+one JSON file per request id, and the command waits up to 30 seconds for the
+receiver's answer. If none comes, it prints `{"queued": true, "request_id":
+…}` and exits 0: the request stays spooled for the receiver's next
+connection, so a Telegram or receiver outage never blocks an agent. An
+unanswered request is dropped after a day.
+
+On the receiver, mark the peer `"pull": true` and run the poller as its own
+user service, separate from the controller:
+
+```json
+{
+  "peers": {
+    "peer-name": {
+      "ssh": "peer-ssh-alias",
+      "script": "/absolute/peer/path/herdr_telegram.py",
+      "group": "Lovely",
+      "pull": true
+    }
+  }
+}
+```
+
+```sh
+cp ~/.local/share/telegram-control/app/deploy/telegram-relay-poll.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now telegram-relay-poll.service
+```
+
+The poller holds one SSH session per `pull` peer on the existing
+receiver-to-peer alias, whose key the peer already restricts to the relay's
+forced command; no new key or reach is added. It sends the relay action
+`watch`: the peer streams its spooled requests and accepts only `answer`
+lines back. The receiver runs each request exactly as if the peer had pushed
+it (checking the live terminal through `inspect` first) and records the
+answer under `controller_state` key `herdr-pull:<peer>:<id>` for a week, so a
+request streamed again after a dropped connection is answered from the
+record, not run twice. `inspect` and `deliver` (the receiver typing a
+Telegram reply into the peer's session) are unchanged. The peer side relay
+accepts only `inspect`, `deliver`, `desk`, `watch` and `answer`.
+
+After editing the receiver's peers, run `systemctl --user restart
+telegram-relay-poll.service`; this restarts only the poller, never the
+controller. The poller also exits every six hours so the unit restarts it on
+the current release. A peer still on code without `watch` is logged and
+retried every ten minutes.
+
+### Route each Herdr space to its own group
+
+The receiver's `herdr-relay.json` may also map Herdr spaces to groups, so a
+session's topic opens in its space's group on every host:
+
+```json
+{
+  "spaces": {
+    "Tooling": "Telegram Control",
+    "Akasha": "Scheduler 4",
+    "Lovely": "Lovely"
+  },
+  "peers": {
+    "peer-name": {
+      "ssh": "peer-ssh-alias",
+      "script": "/absolute/peer/path/herdr_telegram.py",
+      "group": "Lovely"
+    },
+    "mac": {"outbound_only": true, "group": "Lovely", "groups": ["Telegram Control"]}
+  }
+}
+```
+
+Keys are Herdr space names (the terminal's `space` or `agent.space_name`
+label). Values are the display names of groups bound on the receiver. Bind
+each target group in Telegram first: add the bot as an admin that can manage
+topics and bind the group to Telegram Control. A mapped group that is not
+bound is skipped. A new link picks its group in this order: an explicit
+`--group`; the session's desk group (below); the group mapped to the session's space; the bound group whose
+project path contains the session's working directory; the peer's `group`.
+The receiver reads a two-way peer's space itself, through the relay's
+`inspect`. Without a `spaces` key, or for a peer too old to report its space,
+links choose their group exactly as before. Existing topics stay in their
+group: Telegram cannot move a topic.
+
+### Route each desk to its own group
+
+A desk (a folder with `DESK.md`, whose sessions `desk` labels with `desk=` and
+`role=`) can have its own group, ahead of its space's:
+
+```json
+{
+  "desk_groups": {
+    "peer-name:/home/me/desks/water": "Water",
+    "/home/me/desks/hq": "HQ"
+  }
+}
+```
+
+A key is `<machine>:<desk folder>` or a bare desk folder for any machine; the
+machine is the receiver's key for a peer, or the receiver's own short host
+name for its local sessions, and the machine form is tried first. A value is
+a bound group's display name or its chat id. The desk group is checked after
+an explicit `--group` and before the space map, for the desk's lead topic and
+for any session whose terminal carries that desk label. A desk group that is
+not bound is skipped like an unbound space group, and the `link` reply says so
+in `group_note`. A bad entry is skipped and reported on stderr, never fatal.
+On the receiver, `herdr-telegram check-groups` lists every `desk_groups` and
+`spaces` entry with the bound group it resolves to and every problem, and
+exits 1 if there is one; it changes nothing. Outbound-only sessions (the Mac)
+carry no desk label the receiver can check, so only `spaces` applies to them.
+
+Start a session on the peer in Herdr and ask
 it to continue in Telegram. The receiver checks the peer's live terminal and
 agent identity before linking, forwarding a turn, or accepting a reply.
 
@@ -77,8 +193,63 @@ its dedicated, restricted SSH key a peer entry with `"outbound_only": true`
 and a `group` naming its private forum. The receiver uses that key to
 identify the host. The host's launcher checks the agent locally, and the
 receiver sends photos and voice notes to that agent's exact active binding.
-New topics for this peer open in its configured group. These topics
-receive posts from Herdr. The conversation continues in Herdr itself.
+New topics for this peer open in its configured group. The receiver
+cannot check an outbound host's space, so a space it reports moves a topic
+only when the mapped group is on the peer's `groups` allow-list (the example
+above lets the Mac's Tooling sessions open in "Telegram Control"); otherwise
+the topic opens in `group`. An explicit `--group` must be `group` or on that
+list. These topics receive posts from Herdr. The conversation continues in Herdr itself.
+
+Such a topic is named with a suffix, for example "Plates · mac, posts only",
+using the peer's name from `herdr-relay.json`, so the limit is visible before
+anyone types. The base name is shortened to keep the whole within Telegram's
+128 characters. What an outbound topic cannot do, and why:
+
+- **A reply never reaches the session.** A message, voice note or button
+  answer typed in the topic gets a fixed notice and is dropped. Nothing
+  connects into an outbound host, and having the host pull text from the
+  receiver and type it into a session would be a bot-to-Mac prompt path: a
+  session holding the owner's mail, cloud and keychain access would take
+  instructions from a bot, and the check that a message came from the owner
+  happens on that bot.
+- **Button questions (`ask`) are refused** for the same reason: the answer
+  would come back into the host.
+- **The receiver cannot tell whether the session is alive**, since `inspect`
+  is not offered for outbound peers. The topic closes when the host unlinks it
+  at session end, or by `prune` after its idle days.
+
+Linking, text, voice notes, photos and unlink work, as posts the host sends
+over its own outbound connection. For a conversation on the go, run the work
+in a session on a two-way host instead, or give the Mac its own bot: a
+[Mac bot](../guides/mac-bot.md) polls Telegram itself, so Telegram rather
+than a bot machine vouches for the owner, and replies, voice notes and
+button answers reach Mac sessions again.
+
+### Desk lead topics
+
+A Herdr terminal that `desk` labels `role=lead` with a `desk` folder links
+the desk's **lead topic**: one durable topic per desk, in the group mapped to
+its space. The receiver keys it by the peer machine and the desk folder
+(`controller_state` key `herdr-lead:<machine>:<desk>`), not by the agent
+process, so a restart, resume, `/clear` or renewal keeps the topic: the next
+lead session of that desk takes the binding over on `link`, or with
+`herdr-telegram handover --from tN`. The receiver reads the desk labels
+through its own `inspect` of the terminal, never from the request. `unlink`
+from a lead keeps the topic; `prune` closes it only when the desk's `DESK.md`
+is gone, which it asks the peer through the relay's `desk` action (an older
+peer, or one it cannot reach, keeps the topic). Outbound-only hosts cannot
+hold a lead topic. `desk` can also make these calls for a lead it starts or
+renews, naming the terminal: `link --lead --terminal tN` and
+`handover --from tOld --to tNew` (same Unix user only; a host without
+Telegram prints that there is nothing to do and exits 0).
+
+### Alerts from unattended jobs
+
+Any peer with a `hub` (and the receiver itself) can run
+`herdr-telegram alert-owner --key KEY --state down|up` from a timer. The
+receiver accepts the relay's `owner-alert` action from every configured
+peer and sends it only to the paired private chat. No extra SSH key or
+peer setting is needed. See [owner alerts](../guides/owner-alerts.md).
 
 ## Roll out the same commands across the fleet
 
@@ -161,7 +332,9 @@ python3 ~/.local/share/telegram-control/app/deploy/herdr-host.py check --compare
 ```
 
 Exit code 0 means the revision matches and all tools are present. Exit code 2
-means the installed and published revisions differ.
+means the installed and published revisions differ. Exit code 3 means only
+that an installed skill still holds an unfilled `{{…}}` placeholder or a legacy
+`telegram-*` skill is installed; the `skills` object in the report names them.
 
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming

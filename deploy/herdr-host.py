@@ -121,6 +121,22 @@ def wrap_claude_template(template: Path, launcher: Path) -> None:
     if not backup.exists():
         write_file(backup, text.encode(), 0o644)
     write_file(template, "\n".join(lines).encode(), 0o644)
+
+
+def template_command(argv: list[str]) -> str:
+    """A Herdr template command line: Herdr passes it raw to sh -c, unquoted by YAML.
+
+    Unsafe characters are backslash-escaped instead of quoted, so the value never
+    starts with a quote and reads the same as a YAML plain scalar and as a shell line.
+    """
+    words = []
+    for word in argv:
+        if not word or re.search(r"[\x00-\x1f\x7f]", word):
+            raise ValueError(f"Cannot put {word!r} in a Herdr template command.")
+        words.append(re.sub(r"([^\w@%+=:,./-])", r"\\\1", word))
+    return " ".join(words)
+
+
 HISTORY_SERVICE = "herdr-session-history"
 
 
@@ -166,12 +182,12 @@ def install(home: Path) -> dict:
     template = (ROOT / "deploy/herdr-codex-template.md").read_text()
     write_file(
         config / "herdr-core/templates/codex.md",
-        template.replace("{{CODEX_COMMAND}}", str(wrapper)).encode(),
+        template.replace("{{CODEX_COMMAND}}", template_command([str(wrapper)])).encode(),
         0o644,
     )
 
     for role, description in (("review", "Read-only Codex review"), ("writer", "Codex in a feature worktree")):
-        role_template = template.replace("{{CODEX_COMMAND}}", f"{wrapper} --herdr-{role}")
+        role_template = template.replace("{{CODEX_COMMAND}}", template_command([str(wrapper), f"--herdr-{role}"]))
         role_template = role_template.replace("Codex in a Herdr terminal", description)
         write_file(config / f"herdr-core/templates/codex-{role}.md", role_template.encode(), 0o644)
 
@@ -248,6 +264,37 @@ def enable_history(home: Path) -> dict:
         raise ValueError("Session history service setup supports macOS and Linux.")
     return check(home)
 
+SKILL_DIRECTORIES = (".agents/skills", ".claude/skills")
+
+
+def skill_findings(home: Path) -> dict:
+    """Report installed skills that are broken or belong to the legacy model.
+
+    Read-only, and never raises: a finding is reported, not enforced.
+    """
+    unrendered, legacy = [], set()
+    for relative in SKILL_DIRECTORIES:
+        folder = home / relative
+        try:
+            entries = sorted(folder.iterdir()) if folder.is_dir() else []
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith("telegram-") and name != "herdr-telegram-handoff":
+                legacy.add(name)
+            skill = entry / "SKILL.md"
+            try:
+                if "{{" in skill.read_text(errors="replace"):
+                    unrendered.append(str(Path("~") / relative / name / "SKILL.md"))
+            except OSError:
+                continue
+    return {
+        "ok": not unrendered and not legacy,
+        "unrendered_skills": unrendered,
+        "legacy_skills": sorted(legacy),
+    }
+
 
 def check(host: Path) -> dict:
     _, deploy, bridge = base_paths(host)
@@ -279,6 +326,7 @@ def check(host: Path) -> dict:
         info["hub"] = relay["hub"]
     if relay.get("peers"):
         info["peers"] = sorted(relay["peers"])
+    info["skills"] = skill_findings(host)
     return info
 
 
@@ -312,7 +360,16 @@ def main() -> int:
     print(json.dumps(result, indent=2))
     if not all(result["tools"].values()):
         return 1
-    return 2 if result.get("matches_remote") is False else 0
+    if result.get("matches_remote") is False:
+        return 2
+    # Skill findings fail only the check itself: install and enable-history
+    # report them but still succeed, so the self-updater is never blocked.
+    if args.command == "check" and not result.get("skills", {}).get("ok", True):
+        print("Skill problems: " + json.dumps(
+            {key: value for key, value in result["skills"].items() if key != "ok" and value}
+        ), file=sys.stderr)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

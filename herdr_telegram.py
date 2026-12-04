@@ -21,8 +21,11 @@ import time
 import detached_worker
 import helper_paths
 import herdr_photos
+import mac_bot
+import owner_alert
 import telegram_bridge as bridge
 import telegram_formatting
+import topic_icons
 import voice_responses
 from durable_store import DurableStore, HerdrReceiptStage, StoreError, SurfaceBinding
 
@@ -48,6 +51,12 @@ TICKET = re.compile(r"([1-9][0-9]*):([a-f0-9]{32})")
 AGENT_PROGRAMS = {"claude-code": "claude"}
 STALE_LINK = "The linked Herdr agent changed or closed. Ask the running agent to continue in Telegram again."
 SESSION_ID = re.compile(r"[0-9a-fA-F-]{36}")
+ENDED_TEXT = "This session ended; the topic is closed."
+OUTBOUND_IDLE_DAYS = 7
+# What a hub without `unlink` answers: the generic refusal, or the outbound one.
+OLD_HUB_REFUSALS = ("Unsupported Herdr action.", "This outbound Herdr relay supports")
+# Operations that count as a post to an outbound-only topic.
+POST_OPERATIONS = ("herdr-topic", "herdr-text", "herdr-photo", "herdr-voice", "herdr-ask")
 
 
 # Agents accept typed input mid-turn (Claude Code and Codex queue it), so a
@@ -66,6 +75,75 @@ class Terminal:
     target_id: str
     cwd: Path
     status: str
+    # The Herdr space the session runs in (labels `space` or `agent.space_name`).
+    space: str | None = None
+    # The desk labels `desk` sets on the terminal: its desk folder and role,
+    # and the session's name. A lead binding is keyed by machine and desk.
+    desk: str | None = None
+    role: str | None = None
+    name: str | None = None
+    created_ms: int | None = None
+
+
+SPACE_NAME_LIMIT = 64
+DESK_PATH_LIMIT = 1024
+ROLE = re.compile(r"[a-z][a-z-]{0,31}")
+LEAD_STATE = "herdr-lead:"
+
+
+def space_name(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    name = " ".join(value.split())
+    return name if 0 < len(name) <= SPACE_NAME_LIMIT else None
+
+
+def terminal_space(labels: dict) -> str | None:
+    return space_name(labels.get("space")) or space_name(labels.get("agent.space_name"))
+
+
+def desk_path(value: object) -> str | None:
+    """An absolute desk folder from a label or a request; anything else is None."""
+    if not isinstance(value, str) or not value.startswith("/") or len(value) > DESK_PATH_LIMIT:
+        return None
+    if any(ord(char) < 32 for char in value) or ".." in Path(value).parts:
+        return None
+    return str(Path(value))
+
+
+def desk_labels(row: dict, labels: dict) -> dict:
+    """The desk identity Herdr carries for a terminal: desk, role and session name."""
+    role = labels.get("role")
+    where = labels.get("where")
+    named = space_name(row.get("name")) or (
+        space_name(where.rpartition(" / ")[2]) if isinstance(where, str) else None
+    )
+    created = row.get("created_ms")
+    return {
+        "desk": desk_path(labels.get("desk")),
+        "role": role if isinstance(role, str) and ROLE.fullmatch(role) else None,
+        "name": named,
+        "created_ms": created if isinstance(created, int) and not isinstance(created, bool) else None,
+    }
+
+
+def is_lead(terminal: Terminal) -> bool:
+    return terminal.role == "lead" and terminal.desk is not None
+
+
+def terminal_machine(terminal_address: str) -> str:
+    """The peer machine of a receiver-side address, or "" for the receiver's own."""
+    machine, separator, _ = terminal_address.partition("/")
+    return machine if separator else ""
+
+
+def lead_key(terminal: Terminal) -> str:
+    return f"{LEAD_STATE}{terminal_machine(terminal.address)}:{terminal.desk}"
+
+
+def lead_topic_name(terminal: Terminal) -> str:
+    name = terminal.name or Path(terminal.desk or "/desk").name or "desk"
+    return name if "lead" in name.casefold() else f"{name} (lead)"
 
 
 def hc(*args: str, timeout: int = 8) -> dict:
@@ -200,7 +278,21 @@ def current_terminal_address() -> str:
     return matches[0]
 
 
-def inspect_terminal(address: str, *, from_agent: bool = False) -> Terminal:
+def same_user_processes(*pids: int) -> bool:
+    """Whether every process runs as this process's Unix user."""
+    owners = subprocess.check_output(
+        ["/bin/ps", "-o", "uid=", "-p", ",".join(str(pid) for pid in pids)], text=True, timeout=5
+    ).split()
+    return len(owners) == len(set(pids)) and all(owner == str(os.getuid()) for owner in owners)
+
+
+def inspect_terminal(address: str, *, from_agent: bool = False, same_user: bool = False) -> Terminal:
+    """Inspect a live Herdr terminal and identify its agent.
+
+    from_agent requires the caller to descend from that agent. same_user is
+    the weaker check for the explicit lead-topic path (`--terminal`, `--to`):
+    the terminal's processes run as the caller's Unix user.
+    """
     if not ADDRESS.fullmatch(address):
         raise StoreError("Run this from an agent in a local Herdr terminal.")
     row = hc("get", address)
@@ -212,6 +304,8 @@ def inspect_terminal(address: str, *, from_agent: bool = False) -> Terminal:
     pid = agent_process(
         int(row["pid"]), status["app"], caller=os.getpid() if from_agent else None
     )
+    if same_user and not same_user_processes(int(row["pid"]), pid):
+        raise StoreError(f"Herdr terminal {address} does not run as this user.")
     started = subprocess.check_output(
         ["/bin/ps", "-p", str(pid), "-o", "lstart="],
         env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
@@ -221,15 +315,19 @@ def inspect_terminal(address: str, *, from_agent: bool = False) -> Terminal:
     core_id = (hc("server", "status").get("core") or {}).get("id")
     if not core_id or not started:
         raise StoreError("Could not identify the running Herdr agent.")
+    labels = row.get("labels") if isinstance(row.get("labels"), dict) else {}
     identity = [
         core_id, address, row["created_ms"], pid, started, status["app"],
-        provider_session_id(pid, status["app"], row.get("labels") or {}),
+        provider_session_id(pid, status["app"], labels),
     ]
     digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     cwd = (row.get("foreground") or {}).get("cwd") or row.get("cwd")
     if not cwd or not Path(cwd).is_absolute():
         raise StoreError("The Herdr terminal's working directory is unavailable.")
-    return Terminal(address, f"{address}:{digest}", Path(cwd), status["state"])
+    return Terminal(
+        address, f"{address}:{digest}", Path(cwd), status["state"], terminal_space(labels),
+        **desk_labels(row, labels),
+    )
 
 
 def relay_configuration() -> dict:
@@ -240,6 +338,8 @@ def relay_configuration() -> dict:
 
 
 def relay_call(alias: str, request: dict, timeout: int = 120) -> dict:
+    # A Mac bot delivers only what its own Telegram poll received.
+    mac_bot.refuse_relay()
     if not SSH_ALIAS.fullmatch(alias):
         raise StoreError("Invalid Herdr relay SSH alias.")
     result = subprocess.run(
@@ -260,6 +360,249 @@ def relay_call(alias: str, request: dict, timeout: int = 120) -> dict:
     return payload
 
 
+# --- Pull relay: a peer that cannot reach its hub spools; the hub watches. ---
+#
+# A peer whose herdr-relay.json says {"hub_mode": "pull"} never connects to
+# the hub. It writes each request to SPOOL_DIR as <id>.json and waits up to
+# PULL_WAIT seconds for <id>.answer. The hub holds one SSH session per peer on
+# the existing restricted receiver key and sends {"action": "watch"}: the peer
+# streams its spooled requests over it and takes the answers back. The hub
+# runs each request exactly as if the peer had pushed it (serve_peer_request).
+
+SPOOL_ID = re.compile(r"[a-f0-9]{32}")
+PULL_WAIT = 30.0
+SPOOL_REQUEST_MAX_AGE = 24 * 3600  # an unanswered request this old is dropped
+SPOOL_ANSWER_MAX_AGE = 3600  # an answer nobody collected
+WATCH_SECONDS = 900  # a watch session ends so the next one runs current code
+WATCH_HEARTBEAT = 20.0
+WATCH_LINE_LIMIT = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT + 4096
+WATCH_PROTOCOL = 1
+PEER_RELAY_ACTIONS = ("inspect", "deliver", "desk", "watch", "answer")
+
+
+def spool_dir() -> Path:
+    return helper_paths.CONFIG_DIR / "relay-spool"
+
+
+def pull_mode() -> bool:
+    return relay_configuration().get("hub_mode") == "pull"
+
+
+def write_private(path: Path, value: dict) -> None:
+    """Write JSON next to path and rename it in, so a reader never sees half."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump(value, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def spool_request(request: dict, *, now: float | None = None) -> str:
+    directory = spool_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Time first, so names sort in the order the requests were made.
+    request_id = f"{time.time_ns():016x}"[-16:] + secrets.token_hex(8)
+    write_private(directory / f"{request_id}.json",
+                  {"id": request_id, "created": time.time() if now is None else now, "request": request})
+    return request_id
+
+
+def sweep_spool(*, now: float | None = None) -> None:
+    """Drop answers nobody collected and requests no hub took in a day."""
+    now = time.time() if now is None else now
+    directory = spool_dir()
+    if not directory.is_dir():
+        return
+    for path in directory.iterdir():
+        try:
+            age = now - path.stat().st_mtime
+            if (path.suffix == ".answer" and age > SPOOL_ANSWER_MAX_AGE) or (
+                path.suffix == ".json" and age > SPOOL_REQUEST_MAX_AGE
+            ) or (path.name.startswith(".") and age > SPOOL_ANSWER_MAX_AGE):
+                path.unlink()
+        except FileNotFoundError:
+            continue
+
+
+def pending_requests() -> list[dict]:
+    """Spooled requests without an answer, oldest first."""
+    directory = spool_dir()
+    if not directory.is_dir():
+        return []
+    pending = []
+    for path in sorted(directory.glob("*.json")):
+        if not SPOOL_ID.fullmatch(path.stem) or (directory / f"{path.stem}.answer").exists():
+            continue
+        try:
+            entry = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            continue
+        if isinstance(entry, dict) and entry.get("id") == path.stem and isinstance(entry.get("request"), dict):
+            pending.append(entry)
+    return pending
+
+
+def store_answer(request_id: object, result: object) -> str:
+    """Record the hub's answer once: "stored", or "ignored" for a repeat or unknown id."""
+    if not isinstance(request_id, str) or not SPOOL_ID.fullmatch(request_id) or not isinstance(result, dict):
+        raise StoreError("The relay answer is invalid.")
+    directory = spool_dir()
+    request, answer = directory / f"{request_id}.json", directory / f"{request_id}.answer"
+    if not request.exists() or answer.exists():
+        return "ignored"
+    temporary = directory / f".{request_id}.{os.getpid()}.{secrets.token_hex(4)}"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump({"id": request_id, "answered": time.time(), "result": result}, handle)
+    try:
+        os.link(temporary, answer)  # fails if another answer got there first
+    except FileExistsError:
+        return "ignored"
+    finally:
+        temporary.unlink()
+    request.unlink(missing_ok=True)
+    return "stored"
+
+
+def take_answer(request_id: str) -> dict | None:
+    answer = spool_dir() / f"{request_id}.answer"
+    try:
+        entry = json.loads(answer.read_text())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return None  # still being renamed in; the next look reads it
+    answer.unlink(missing_ok=True)
+    return entry.get("result") if isinstance(entry, dict) else None
+
+
+def pull_call(request: dict, *, wait: float | None = None) -> dict:
+    """Spool a request for the hub and wait for its answer, or report it queued.
+
+    A hub that is down, slow or older never blocks the agent: after `wait`
+    seconds the request stays in the spool for the hub's next watch session.
+    """
+    sweep_spool()
+    request_id = spool_request(request)
+    deadline = time.monotonic() + (PULL_WAIT if wait is None else wait)
+    while True:
+        result = take_answer(request_id)
+        if result is not None:
+            if "error" in result:
+                raise StoreError(str(result["error"]))
+            return result
+        if time.monotonic() >= deadline:
+            return {"queued": True, "request_id": request_id}
+        time.sleep(0.2)
+
+
+def hub_call(request: dict, *, timeout: int = 220) -> dict:
+    """Send a request to the Telegram hub: pushed over SSH, or pulled from the spool.
+
+    Every peer-to-hub request goes through here, so new peer actions (such as
+    alert-owner) travel both ways without their own transport.
+    """
+    # A Mac bot delivers only what its own Telegram poll received.
+    mac_bot.refuse_relay()
+    configuration = relay_configuration()
+    if configuration.get("hub_mode") == "pull":
+        return pull_call(request)
+    hub = configuration.get("hub")
+    if not hub:
+        raise StoreError("This host has no Telegram hub in herdr-relay.json.")
+    return relay_call(hub, request, timeout=timeout)
+
+
+def hub_configured() -> bool:
+    # A Mac bot's sessions post through this Mac's own receiver, never a hub.
+    if mac_bot.enabled():
+        return False
+    configuration = relay_configuration()
+    return bool(configuration.get("hub")) or configuration.get("hub_mode") == "pull"
+
+
+class LineChannel:
+    """Newline-delimited JSON over raw descriptors, so select() sees every byte."""
+
+    def __init__(self, read_fd: int, write_fd: int, limit: int = WATCH_LINE_LIMIT):
+        self.read_fd, self.write_fd, self.limit = read_fd, write_fd, limit
+        self.buffer = b""
+        self.closed = False
+
+    def send(self, value: dict) -> None:
+        data = (json.dumps(value) + "\n").encode()
+        while data:
+            data = data[os.write(self.write_fd, data):]
+
+    def receive(self, timeout: float) -> dict | None:
+        """One JSON line, or None when nothing came in time. EOF sets `closed`."""
+        import select
+
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.monotonic()
+            if self.closed or remaining <= 0:
+                return None
+            ready, _, _ = select.select([self.read_fd], [], [], remaining)
+            if not ready:
+                return None
+            chunk = os.read(self.read_fd, 65536)
+            if not chunk:
+                self.closed = True
+                return None
+            self.buffer += chunk
+            if len(self.buffer) > self.limit and b"\n" not in self.buffer:
+                raise StoreError("A relay watch line exceeds the size limit.")
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        try:
+            value = json.loads(line)
+        except ValueError:
+            raise StoreError("The relay watch stream is invalid.") from None
+        if not isinstance(value, dict):
+            raise StoreError("The relay watch stream is invalid.")
+        return value
+
+
+def serve_watch(
+    channel: LineChannel, *, seconds: float = WATCH_SECONDS, scan: float = 0.5,
+    heartbeat: float = WATCH_HEARTBEAT,
+) -> dict:
+    """Peer side of `watch`: stream spooled requests, store the hub's answers.
+
+    Each pending request is sent once per session; a new session sends every
+    unanswered one again, and the hub answers a repeat from its own record.
+    Only `answer` is accepted on the stream.
+    """
+    channel.send({"watch": "ready", "protocol": WATCH_PROTOCOL, "seconds": seconds})
+    sent: set[str] = set()
+    deadline = time.monotonic() + seconds
+    quiet_since = time.monotonic()
+    answered = 0
+    while time.monotonic() < deadline:
+        sweep_spool()
+        for entry in pending_requests():
+            if entry["id"] not in sent:
+                channel.send({"request": entry["request"], "id": entry["id"], "created": entry.get("created")})
+                sent.add(entry["id"])
+                quiet_since = time.monotonic()
+        message = channel.receive(scan)
+        if channel.closed:
+            return {"watch": "closed", "answered": answered}
+        if message is not None:
+            if message.get("action") == "answer":
+                if store_answer(message.get("id"), message.get("result")) == "stored":
+                    answered += 1
+            else:
+                channel.send({"error": "A watch session accepts only answers."})
+        if time.monotonic() - quiet_since >= heartbeat:
+            channel.send({"ping": time.time()})
+            quiet_since = time.monotonic()
+    channel.send({"watch": "done", "answered": answered})
+    return {"watch": "done", "answered": answered}
+
+
 def peer_terminal(machine: str, address: str) -> Terminal:
     peers = relay_configuration().get("peers", {})
     if machine not in peers:
@@ -269,7 +612,14 @@ def peer_terminal(machine: str, address: str) -> Terminal:
     row = relay_call(peers[machine]["ssh"], {"action": "inspect", "address": address}, timeout=20)
     if row["address"] != address or not row["target_id"].startswith(f"{address}:"):
         raise StoreError(STALE_LINK)
-    return Terminal(f"{machine}/{address}", f"{machine}/{row['target_id']}", Path(row["cwd"]), row["status"])
+    # An older peer's inspect has no space and no desk labels; the receiver
+    # then routes as before and treats the session as an ordinary one.
+    return Terminal(
+        f"{machine}/{address}", f"{machine}/{row['target_id']}", Path(row["cwd"]), row["status"],
+        space_name(row.get("space")),
+        **desk_labels({"name": row.get("name"), "created_ms": row.get("created_ms")},
+                      {"desk": row.get("desk"), "role": row.get("role")}),
+    )
 
 
 def linked_terminal(binding: SurfaceBinding) -> Terminal:
@@ -299,7 +649,111 @@ def git_common_dir(path: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def select_group(store: DurableStore, cwd: Path, name: str | None) -> int:
+def space_groups() -> dict | None:
+    """The receiver's `spaces` map (Herdr space -> group display name), if any."""
+    spaces = relay_configuration().get("spaces")
+    return spaces if isinstance(spaces, dict) else None
+
+
+def mapped_group(space: str | None) -> str | None:
+    spaces = space_groups()
+    if not space or spaces is None:
+        return None
+    group = spaces.get(space)
+    if group is None:
+        group = next(
+            (value for key, value in spaces.items()
+             if isinstance(key, str) and key.casefold() == space.casefold()),
+            None,
+        )
+    return group if isinstance(group, str) and group.strip() else None
+
+
+def routes_by_space(terminal: Terminal) -> bool:
+    """Space routing applies only when the receiver has a map and the session has a space."""
+    return bool(terminal.space) and space_groups() is not None
+
+
+DESK_GROUP_MACHINE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+CHAT_ID = re.compile(r"-?[0-9]{1,20}")
+_reported_desk_problems: set[str] = set()
+
+
+def desk_group_map() -> tuple[dict[str, str | int], list[str]]:
+    """The receiver's valid `desk_groups` entries and a line for each bad one.
+
+    A key is a desk folder (`/home/u/desks/water`) or `machine:/desk/folder`;
+    a value is a bound group's display name or its chat id. A bad entry is
+    skipped and reported (on stderr once per process, and by check-groups);
+    it never stops a link.
+    """
+    raw = relay_configuration().get("desk_groups")
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, ["desk_groups must be an object of desk folder -> group name or chat id; ignored."]
+    entries: dict[str, str | int] = {}
+    problems = []
+    for key, value in raw.items():
+        machine, separator, folder = key.partition(":") if not key.startswith("/") else ("", "", key)
+        desk = desk_path(folder)
+        if desk is None or (separator and not DESK_GROUP_MACHINE.fullmatch(machine)):
+            problems.append(f"desk_groups key {key!r} is not a desk folder or machine:/desk/folder; skipped.")
+            continue
+        if isinstance(value, int) and not isinstance(value, bool):
+            group: str | int = value
+        elif isinstance(value, str) and value.strip():
+            group = int(value) if CHAT_ID.fullmatch(value.strip()) else " ".join(value.split())
+        else:
+            problems.append(f"desk_groups value for {key!r} is not a group name or chat id; skipped.")
+            continue
+        normalized = f"{machine}:{desk}" if separator else desk
+        if normalized in entries:
+            problems.append(f"desk_groups names {normalized!r} more than once; the first entry is used.")
+            continue
+        entries[normalized] = group
+    for problem in problems:
+        if problem not in _reported_desk_problems:
+            _reported_desk_problems.add(problem)
+            print(f"herdr-relay.json: {problem}", file=sys.stderr)
+    return entries, problems
+
+
+def desk_group(terminal: Terminal) -> tuple[str, str | int] | None:
+    """(map key, group) that `desk_groups` gives this terminal's desk label, if any.
+
+    `machine:/desk` is tried before the bare folder. The machine is the
+    receiver's peer name for a peer's terminal, else this host's short name.
+    """
+    if terminal.desk is None:
+        return None
+    entries, _ = desk_group_map()
+    machine = terminal_machine(terminal.address) or topic_icons.local_machine()
+    for key in (f"{machine}:{terminal.desk}", terminal.desk):
+        if key in entries:
+            return key, entries[key]
+    return None
+
+
+def routes_by_map(terminal: Terminal) -> bool:
+    """The receiver's own maps choose the group: by desk label, else by space."""
+    return desk_group(terminal) is not None or routes_by_space(terminal)
+
+
+def select_group(
+    store: DurableStore, cwd: Path, name: str | None, *,
+    space: str | None = None, default: str | None = None,
+    desk: tuple[str, str | int] | None = None, notes: list[str] | None = None,
+) -> int:
+    """Choose the forum group for a new link.
+
+    Order: the exact `name`; then the group the receiver's `desk_groups` map
+    gives for the terminal's desk (`desk`, from desk_group), when it is bound;
+    then the group the `spaces` map gives for `space`, when it is bound; then
+    the workspace matching `cwd` (project path, then git common dir); then the
+    exact `default`, the peer's group. A desk group that is not bound here is
+    skipped like an unbound space group, and a line saying so goes to `notes`.
+    """
     workspaces = store.connection.execute(
         """
         SELECT w.* FROM forum_workspaces AS w
@@ -310,9 +764,30 @@ def select_group(store: DurableStore, cwd: Path, name: str | None) -> int:
         ORDER BY w.display_name, w.chat_id
         """
     ).fetchall()
+    def named(group: str) -> list:
+        return [row for row in workspaces if group.casefold() == row["display_name"].casefold()]
+
     if name:
-        matches = [row for row in workspaces if name.casefold() == row["display_name"].casefold()]
+        matches = named(name)
     else:
+        if desk is not None:
+            key, group = desk
+            bound = (
+                [row for row in workspaces if int(row["chat_id"]) == group]
+                if isinstance(group, int) else named(group)
+            )
+            if len(bound) == 1:
+                return int(bound[0]["chat_id"])
+            if notes is not None:
+                notes.append(
+                    f"desk_groups maps {key} to {group!r}, which is "
+                    + ("not a bound group here" if not bound else "the name of several bound groups")
+                    + "; the topic's group was chosen by space, folder or peer default instead."
+                )
+        mapped = mapped_group(space)
+        # A mapped group that is not bound here yet falls through to the old order.
+        if mapped and len(named(mapped)) == 1:
+            return int(named(mapped)[0]["chat_id"])
         cwd = cwd.resolve()
         containing = []
         for row in workspaces:
@@ -328,6 +803,8 @@ def select_group(store: DurableStore, cwd: Path, name: str | None) -> int:
                 row for row in workspaces
                 if common and git_common_dir(Path(row["project_path"])) == common
             ]
+        if not matches and default:
+            matches = named(default)
     if len(matches) == 1:
         return int(matches[0]["chat_id"])
     choices = ", ".join(row["display_name"] for row in matches or workspaces)
@@ -372,13 +849,30 @@ def find_linked_topic(store: DurableStore, terminal: Terminal) -> SurfaceBinding
     return store.resolve_surface_binding_by_id(rows[0]["binding_id"]) if rows else None
 
 
+TOPIC_NAME_LIMIT = 128
+
+
+def outbound_topic_name(name: str, peer: str) -> str:
+    """Name an outbound peer's topic so it shows, before anyone types, that it only receives posts.
+
+    The suffix names the peer (" · mac, posts only"); the base name is cut to keep
+    the whole within Telegram's limit, never the suffix.
+    """
+    suffix = f" · {peer}, posts only" if peer and len(peer) <= 32 else " · posts only"
+    base = name[:TOPIC_NAME_LIMIT - len(suffix)].rstrip()
+    return base + suffix
+
+
 def link_topic(
     store: DurableStore, terminal: Terminal, title: str, group: str | None, *,
-    outbound_only: bool = False,
+    outbound_only: bool = False, default_group: str | None = None, lead_desk: str | None = None,
+    notes: list[str] | None = None,
 ) -> SurfaceBinding:
     name = " ".join(title.split())
-    if not name or len(name) > 128:
+    if not name or len(name) > TOPIC_NAME_LIMIT:
         raise StoreError("Choose a Telegram topic name of 1 to 128 characters.")
+    if outbound_only:
+        name = outbound_topic_name(name, terminal.address.partition("/")[0])
     existing = find_linked_topic(store, terminal)
     if existing is not None:
         return existing
@@ -395,7 +889,11 @@ def link_topic(
         )
         state = None
     if state is None:
-        chat_id = select_group(store, terminal.cwd, group)
+        # An outbound peer's terminal carries no desk label: it cannot be inspected.
+        chat_id = select_group(
+            store, terminal.cwd, group, space=terminal.space, default=default_group,
+            desk=None if outbound_only else desk_group(terminal), notes=notes,
+        )
         token = bridge.read_token()
         chat = bridge.api_call(token, "getChat", chat_id=chat_id)
         if (
@@ -408,8 +906,21 @@ def link_topic(
         state = {"chat_id": chat_id, "name": name}
         if not reserve_state(store, key, state):
             raise StoreError("Another request is creating this Herdr topic. Try opening the link again shortly.")
+        workspace = store.resolve_forum_workspace(chat_id)
+        # The icon recorded before the hub cutover deleted this desk's or
+        # this name's old topic, if any (topic_icons.py).
+        icon = topic_icons.icon_for(
+            workspace.display_name if workspace else "", name,
+            machine=terminal_machine(terminal.address) or topic_icons.local_machine(), desk=lead_desk,
+        )
         try:
-            topic = bridge.api_call(token, "createForumTopic", chat_id=chat_id, name=name)
+            try:
+                topic = bridge.api_call(token, "createForumTopic", chat_id=chat_id, name=name, **icon)
+            except bridge.BridgeError as exc:
+                if not icon or bridge.is_retryable_telegram_error(exc):
+                    raise
+                # A bot may set only Telegram's topic-icon stickers; never fail a link over an icon.
+                topic = bridge.api_call(token, "createForumTopic", chat_id=chat_id, name=name)
         except bridge.BridgeError as exc:
             if not bridge.is_retryable_telegram_error(exc):
                 store.connection.execute("DELETE FROM controller_state WHERE key = ?", (key,))
@@ -440,6 +951,10 @@ def link_topic(
                     "This topic receives photos and voice notes from your running Herdr agent."
                     if outbound_only else
                     "This topic is linked to your running Herdr agent. Send a message or a voice note to continue the conversation."
+                ) + (
+                    f" It is the lead topic of the desk {lead_desk}: it stays when the session ends, "
+                    "and the desk's next lead session takes it over."
+                    if lead_desk else ""
                 ),
             },
         )
@@ -477,6 +992,401 @@ def tear_down_topic(
     except BaseException:
         store.connection.rollback()
         raise
+
+
+def close_topic(store: DurableStore, binding: SurfaceBinding) -> bool:
+    """Revoke the route, post one closing line and close the topic. History stays.
+
+    Closing is undone with reopenForumTopic and setting the binding active
+    again; deleting a topic stays the owner's /teardown.
+    """
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        updated = store.connection.execute(
+            """
+            UPDATE surface_bindings SET state = 'revoked', updated_at = ?
+            WHERE binding_id = ? AND target_type = ? AND target_id = ? AND state = 'active'
+            """,
+            (time.time(), binding.binding_id, TARGET_TYPE, binding.target_id),
+        ).rowcount
+        if updated and store.resolve_forum_workspace(binding.chat_id) is not None:
+            scope = {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id}
+            prefix = f"herdr-topic:{binding.binding_id}"
+            now = time.time()
+            store.enqueue_api_call(
+                f"{prefix}:ended", "sendMessage", {**scope, "text": ENDED_TEXT},
+                serialize_key=prefix, now=now,
+            )
+            # Queued a second later so the closing line is claimed first.
+            store.enqueue_api_call(
+                f"{prefix}:close", "closeForumTopic", scope, serialize_key=prefix, now=now + 1.0,
+            )
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return bool(updated)
+
+
+def unlink_topic(store: DurableStore, terminal: Terminal) -> dict:
+    """Close the calling session's own topic. Nothing is deleted, so no confirmation.
+
+    A desk lead's topic is kept: it belongs to the desk, and the desk's next
+    lead session takes it over. prune closes it once the desk is gone.
+    """
+    rows = store.connection.execute(
+        "SELECT binding_id FROM surface_bindings WHERE target_type = ? AND target_id = ? AND state = 'active'",
+        (TARGET_TYPE, terminal.target_id),
+    ).fetchall()
+    leads = lead_states(store)
+    revoked, kept = [], []
+    for row in rows:
+        binding = store.resolve_surface_binding_by_id(row["binding_id"])
+        if binding is None:
+            continue
+        if binding.binding_id in leads:
+            kept.append(binding.binding_id)
+        elif close_topic(store, binding):
+            revoked.append(binding.binding_id)
+    if kept and not revoked:
+        return {
+            "unlink": "kept", "revoked": [], "kept": kept,
+            "reason": "This is the desk's lead topic; the desk's next lead session takes it over.",
+        }
+    result = {"unlink": "closed" if revoked else "not linked", "revoked": revoked}
+    return {**result, "kept": kept} if kept else result
+
+
+def lead_states(store: DurableStore) -> dict[int, dict]:
+    """Lead bindings by binding id: {"machine", "desk", "lead"} from controller_state."""
+    leads = {}
+    for row in store.connection.execute(
+        "SELECT key, value FROM controller_state WHERE key GLOB ?", (f"{LEAD_STATE}*",)
+    ):
+        try:
+            value = json.loads(row["value"])
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("binding_id"), int):
+            leads[value["binding_id"]] = value
+    return leads
+
+
+def record_lead(store: DurableStore, terminal: Terminal, binding: SurfaceBinding) -> None:
+    value = json.dumps({
+        "binding_id": binding.binding_id,
+        "machine": terminal_machine(terminal.address),
+        "desk": terminal.desk,
+        "lead": terminal.name,
+    })
+    store.connection.execute(
+        """
+        INSERT INTO controller_state (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (lead_key(terminal), value, time.time()),
+    )
+
+
+def active_lead_binding(store: DurableStore, terminal: Terminal) -> SurfaceBinding | None:
+    state = read_state(store, lead_key(terminal))
+    if not state or not isinstance(state.get("binding_id"), int):
+        return None
+    binding = store.resolve_surface_binding_by_id(state["binding_id"])
+    if binding is None or binding.state != "active" or binding.target_type != TARGET_TYPE:
+        return None
+    return binding
+
+
+def link_lead_topic(
+    store: DurableStore, terminal: Terminal, title: str | None, group: str | None, *,
+    default_group: str | None = None, notes: list[str] | None = None,
+) -> SurfaceBinding:
+    """Find or create the desk lead's topic, keyed by machine and desk, not by process.
+
+    A lead session that already has its desk's topic gets it back. A new lead
+    session for the desk takes the topic over from the previous one. A desk
+    with no live lead topic gets a new one in the group for its desk, else its
+    space (select_group); a topic
+    this session linked before becomes the desk's lead topic.
+    """
+    if not is_lead(terminal):
+        raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+    binding = active_lead_binding(store, terminal)
+    if binding is not None:
+        if binding.target_id != terminal.target_id:
+            binding = take_over_lead_topic(store, binding, terminal)
+        return binding
+    binding = find_linked_topic(store, terminal) or link_topic(
+        store, terminal, title or lead_topic_name(terminal), group,
+        default_group=default_group, lead_desk=terminal.desk, notes=notes,
+    )
+    record_lead(store, terminal, binding)
+    return binding
+
+
+def take_over_lead_topic(store: DurableStore, binding: SurfaceBinding, terminal: Terminal) -> SurfaceBinding:
+    """Move a lead binding to this terminal. The receiver checks both terminals itself.
+
+    `terminal` was inspected by the receiver (locally or through the peer's
+    relay). The session holding the topic is checked here too: it may have
+    ended, or be an older session of the same desk; a newer lead keeps it.
+    """
+    if not is_lead(terminal):
+        raise StoreError("Only a desk lead session can take over a lead topic.")
+    other = find_linked_topic(store, terminal)
+    if other is not None and other.binding_id != binding.binding_id:
+        raise StoreError(
+            f"This session already has the topic {other.display_name!r}. "
+            "Run herdr-telegram unlink first, then link again."
+        )
+    holder = binding.target_id.split(":", 1)[0]
+    try:
+        previous = linked_terminal(binding)
+    except StoreError as exc:
+        if str(exc) != STALE_LINK:
+            raise StoreError(f"Could not check terminal {holder}, which holds the lead topic. Try again.") from None
+        previous = None
+    if previous is not None and previous.desk == terminal.desk and previous.role == "lead" and (
+        previous.created_ms or 0) > (terminal.created_ms or 0):
+        raise StoreError(f"A newer lead session of this desk ({holder}) holds the lead topic.")
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        moved = store.connection.execute(
+            """
+            UPDATE surface_bindings SET target_id = ?, updated_at = ?
+            WHERE binding_id = ? AND target_type = ? AND target_id = ? AND state = 'active'
+            """,
+            (terminal.target_id, time.time(), binding.binding_id, TARGET_TYPE, binding.target_id),
+        ).rowcount
+        if not moved:
+            raise StoreError("The lead topic changed meanwhile. Try again.")
+        marker = hashlib.sha256(terminal.target_id.encode()).hexdigest()[:16]
+        store.enqueue_api_call(
+            f"herdr-topic:{binding.binding_id}:lead:{marker}",
+            "sendMessage",
+            {
+                "chat_id": binding.chat_id,
+                "message_thread_id": binding.message_thread_id,
+                "text": f"The desk's lead session is now Herdr terminal {terminal.address}"
+                + (f" ({terminal.name})" if terminal.name else "") + ". Messages here go to it.",
+            },
+        )
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return store.resolve_surface_binding_by_id(binding.binding_id)
+
+
+def hand_over_topic(store: DurableStore, terminal: Terminal, previous: str) -> SurfaceBinding:
+    """Move the lead topic of terminal `previous` (same machine) to this lead session."""
+    if not isinstance(previous, str) or not ADDRESS.fullmatch(previous):
+        raise StoreError("Name the previous lead's terminal as tN.")
+    machine = terminal_machine(terminal.address)
+    old_address = f"{machine}/{previous}" if machine else previous
+    if old_address == terminal.address:
+        raise StoreError("Name the previous lead's terminal, not this one.")
+    if not is_lead(terminal):
+        raise StoreError("Only a desk lead session can take over a lead topic.")
+    rows = store.connection.execute(
+        """
+        SELECT binding_id FROM surface_bindings
+        WHERE target_type = ? AND state = 'active' AND substr(target_id, 1, length(?) + 1) = ? || ':'
+        ORDER BY binding_id
+        """,
+        (TARGET_TYPE, old_address, old_address),
+    ).fetchall()
+    if not rows:
+        raise StoreError(f"No Telegram topic is linked to terminal {old_address}.")
+    if len(rows) > 1:
+        raise StoreError(f"Terminal {old_address} has more than one topic; link with --lead instead.")
+    binding = store.resolve_surface_binding_by_id(rows[0]["binding_id"])
+    current = active_lead_binding(store, terminal)
+    if current is not None and current.binding_id != binding.binding_id:
+        raise StoreError(f"The desk's lead topic is {current.display_name!r}, not the topic of {old_address}.")
+    if current is None:
+        # Not yet this desk's lead topic: the receiver checks that the session
+        # holding it is a live lead of the same desk before moving it.
+        try:
+            holder = linked_terminal(binding)
+        except StoreError as exc:
+            if str(exc) == STALE_LINK:
+                raise StoreError(
+                    f"Terminal {old_address} ended, so it cannot be checked as this desk's lead. "
+                    "Link with --lead to open the desk's topic."
+                ) from None
+            raise
+        if holder.role != "lead" or holder.desk != terminal.desk:
+            raise StoreError(f"Terminal {old_address} is not a lead of this desk.")
+    binding = take_over_lead_topic(store, binding, terminal)
+    record_lead(store, terminal, binding)
+    return binding
+
+
+def desk_exists(machine: str, desk: str) -> bool | None:
+    """Whether a desk folder still holds DESK.md on its machine; None when it cannot be told."""
+    if not machine:
+        return (Path(desk) / "DESK.md").is_file()
+    peer = relay_configuration().get("peers", {}).get(machine)
+    if not isinstance(peer, dict) or peer.get("outbound_only") is True or not peer.get("ssh"):
+        return None
+    try:
+        answer = relay_call(peer["ssh"], {"action": "desk", "desk": desk}, timeout=20)
+    except (StoreError, OSError, subprocess.SubprocessError):
+        return None
+    exists = answer.get("exists")
+    return exists if isinstance(exists, bool) else None
+
+
+def binding_liveness(binding: SurfaceBinding) -> tuple[str, str]:
+    """The receiver's own check of a two-way binding: live, gone or unknown.
+
+    Only Herdr's answer that the session ended or changed counts as gone. A
+    timeout, an unreachable peer or a missing peer entry leaves the link alone.
+    """
+    address = binding.target_id.split(":", 1)[0]
+    machine, separator, remote = address.partition("/")
+    if separator and machine not in relay_configuration().get("peers", {}):
+        return "unknown", "peer is not in herdr-relay.json"
+    try:
+        terminal = peer_terminal(machine, remote) if separator else inspect_terminal(address)
+    except StoreError as exc:
+        return ("gone", "session ended") if str(exc) == STALE_LINK else ("unknown", str(exc))
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        return "unknown", f"check failed ({type(exc).__name__})"
+    if terminal.target_id != binding.target_id:
+        return "gone", "another session runs in that terminal"
+    return "live", "session running"
+
+
+def last_post(store: DurableStore, binding: SurfaceBinding) -> float:
+    row = store.connection.execute(
+        "SELECT max(created_at, updated_at) AS at FROM surface_bindings WHERE binding_id = ?",
+        (binding.binding_id,),
+    ).fetchone()
+    latest = float(row["at"] or 0) if row else 0.0
+    patterns = [f"{prefix}:{binding.binding_id}:*" for prefix in POST_OPERATIONS]
+    row = store.connection.execute(
+        "SELECT max(created_at) AS at FROM outbox_messages WHERE "
+        + " OR ".join("operation_id GLOB ?" for _ in patterns),
+        patterns,
+    ).fetchone()
+    return max(latest, float(row["at"] or 0))
+
+
+def prune_topics(
+    store: DurableStore, *, address: str | None = None, dry_run: bool = False,
+    outbound_idle_days: float = OUTBOUND_IDLE_DAYS, now: float | None = None,
+) -> dict:
+    """Close the topics of ended sessions, checked here on the receiver.
+
+    The caller's word is never used: each binding is checked against Herdr.
+    Outbound-only peers cannot be checked, so their topics close only after
+    outbound_idle_days without a post (or when the session unlinks itself).
+    """
+    machine, separator, remote = (address or "").rpartition("/")
+    if address is not None and (
+        not ADDRESS.fullmatch(remote) or (separator and not SSH_ALIAS.fullmatch(machine))
+    ):
+        raise StoreError("Name a Herdr terminal as tN or MACHINE/tN.")
+    if outbound_idle_days <= 0:
+        raise StoreError("Use a positive number of idle days.")
+    now = time.time() if now is None else now
+    rows = store.connection.execute(
+        """
+        SELECT binding_id FROM surface_bindings
+        WHERE target_type = ? AND state = 'active'
+            AND (? IS NULL OR substr(target_id, 1, length(?) + 1) = ? || ':')
+        ORDER BY binding_id
+        """,
+        (TARGET_TYPE, address, address, address),
+    ).fetchall()
+    checked, closing = [], []
+    leads = lead_states(store)
+    for row in rows:
+        binding = store.resolve_surface_binding_by_id(row["binding_id"])
+        if binding is None:
+            continue
+        lead = leads.get(binding.binding_id)
+        if lead is not None and isinstance(lead.get("desk"), str):
+            # A desk's lead topic outlives its sessions; it closes with the desk.
+            exists = desk_exists(str(lead.get("machine") or ""), lead["desk"])
+            verdict = "gone" if exists is False else "unknown"
+            reason = {
+                True: "lead topic; the desk exists",
+                False: "lead topic; the desk was removed",
+                None: "lead topic; the desk could not be checked",
+            }[exists]
+        elif outbound_topic(binding):
+            idle = (now - last_post(store, binding)) / 86400
+            verdict = "gone" if idle >= outbound_idle_days else "unknown"
+            reason = f"outbound-only; last post {idle:.1f} days ago"
+        else:
+            verdict, reason = binding_liveness(binding)
+        checked.append({
+            "binding_id": binding.binding_id,
+            "terminal": binding.target_id.split(":", 1)[0],
+            "topic": binding.display_name,
+            "action": "close" if verdict == "gone" else "keep",
+            "reason": reason,
+        })
+        if verdict == "gone":
+            closing.append(binding)
+    if dry_run:
+        return {"dry_run": True, "would_revoke": [b.binding_id for b in closing], "revoked": [], "bindings": checked}
+    revoked = [binding.binding_id for binding in closing if close_topic(store, binding)]
+    return {"dry_run": False, "revoked": revoked, "bindings": checked}
+
+
+def retire_topics(
+    store: DurableStore, icons: Path, *, dry_run: bool, machine: str | None = None,
+) -> dict:
+    """Hub cutover only: delete every topic this receiver knows, keeping a record of their icons.
+
+    The dry run writes the icon record (topic_icons.py) and lists every topic
+    with its icon. The real run refuses unless that record exists and covers
+    every topic still here, then revokes their bindings and queues
+    deleteForumTopic for each. It is never run by install or by any other command.
+    """
+    machine = machine or topic_icons.local_machine()
+    topics = topic_icons.collect_topics(store, machine=machine, spaces=space_groups())
+    listing = [
+        {key: topic.get(key) for key in (
+            "group", "thread_id", "name", "kind", "machine", "desk", "space",
+            "icon_custom_emoji_id", "icon_color", "icon_known",
+        )}
+        for topic in topics
+    ]
+    if dry_run:
+        topic_icons.write_record(icons, topics, machine=machine)
+        return {"dry_run": True, "icons": str(icons), "would_delete": listing}
+    record = topic_icons.read_record(icons)
+    if record is None:
+        raise StoreError(f"No icon record at {icons}. Run retire-topics --dry-run first.")
+    recorded = {(t.get("chat_id"), t.get("thread_id")) for t in record["topics"] if isinstance(t, dict)}
+    missing = [t for t in topics if (t["chat_id"], t["thread_id"]) not in recorded]
+    if missing:
+        raise StoreError(
+            f"{len(missing)} topic(s) appeared since the icon record was written. Run retire-topics --dry-run again."
+        )
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        for topic in topics:
+            store.connection.execute(
+                "UPDATE surface_bindings SET state = 'revoked', updated_at = ? "
+                "WHERE chat_id = ? AND message_thread_id = ? AND state = 'active'",
+                (time.time(), topic["chat_id"], topic["thread_id"]),
+            )
+            store.enqueue_api_call(
+                f"retire-topic:{topic['chat_id']}:{topic['thread_id']}", "deleteForumTopic",
+                {"chat_id": topic["chat_id"], "message_thread_id": topic["thread_id"]},
+            )
+        store.connection.commit()
+    except BaseException:
+        store.connection.rollback()
+        raise
+    return {"dry_run": False, "icons": str(icons), "deleted": listing}
 
 
 def preview_topic_teardown(store: DurableStore, terminal: Terminal) -> dict:
@@ -951,13 +1861,42 @@ def queue_photo(store: DurableStore, terminal: Terminal, request: dict) -> dict:
 
 def handle_action(
     store: DurableStore, terminal: Terminal, request: dict, *, outbound_only: bool = False,
+    default_group: str | None = None,
 ) -> dict:
+    """`default_group` comes from the receiver's peer config, never from the request."""
     action = request["action"]
     if action == "link":
-        binding = link_topic(
-            store, terminal, request["name"], request.get("group"), outbound_only=outbound_only,
-        )
-        return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding)}
+        if outbound_only and request.get("lead"):
+            raise StoreError(
+                "Lead topics need a host the receiver can check; this outbound-only session can only post."
+            )
+        notes: list[str] = []
+        # The desk labels come from the receiver's own inspect, never from the request.
+        if is_lead(terminal) and not outbound_only:
+            binding = link_lead_topic(
+                store, terminal, request.get("name"), request.get("group"), default_group=default_group,
+                notes=notes,
+            )
+            result = {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding), "lead": True}
+        else:
+            if request.get("lead"):
+                raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+            binding = link_topic(
+                store, terminal, request["name"], request.get("group"),
+                outbound_only=outbound_only, default_group=default_group, notes=notes,
+            )
+            result = {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding)}
+        if notes:
+            result["group_note"] = " ".join(notes)
+        return result
+    if action == "handover":
+        if outbound_only:
+            raise StoreError("Lead topics need a host the receiver can check.")
+        binding = hand_over_topic(store, terminal, request.get("previous"))
+        return {
+            "topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding),
+            "lead": True, "handover": "moved",
+        }
     if action == "reply":
         answer = request["text"]
         if not answer or len(answer) > 40_000:
@@ -972,10 +1911,14 @@ def handle_action(
         return queue_text(store, terminal, request["key"], request["text"])
     if action == "ask":
         return queue_question(store, terminal, request["key"], request["text"], request["options"])
+    if action == "unlink":
+        return unlink_topic(store, terminal)
     if action not in {"teardown", "end-session"}:
         raise StoreError("Unsupported Herdr action.")
     if outbound_only and action == "end-session":
-        chat_id = select_group(store, terminal.cwd, request["group"])
+        chat_id = select_group(
+            store, terminal.cwd, request["group"], space=terminal.space, default=default_group,
+        )
         # Include revoked bindings so a confirmed, queued delete can be checked again.
         scope = store.connection.execute(
             "SELECT 1 FROM surface_bindings WHERE target_type = ? AND target_id = ? AND chat_id = ? "
@@ -1008,67 +1951,197 @@ def finish_session_teardown(terminal: Terminal, deletion: dict) -> dict:
     return {**deletion, "session": "ended"}
 
 
-def outbound_terminal(peer: str, request: dict, group: str | None) -> Terminal:
+def outbound_terminal(
+    peer: str, request: dict, group: str | None, groups: object = None,
+) -> Terminal:
     # The forced SSH command identifies the peer. Its local launcher checks
     # agent identity before sending. The receiver scopes posts to that exact
-    # agent's binding and new links to the group configured for this key.
+    # agent's binding and new links to the group configured for this key, or
+    # to a group on the key's `groups` allow-list. The receiver cannot inspect
+    # an outbound peer, so a claimed space counts only when its mapped group is
+    # on that list.
     action, address, identity = request["action"], request["address"], request.get("target_id")
-    if action not in {"link", "photo", "voice", "text", "end-session"}:
-        raise StoreError("This outbound Herdr relay supports linking, posting text and media, and confirmed session teardown.")
+    if action not in {"link", "photo", "voice", "text", "unlink", "end-session"}:
+        raise StoreError(
+            "This outbound Herdr relay supports linking, posting text and media, unlinking, "
+            "and confirmed session teardown."
+        )
     if (
         not isinstance(address, str) or not ADDRESS.fullmatch(address)
         or not isinstance(identity, str) or not re.fullmatch(rf"{address}:[a-f0-9]{{64}}", identity)
     ):
         raise StoreError(STALE_LINK)
+    allowed = [group] if group else []
+    if isinstance(groups, list):
+        allowed += [name for name in groups if isinstance(name, str) and name.strip()]
+    allowed_names = {name.casefold() for name in allowed}
+    space = None
     if action in {"link", "end-session"}:
         requested_group = request.get("group")
         if not group or (
             requested_group is not None
-            and (not isinstance(requested_group, str) or requested_group.casefold() != group.casefold())
+            and (not isinstance(requested_group, str) or requested_group.casefold() not in allowed_names)
         ):
             raise StoreError("Choose the Telegram group configured for this outbound Herdr peer.")
-        request["group"] = group
-    return Terminal(f"{peer}/{address}", f"{peer}/{identity}", Path("/"), "outbound-only")
+        claimed = space_name(request.get("space"))
+        mapped = mapped_group(claimed)
+        if requested_group is None and mapped and mapped.casefold() in allowed_names:
+            # select_group tries the mapped group, then the peer's group.
+            space, request["group"] = claimed, None
+        elif requested_group is None:
+            request["group"] = group
+    return Terminal(f"{peer}/{address}", f"{peer}/{identity}", Path("/"), "outbound-only", space)
 
 
-def serve_relay(peer: str | None) -> dict:
-    if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
-        raise StoreError("The Herdr relay requires its dedicated SSH command.")
-    size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT
-    raw = sys.stdin.read(size_limit + 1)
+def read_relay_request(size_limit: int) -> tuple[dict, int]:
+    """The request JSON and its size.
+
+    `watch` keeps stdin open for answers, so the first line is parsed before
+    waiting for EOF; any other request is read to EOF exactly as before.
+    """
+    stream = sys.stdin.buffer if hasattr(sys.stdin, "buffer") else None
+    if stream is not None:
+        first = stream.readline(size_limit + 1)
+        try:
+            peek = json.loads(first)
+        except ValueError:
+            peek = None
+        if isinstance(peek, dict) and peek.get("action") == "watch":
+            return peek, len(first)
+        raw = (first + stream.read(size_limit + 1 - len(first))).decode()
+    else:  # tests pass a StringIO
+        raw = sys.stdin.read(size_limit + 1)
     if len(raw) > size_limit:
         raise StoreError("The Herdr relay request exceeds the size limit.")
     request = json.loads(raw)
     if not isinstance(request, dict):
         raise StoreError("The Herdr relay request is invalid.")
-    action, address = request["action"], request["address"]
-    if action != "photo" and len(raw) > RELAY_TEXT_LIMIT:
+    return request, len(raw)
+
+
+def serve_relay(peer: str | None) -> dict | None:
+    """One relay request through the dedicated SSH command.
+
+    `peer is None` is the peer side (the receiver's key calls in): only the
+    PEER_RELAY_ACTIONS are served. Otherwise a peer's key called the receiver.
+    Returns None for `watch`, which has already streamed its output.
+    """
+    # No bot machine may reach a Mac bot's sessions, whatever key it holds.
+    mac_bot.refuse_relay()
+    if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
+        raise StoreError("The Herdr relay requires its dedicated SSH command.")
+    size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT
+    request, size = read_relay_request(size_limit)
+    if peer is not None:
+        return serve_peer_request(peer, request, size=size)
+    action = request.get("action")
+    if action not in PEER_RELAY_ACTIONS:
+        raise StoreError(f"This Herdr peer's relay supports only: {', '.join(PEER_RELAY_ACTIONS)}.")
+    if action == "watch":
+        sys.stdout.flush()
+        serve_watch(LineChannel(sys.stdin.fileno(), sys.stdout.fileno()))
+        return None
+    if action == "answer":
+        return {"answer": store_answer(request.get("id"), request.get("result"))}
+    if action == "desk":
+        # The receiver asks whether a lead topic's desk still exists. Only
+        # the folder's DESK.md is looked at; nothing else is read or returned.
+        desk = desk_path(request.get("desk"))
+        if desk is None:
+            raise StoreError("Name a desk as an absolute folder.")
+        return {"exists": (Path(desk) / "DESK.md").is_file()}
+    terminal = inspect_terminal(request["address"])
+    if action == "inspect":
+        return {
+            "address": terminal.address,
+            "target_id": terminal.target_id,
+            "cwd": str(terminal.cwd),
+            "status": terminal.status,
+            "space": terminal.space,
+            "desk": terminal.desk,
+            "role": terminal.role,
+            "name": terminal.name,
+            "created_ms": terminal.created_ms,
+        }
+    if terminal.target_id != request.get("target_id"):
+        raise StoreError(STALE_LINK)
+    result = deliver_prompt(terminal, request["prompt"])
+    return {"delivery": "sent", "started": result.get("started"), "status": result.get("status")}
+
+
+# Peer actions that name no terminal, by action name: handler(peer, request).
+# owner-alert (registered below serve_owner_alert) is one, so an alert from a
+# pull peer reaches it through `watch` exactly as a pushed one does.
+PEER_REQUEST_HANDLERS: dict = {}
+
+
+def serve_peer_request(peer: str, request: dict, *, size: int = 0) -> dict:
+    """A request from `peer`, pushed over its relay key or pulled by `watch`.
+
+    The peer's name comes from the receiver's side (the forced command's
+    --peer, or the configured peer the hub is watching), never from the request.
+    """
+    action = request.get("action")
+    if action in PEER_REQUEST_HANDLERS:
+        return PEER_REQUEST_HANDLERS[action](peer, request)
+    address = request["address"]
+    size = size or len(json.dumps(request))
+    if action != "photo" and size > RELAY_TEXT_LIMIT:
         raise StoreError("The Herdr relay request exceeds the size limit.")
-    if peer is None:
-        terminal = inspect_terminal(address)
-        if action == "inspect":
-            return {
-                "address": terminal.address,
-                "target_id": terminal.target_id,
-                "cwd": str(terminal.cwd),
-                "status": terminal.status,
-            }
-        if action != "deliver" or terminal.target_id != request.get("target_id"):
-            raise StoreError(STALE_LINK)
-        result = deliver_prompt(terminal, request["prompt"])
-        return {"delivery": "sent", "started": result.get("started"), "status": result.get("status")}
     peer_config = relay_configuration().get("peers", {}).get(peer, {})
     outbound_only = peer_config.get("outbound_only") is True
     if outbound_only:
-        terminal = outbound_terminal(peer, request, peer_config.get("group"))
+        terminal = outbound_terminal(peer, request, peer_config.get("group"), peer_config.get("groups"))
     else:
-        terminal = peer_terminal(peer, address)
+        try:
+            terminal = peer_terminal(peer, address)
+        except StoreError as exc:
+            if action != "unlink" or str(exc) != STALE_LINK:
+                raise
+            # The session already ended: the receiver's own check closes its topic.
+            with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+                pruned = prune_topics(store, address=f"{peer}/{address}")
+            return {"unlink": "closed" if pruned["revoked"] else "not linked", "revoked": pruned["revoked"]}
         if terminal.target_id != f"{peer}/{request['target_id']}":
             raise StoreError(STALE_LINK)
-        if action == "link" and not request.get("group"):
+        # The space and desk came from the receiver's own inspect. Without a
+        # `desk_groups` entry or a `spaces` map that applies, or from an older
+        # peer, the peer's group stands in for --group.
+        if action == "link" and not request.get("group") and not routes_by_map(terminal):
             request["group"] = peer_config.get("group")
     with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
-        return handle_action(store, terminal, request, outbound_only=outbound_only)
+        return handle_action(
+            store, terminal, request, outbound_only=outbound_only,
+            default_group=peer_config.get("group"),
+        )
+
+
+def serve_owner_alert(peer: str | None, request: dict) -> dict:
+    """A peer's unattended job alerts the owner: one plain message, owner's private chat only."""
+    if peer is None:
+        raise StoreError("Owner alerts are sent from a peer to the receiver, not the other way.")
+    if peer not in relay_configuration().get("peers", {}):
+        raise StoreError("This Herdr relay peer is not configured on the receiver.")
+    with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+        return owner_alert.queue_owner_alert(store, bridge.load_config(), peer, request)
+
+
+def send_owner_alert(request: dict) -> dict:
+    """Deliver through the relay hub (pushed, or spooled for a pull hub), or queue locally on the receiver."""
+    if hub_configured():
+        return hub_call(request, timeout=40)
+    try:
+        config = bridge.load_config()
+    except bridge.BridgeError:
+        raise owner_alert.NotConfigured(
+            "Telegram is not configured here: no receiver pairing and no relay hub in herdr-relay.json."
+        ) from None
+    with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
+        return owner_alert.queue_owner_alert(store, config, owner_alert.local_source(), request)
+
+
+# Pushed over a peer's relay key or pulled by `watch`, an alert is served the same way.
+PEER_REQUEST_HANDLERS["owner-alert"] = serve_owner_alert
 
 
 def dispatch_installed_script(script: Path, command: str) -> None:
@@ -1084,49 +2157,158 @@ def dispatch_installed_script(script: Path, command: str) -> None:
         os.execv(sys.executable, [sys.executable, str(runner), command, *sys.argv[1:]])
 
 
+NOT_CONFIGURED = "Telegram is not configured on this host; nothing to do"
+EXPLICIT_REFUSAL = (
+    "--terminal names another session only for the lead-topic actions "
+    "`link --lead --terminal tN` and `handover --from tOld --to tNew`."
+)
+
+
+def telegram_configured() -> bool:
+    """A hub to relay to (pushed or pulled), or this host's own Telegram Control store."""
+    return hub_configured() or (bridge.CONFIG_DIR / "controller.sqlite3").is_file()
+
+
+def lead_action(args: argparse.Namespace) -> bool:
+    return args.command == "handover" or (args.command == "link" and args.lead)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    # Every agent command accepts --terminal so the refusal names the one
+    # place it is allowed; main() refuses it for anything but a lead action.
+    explicit = argparse.ArgumentParser(add_help=False)
+    explicit.add_argument("--terminal", metavar="tN", help=argparse.SUPPRESS)
     link = commands.add_parser("link", help="Create or reopen this Herdr agent's Telegram topic.")
-    link.add_argument("--name", required=True)
+    link.add_argument("--name", help="Topic name. Optional for a desk lead, whose topic is named after it.")
     link.add_argument("--group")
-    reply = commands.add_parser("reply", help="Post the response for one linked Telegram turn.")
+    link.add_argument("--lead", action="store_true",
+                      help="Require the desk's lead topic (automatic in a terminal labelled role=lead).")
+    link.add_argument("--terminal", metavar="tN",
+                      help="With --lead: link the lead topic of this local terminal, not the caller's own.")
+    handover = commands.add_parser(
+        "handover", help="As a desk's new lead, take over the lead topic of the previous lead's terminal.")
+    handover.add_argument("--from", dest="previous", required=True, metavar="tN")
+    handover.add_argument("--to", dest="terminal", metavar="tN",
+                          help="The new lead's local terminal, when not run from that agent.")
+    reply = commands.add_parser("reply", parents=[explicit], help="Post the response for one linked Telegram turn.")
     reply.add_argument("ticket")
-    voice = commands.add_parser("voice", help="Send a voice note to this Herdr agent's linked topic.")
+    voice = commands.add_parser("voice", parents=[explicit], help="Send a voice note to this Herdr agent's linked topic.")
     voice.add_argument("--key", required=True)
-    text = commands.add_parser("text", help="Send a text message (on stdin) to this Herdr agent's linked topic.")
+    text = commands.add_parser("text", parents=[explicit], help="Send a text message (on stdin) to this Herdr agent's linked topic.")
     text.add_argument("--key", required=True)
-    ask = commands.add_parser("ask", help="Ask the owner a button question (on stdin); the answer returns to this pane.")
+    ask = commands.add_parser("ask", parents=[explicit], help="Ask the owner a button question (on stdin); the answer returns to this pane.")
     ask.add_argument("--key", required=True)
     ask.add_argument("--option", action="append", required=True, dest="options", metavar="LABEL")
-    photo = commands.add_parser("photo", help="Send a PNG or JPEG to this Herdr agent's linked topic.")
+    photo = commands.add_parser("photo", parents=[explicit], help="Send a PNG or JPEG to this Herdr agent's linked topic.")
     add_photo_arguments(photo)
-    teardown = commands.add_parser("teardown", help="Preview or confirm removal of this agent's linked Telegram topic.")
+    teardown = commands.add_parser("teardown", parents=[explicit], help="Preview or confirm removal of this agent's linked Telegram topic.")
     teardown.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
-    end = commands.add_parser("end-session", help="Preview or confirm ending this linked session and deleting its topic.")
+    end = commands.add_parser("end-session", parents=[explicit], help="Preview or confirm ending this linked session and deleting its topic.")
     end.add_argument("--confirm", type=int, metavar="CONFIRMATION_ID")
+    commands.add_parser("unlink", parents=[explicit], help="Close this agent's linked Telegram topic (history kept).")
+    prune = commands.add_parser("prune", help="On the receiver: close the topics of ended Herdr sessions.")
+    prune.add_argument("--address", metavar="MACHINE/tN", help="Check only this terminal's bindings.")
+    prune.add_argument("--dry-run", action="store_true", help="Report what would close; change nothing.")
+    prune.add_argument("--outbound-idle-days", type=float, default=OUTBOUND_IDLE_DAYS,
+                       help="Close outbound-only topics after this many days without a post.")
+    retire = commands.add_parser(
+        "retire-topics",
+        help="Hub cutover only, on the old receiver: record every topic's icon, then delete every topic.")
+    retire.add_argument("--icons", type=Path, help="Icon record to write (dry run) or require (default: topic-icons.json in the config folder).")
+    retire.add_argument("--machine", help="This receiver's machine name, for its own terminals (default: hostname).")
+    retire_mode = retire.add_mutually_exclusive_group(required=True)
+    retire_mode.add_argument("--dry-run", action="store_true", help="Write the icon record and list every topic; delete nothing.")
+    retire_mode.add_argument("--delete", action="store_true", help="Delete every topic listed by the dry run.")
+    commands.add_parser(
+        "check-groups",
+        help="On the receiver: check the desk_groups and spaces maps against the bound groups; change nothing.")
+    alert = commands.add_parser(
+        "alert-owner",
+        help="From an unattended job: message only the owner when a watched state changes.",
+    )
+    owner_alert.add_arguments(alert)
     relay = commands.add_parser("relay", help="Process a request via a dedicated SSH relay key.")
     relay.add_argument("--peer")
     args = parser.parse_args()
+    if args.command == "alert-owner":
+        return owner_alert.run(args, send_owner_alert)
     try:
         if args.command == "relay":
-            print(json.dumps(serve_relay(args.peer)))
+            result = serve_relay(args.peer)
+            if result is not None:  # `watch` has already streamed its output
+                print(json.dumps(result))
             return 0
-        terminal = inspect_terminal(current_terminal_address(), from_agent=True)
-        request = {key: value for key, value in vars(args).items() if key != "command"}
+        if args.command == "prune":
+            print(json.dumps(run_prune(args)))
+            return 0
+        if args.command == "retire-topics":
+            print(json.dumps(run_retire_topics(args), ensure_ascii=False))
+            return 0
+        if args.command == "check-groups":
+            report = run_check_groups()
+            print(json.dumps(report, ensure_ascii=False))
+            return 1 if report["problems"] else 0
+        if args.terminal is not None and not lead_action(args):
+            raise StoreError(EXPLICIT_REFUSAL)
+        if lead_action(args) and not telegram_configured():
+            # desk renew calls these on every host; without Telegram there is nothing to move.
+            print(NOT_CONFIGURED)
+            return 0
+        if args.terminal is not None:
+            # A desk lead topic only: the caller need not be the agent, but the
+            # terminal runs as this user, and the receiver still inspects both
+            # terminals and checks their desk labels.
+            if not ADDRESS.fullmatch(args.terminal):
+                raise StoreError("Name the terminal as tN.")
+            terminal = inspect_terminal(args.terminal, same_user=True)
+        else:
+            terminal = inspect_terminal(current_terminal_address(), from_agent=True)
+        request = {key: value for key, value in vars(args).items() if key not in {"command", "terminal"}}
         request["action"] = args.command
+        if args.command == "link":
+            if args.lead and not is_lead(terminal):
+                raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+            if not args.name and not is_lead(terminal):
+                raise StoreError("Pass --name for the topic.")
+            # An older hub requires a name and links an ordinary topic.
+            request["name"] = args.name or lead_topic_name(terminal)
+        elif args.command == "handover" and not is_lead(terminal):
+            raise StoreError("Only a desk lead session can take over a lead topic.")
         if args.command in {"reply", "voice", "text", "ask"}:
             request["text"] = sys.stdin.read(TEXT_LIMIT + 1).strip()
         elif args.command == "photo":
             request = photo_request(args.file, args.caption, args.key)
-        hub = relay_configuration().get("hub")
-        if hub:
+        if hub_configured():
             request.update(address=terminal.address, target_id=terminal.target_id)
-            result = relay_call(hub, request, timeout=220)
+            if terminal.space:
+                # Older hubs ignore it; a two-way hub reads the space itself.
+                request["space"] = terminal.space
+            try:
+                result = hub_call(request, timeout=220)
+            except StoreError as exc:
+                if args.command == "unlink" and str(exc).startswith(OLD_HUB_REFUSALS):
+                    raise StoreError(
+                        "The Telegram hub runs an older Telegram Control without unlink. "
+                        "The topic stays open until the hub is updated and prunes it."
+                    ) from None
+                if args.command == "handover" and str(exc).startswith(OLD_HUB_REFUSALS):
+                    raise StoreError(
+                        "The Telegram hub runs an older Telegram Control without lead topics. "
+                        "Nothing was moved."
+                    ) from None
+                raise
         else:
             with DurableStore(bridge.CONFIG_DIR / "controller.sqlite3") as store:
                 result = handle_action(store, terminal, request)
-        if args.command == "end-session" and args.confirm is not None:
+        if result.get("queued"):
+            # A pull peer whose hub has not answered within PULL_WAIT: the
+            # request stays spooled and the hub runs it on its next watch.
+            result["note"] = "The Telegram hub has not answered yet; the request is queued for it."
+        elif args.command == "link" and is_lead(terminal) and not result.get("lead"):
+            result["note"] = "The Telegram hub has no lead topics yet: this is an ordinary topic."
+        if args.command == "end-session" and args.confirm is not None and not result.get("queued"):
             result = finish_session_teardown(terminal, result)
         print(json.dumps(result))
         return 0
@@ -1136,6 +2318,95 @@ def main() -> int:
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+def run_prune(args: argparse.Namespace) -> dict:
+    if hub_configured():
+        raise StoreError("Run prune on the Telegram receiver; this host relays to a hub.")
+    database = bridge.CONFIG_DIR / "controller.sqlite3"
+    if not database.is_file():
+        raise StoreError("This host has no Telegram Control store; run prune on the receiver.")
+    with DurableStore(database) as store:
+        return prune_topics(
+            store, address=args.address, dry_run=args.dry_run,
+            outbound_idle_days=args.outbound_idle_days,
+        )
+
+
+def run_retire_topics(args: argparse.Namespace) -> dict:
+    if hub_configured():
+        raise StoreError("Run retire-topics on the Telegram receiver; this host relays to a hub.")
+    database = bridge.CONFIG_DIR / "controller.sqlite3"
+    if not database.is_file():
+        raise StoreError("This host has no Telegram Control store; run retire-topics on the receiver.")
+    with DurableStore(database) as store:
+        return retire_topics(
+            store, args.icons or topic_icons.icons_path(), dry_run=args.dry_run, machine=args.machine,
+        )
+
+
+def bound_groups(store: DurableStore) -> list[tuple[int, str]]:
+    return [
+        (int(row["chat_id"]), row["display_name"])
+        for row in store.connection.execute(
+            """
+            SELECT w.chat_id, w.display_name FROM forum_workspaces AS w
+            JOIN surface_bindings AS root ON root.binding_id = w.forum_binding_id
+            WHERE w.state = 'active' AND root.state = 'active'
+                AND root.chat_id = w.chat_id AND root.message_thread_id = 0
+                AND root.target_type = 'controller' AND root.target_id = 'control'
+            ORDER BY w.display_name, w.chat_id
+            """
+        ).fetchall()
+    ]
+
+
+def check_groups(store: DurableStore) -> dict:
+    """Each desk_groups and spaces entry with the bound group it resolves to, and every problem.
+
+    An entry whose group is not bound (or names several) is a problem: links
+    for it fall back to the next rule in select_group until the group is bound.
+    """
+    bound = bound_groups(store)
+    entries, problems = desk_group_map()
+    problems = list(problems)
+
+    def resolve(where: str, group: str | int) -> dict:
+        matches = [
+            (chat_id, name) for chat_id, name in bound
+            if (chat_id == group if isinstance(group, int) else name.casefold() == group.casefold())
+        ]
+        if len(matches) != 1:
+            problems.append(
+                f"{where} -> {group!r}: " + ("no bound group" if not matches else "several bound groups")
+                + "; links fall back to the next rule."
+            )
+            return {"group": group, "bound": False}
+        return {"group": matches[0][1], "chat_id": matches[0][0], "bound": True}
+
+    desks = {key: resolve(f"desk_groups {key}", group) for key, group in entries.items()}
+    spaces = {}
+    raw_spaces = space_groups()
+    if raw_spaces is not None:
+        for space, group in raw_spaces.items():
+            if isinstance(group, str) and group.strip():
+                spaces[space] = resolve(f"spaces {space}", group)
+            else:
+                problems.append(f"spaces value for {space!r} is not a group name; ignored.")
+    return {
+        "desk_groups": desks, "spaces": spaces,
+        "bound_groups": [name for _, name in bound], "problems": problems,
+    }
+
+
+def run_check_groups() -> dict:
+    if hub_configured():
+        raise StoreError("Run check-groups on the Telegram receiver; this host relays to a hub.")
+    database = bridge.CONFIG_DIR / "controller.sqlite3"
+    if not database.is_file():
+        raise StoreError("This host has no Telegram Control store; run check-groups on the receiver.")
+    with DurableStore(database) as store:
+        return check_groups(store)
 
 
 def add_photo_arguments(parser: argparse.ArgumentParser) -> None:

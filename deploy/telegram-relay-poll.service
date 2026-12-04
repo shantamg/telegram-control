@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram Control pull relay (hub watches peers that cannot reach it)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/telegram-control/app
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/usr/bin/test -s %h/.config/telegram-bridge/herdr-relay.json
+ExecStart=/usr/bin/python3 %h/.local/share/telegram-control/app/relay_poll.py
+# relay_poll exits every few hours on purpose; this starts the current release.
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

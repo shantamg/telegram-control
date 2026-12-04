@@ -22,6 +22,8 @@ discovery and delegation.
 
 The guided installer is for a local Mac. For a server-hosted
 Herdr handoff, see [Linux Herdr setup](docs/getting-started/linux-herdr.md).
+For replies, voice notes and buttons into Mac Herdr sessions, the Mac runs
+its own bot: see [Mac bot](docs/guides/mac-bot.md).
 
 ## What you need
 
@@ -153,8 +155,25 @@ the bot or delete the group in Telegram after cleanup finishes.
   agent to **end this session and delete its Telegram topic**. It previews
   the topic with `herdr-telegram end-session` and confirms deletion before
   ending the terminal. Closing a client window leaves the topic in place.
+  `herdr-telegram unlink` closes the session's own topic and keeps its
+  history; on the receiver, `herdr-telegram prune` closes the topics of
+  sessions that have ended. A desk lead (a terminal `desk` labels
+  `role=lead`) gets one durable topic for its desk: the desk's next lead
+  session takes it over on `link` or `herdr-telegram handover --from tN`,
+  `unlink` keeps it, and `prune` closes it only when the desk is gone.
+  The receiver's `herdr-relay.json` chooses each topic's group by desk
+  (`desk_groups`), then Herdr space (`spaces`); `herdr-telegram check-groups`
+  checks both maps against the bound groups (see
+  [linux-herdr](docs/getting-started/linux-herdr.md)).
+  A Herdr host that cannot reach the receiver can still be a peer: it spools
+  its requests and the receiver collects them (`"hub_mode": "pull"`, see
+  [linux-herdr](docs/getting-started/linux-herdr.md)).
   Typed messages in two-way topics receive a queued receipt that updates on
   delivery and becomes the answer. Use `/status` for the terminal address.
+- An unattended job (a systemd timer, cron) can alert only the owner, in the
+  bot's private chat, when a check goes down, stays down, or recovers:
+  `herdr-telegram alert-owner --key KEY --state down|up`. See
+  [owner alerts](docs/guides/owner-alerts.md).
 - Optional detached workers use tmux for work that must outlive one turn. The
   parent starts and briefs a worker, then finishes instead of polling its tmux
   pane. After a reboot, Telegram Control resumes the exact provider session and
@@ -237,6 +256,8 @@ policy. In particular:
 - [Telegram group and topic setup](docs/getting-started/telegram-group.md)
 - [Providers and optional capabilities](docs/guides/providers-and-capabilities.md)
 - [Customization](docs/guides/customization.md)
+- [Host time zone](docs/guides/host-timezone.md)
+- [Owner alerts from unattended jobs](docs/guides/owner-alerts.md)
 - [Security model](docs/reference/security.md)
 - [Telegram message style](docs/TELEGRAM_MESSAGE_STYLE.md)
 - [GitHub maintainer setup](docs/contributing/maintainer-setup.md)
@@ -249,6 +270,7 @@ policy. In particular:
 | Area | Main files |
 | --- | --- |
 | Pairing and Telegram transport | `SETUP.command`, `telegram_bridge.py` |
+| Mac bot: a Mac-only receiver for Mac Herdr sessions ([guide](docs/guides/mac-bot.md)) | `mac_bot.py`, `deploy/local.telegram-control-mac-bot.plist` |
 | CLI, supervisor, and durable workers | `telegram_control.py` |
 | Per-update commands and confirmations | `on_message.py` |
 | SQLite schema, queues, routes, and lifecycle | `durable_store.py` |
@@ -257,6 +279,7 @@ policy. In particular:
 | Help, formatting, inventory, and voice UI | `telegram_help.py`, `telegram_formatting.py`, `workspace_catalog.py`, `voice_settings.py`, `voice_responses.py` |
 | Optional Control router | `router_contract.py`, `router_eval.py`, `discovery.py` |
 | Agent-scoped Telegram capabilities | `agent_telegram.py`, `skills/` |
+| Herdr topics across hosts: links, posts, relay, pull relay, topic icons | `herdr_telegram.py`, `relay_poll.py`, `topic_icons.py` (`deploy/telegram-relay-poll.service`), [hub cutover runbook](docs/guides/hub-cutover.md) |
 | Per-host admission gate for heavy agent work (`gate`) | `deploy/resource-gate.py`, installed by `deploy/herdr-host.py install` |
 | Default Telegram group artwork | `assets/telegram-control-group-icon.png` |
 | Tests and exact mechanism history | `tests/`, `docs/IMPLEMENTATION_NOTES.md` |
