@@ -63,6 +63,58 @@ Put `{"hub":"receiver-ssh-alias"}` in the peer's
 The group is a default for links from that peer. Use an exact group name when
 the peer serves multiple projects.
 
+### A peer that cannot reach the receiver (pull)
+
+When the receiver accepts no inbound connections, turn the peer-to-receiver
+call around. The peer's `herdr-relay.json` is just `{"hub_mode": "pull"}`.
+Every request its sessions make (link, text, voice, photo, reply, unlink,
+handover, teardown) is written to `~/.config/telegram-bridge/relay-spool/` as
+one JSON file per request id, and the command waits up to 30 seconds for the
+receiver's answer. If none comes, it prints `{"queued": true, "request_id":
+…}` and exits 0: the request stays spooled for the receiver's next
+connection, so a Telegram or receiver outage never blocks an agent. An
+unanswered request is dropped after a day.
+
+On the receiver, mark the peer `"pull": true` and run the poller as its own
+user service, separate from the controller:
+
+```json
+{
+  "peers": {
+    "peer-name": {
+      "ssh": "peer-ssh-alias",
+      "script": "/absolute/peer/path/herdr_telegram.py",
+      "group": "Lovely",
+      "pull": true
+    }
+  }
+}
+```
+
+```sh
+cp ~/.local/share/telegram-control/app/deploy/telegram-relay-poll.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now telegram-relay-poll.service
+```
+
+The poller holds one SSH session per `pull` peer on the existing
+receiver-to-peer alias, whose key the peer already restricts to the relay's
+forced command; no new key or reach is added. It sends the relay action
+`watch`: the peer streams its spooled requests and accepts only `answer`
+lines back. The receiver runs each request exactly as if the peer had pushed
+it (checking the live terminal through `inspect` first) and records the
+answer under `controller_state` key `herdr-pull:<peer>:<id>` for a week, so a
+request streamed again after a dropped connection is answered from the
+record, not run twice. `inspect` and `deliver` (the receiver typing a
+Telegram reply into the peer's session) are unchanged. The peer side relay
+accepts only `inspect`, `deliver`, `desk`, `watch` and `answer`.
+
+After editing the receiver's peers, run `systemctl --user restart
+telegram-relay-poll.service`; this restarts only the poller, never the
+controller. The poller also exits every six hours so the unit restarts it on
+the current release. A peer still on code without `watch` is logged and
+retried every ten minutes.
+
 ### Route each Herdr space to its own group
 
 The receiver's `herdr-relay.json` may also map Herdr spaces to groups, so a

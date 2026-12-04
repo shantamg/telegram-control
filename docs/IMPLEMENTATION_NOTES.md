@@ -3093,6 +3093,141 @@ CLI defaults the lead's name, adds the older-hub note, and refuses `--lead`,
 a missing `--name` and `handover` outside a lead. Nothing was run against a
 real receiver.
 
+## Pull relay: a hub no peer can reach (hq-bot)
+
+The hub moves to hq-bot, which accepts no inbound connections (PLAN.md
+defect 2, PRs 10 and 11, built together on `tooling/telegram-hub-pull`). The
+peer-to-hub push is turned around; the hub-to-peer `inspect` and `deliver`
+are unchanged.
+
+**Peer side (`herdr_telegram.py`).** Every peer-to-hub request now goes
+through `hub_call()`. With `{"hub_mode": "pull"}` in `herdr-relay.json`,
+`pull_call()` writes the request to `CONFIG_DIR/relay-spool/<id>.json`
+(mode 0600, written to a temp name and renamed in; the 32-hex id starts with
+the time so names sort in request order) and polls for `<id>.answer` for
+`PULL_WAIT` (30 s). An answer with `error` raises the same `StoreError` a
+push would; no answer returns `{"queued": true, "request_id": …}`, and the
+CLI adds a note and exits 0 (and skips `end-session`'s local kill, which
+needs `deletion: sent`). `sweep_spool()` drops answers nobody collected after
+an hour and unanswered requests after a day. Without `hub_mode`, `hub_call`
+is the old `relay_call(hub, …)`. `telegram_configured()` and `run_prune`
+treat a pull peer like a push peer (`hub_configured()`).
+
+**The peer's forced command.** `serve_relay(None)` now serves only
+`PEER_RELAY_ACTIONS` = `inspect`, `deliver`, `desk`, `watch`, `answer` and
+refuses anything else before inspecting a terminal (before, an unknown action
+inspected the address and failed as `STALE_LINK`). `read_relay_request` reads
+the first line and, if it is `watch`, returns without waiting for EOF; every
+other request is still read to EOF, so a pushed request with embedded
+newlines is unaffected. `watch` (`serve_watch` over `LineChannel`, raw
+descriptors and `select`, newline-delimited JSON) sends `{"watch": "ready",
+"protocol": 1}`, then each unanswered spooled request once per session as
+`{"request", "id", "created"}`, a `ping` after 20 s of quiet, and ends after
+15 minutes (so the next session runs the current release) or at EOF. It
+accepts only `{"action": "answer", "id", "result"}` lines; anything else gets
+an error line and is ignored. `store_answer` writes the answer with
+`os.link` from a temp file, so a second answer for the same id (or for an
+unknown or collected id) is `ignored`, then removes the request file. The
+protocol relies on the hub sending nothing after `watch` until `ready`
+arrives: the first line is read through Python's buffered stdin and the rest
+through the raw descriptor.
+
+**Hub side (`relay_poll.py`, `deploy/telegram-relay-poll.service`).** One
+thread per peer marked `"pull": true` (two-way only; outbound-only peers are
+skipped) holds `ssh … <alias> telegram-control` with `ServerAliveInterval`
+and sends `watch`. Each request runs through
+`herdr_telegram.serve_peer_request(peer, request)`, the body of the old
+peer-key branch of `serve_relay`, split out: the peer's name comes from the
+hub's config, never the request, and two-way requests still inspect the live
+terminal through the relay first. The result (or `{"error": …}` for a
+`StoreError`, OS, SSH or malformed request) is recorded under
+`controller_state` `herdr-pull:<peer>:<id>` before it is sent back, so a
+request streamed again after a dropped session is answered from the record
+and runs once; rows older than 7 days are deleted at start. A peer that
+answers `watch` with nothing in 20 s gets its stdin closed; an older relay
+then fails on the missing `address`, and the poller logs it and retries in 10
+minutes. Other failures back off 2, 5, 15, 30, 60 s; silence over 60 s ends
+a session. The process exits after 6 hours (`Restart=always` starts the
+current release) and idles, rather than exiting, when no peer is marked pull.
+It is a separate user unit, outside the controller's supervisor: installing
+or restarting it never restarts the controller. No schema change, no card
+kind, and nothing the running daemons read.
+
+Delivery is at least once between "ran" and "recorded": a hub crash after
+`handle_action` and before the `controller_state` write runs the request
+again on the next session. The keyed actions (`text`, `voice`, `photo`
+with their keys; `link` reusing the active binding) are idempotent; a
+`reply` would be queued again.
+
+**alert-owner (merged from tooling/owner-alert, #50).** `serve_owner_alert`
+is registered as `PEER_REQUEST_HANDLERS["owner-alert"]`, so a pushed alert
+and one pulled by `watch` are served by the same code with the peer name the
+hub supplies. `send_owner_alert` calls `hub_call(request, timeout=40)`
+whenever `hub_configured()`: a pull peer spools the alert and, if the hub
+has not answered in 30 s, `alert()` records it as sent with the outcome
+`queued for the hub`; its event id makes the receiver's
+`owner-alert:<source>:<key>:<event>` operation deliver it once. The peer's
+forced command now refuses an `owner-alert` sent into it with the generic
+"supports only …" (the #50 test asserting its own wording was updated).
+
+**Hub cutover: delete every topic, keep the icons** (owner, 2026-12-04:
+fresh start, option B). `herdr-telegram retire-topics --dry-run` (in
+`topic_icons.py` and `retire_topics`) lists every topic the receiver knows
+in its active bound groups: every `surface_bindings` thread above 1 in any
+state, plus threads seen only in `telegram_updates` (topics made by hand),
+minus those whose `deleteForumTopic` the outbox already sent. The Bot API
+cannot read a topic's icon, so the icon comes from the receiver's stored
+updates: `forum_topic_created` (on the service message, or as
+`reply_to_message` of ordinary messages in the topic) gives name,
+`icon_color` and `icon_custom_emoji_id`; the latest `forum_topic_edited`
+wins for the emoji (`""` = removed) and name. A topic with no such message
+is `icon_known: false`. Each entry also has `kind` (`lead` from the
+`herdr-lead:*` rows, `herdr`, or `other`), `machine` (the peer, or
+`--machine`/the hostname for the receiver's own terminals), `desk`, and
+`space` (inverse of the receiver's `spaces` map). The dry run writes this to
+`topic-icons.json` (0600) and queues nothing. `--delete` refuses without
+that record or if a topic appeared since, then in one transaction revokes
+every active binding on those threads and queues `deleteForumTopic` as
+`retire-topic:<chat>:<thread>` (plain outbox calls the running sender
+already handles; a missing topic converges). It is its own command: no
+install or other command runs it. Group photos are not touched.
+
+On the new hub, `link_topic` passes `topic_icons.icon_for(group, name,
+machine, desk)` to `createForumTopic`: a lead topic takes the recorded lead
+icon of the same desk (same machine first, else the only one), any topic the
+recorded icon of the same name in the same group. If Telegram rejects the
+icon (a bot may only use the forum-topic icon stickers; `icon_color` is one
+of six values), the topic is created without it. This replaces the earlier
+`prune --all` (close), which is gone.
+
+Runbook: [docs/guides/hub-cutover.md](guides/hub-cutover.md).
+
+Verified with unit tests (`tests/test_relay_pull.py`, 23;
+`tests/test_topic_icons.py`, 10): no hub returns `queued` within the wait, exit 0, the
+request kept; an answer reaches the waiting caller and is cleaned up; an
+error answer raises; a duplicate, unknown, collected or malformed answer is
+ignored or refused; the sweep; push unchanged without `hub_mode`; prune
+refused on a pull peer; the peer refuses `link`, `text`, `reply`,
+`owner-alert`, `prune` and no action without inspecting; a real
+`herdr_telegram.py relay` process streams a request, refuses a `deliver`
+line inside `watch` and stores the answer; `pull_peers` takes only two-way
+peers marked pull with a valid alias; a repeated request runs once per peer;
+errors become error answers; the handler hook; against real peer processes,
+five requests answered in order, a session killed mid-request resumes
+without loss or a second run, a crashed caller's request answered once over
+two sessions, an older peer recognised and backed off; a pull peer's
+`alert-owner` spooled, collected by a real watch session and queued once to
+the owner's chat on the hub, and with no hub reported `queued for the hub`.
+Icons: the latest edit wins and an empty edit clears; lead, Herdr and
+hand-made topics are listed with icons, space and desk, already-deleted and
+unbound-group topics left out, unseen ones `icon_known: false`; the dry run
+writes a 0600 record and queues nothing; `--delete` refuses without the
+record or with a new topic, then revokes and queues one delete per topic;
+refused on a relaying host and absent from `herdr-host.py`; `icon_for`
+matches a lead by desk and a topic by group and name; a link passes the icon
+to `createForumTopic` and retries without it when Telegram rejects it. Nothing was run
+against a real hub, peer or Telegram.
+
 ## Owner alerts from unattended jobs (December 2026)
 
 Every `herdr-telegram` command needed a live Herdr agent, so a systemd timer
@@ -3116,8 +3251,8 @@ message that is limited or fails is not marked notified and is retried on
 the next run. Each message gets an event id stored in the record before
 sending and reused on retries.
 
-**Transport.** With `hub` in `herdr-relay.json`, `send_owner_alert` calls
-`relay_call(hub, …, timeout=40)` with `{"action":"owner-alert","key","event","text"}`.
+**Transport.** With `hub` in `herdr-relay.json` (or `hub_mode: pull`, see
+the pull relay notes), `send_owner_alert` calls `hub_call(…, timeout=40)` with `{"action":"owner-alert","key","event","text"}`.
 Without a hub but with a paired `config.json`, the host is the receiver and
 the message is queued locally under the short hostname. Otherwise it raises
 `NotConfigured`.

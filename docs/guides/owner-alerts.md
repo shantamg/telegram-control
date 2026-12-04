@@ -25,7 +25,9 @@ and sent without Telegram markup.
 
 - **On the receiver** (the host that holds the bot token and pairing), the
   message is queued in the controller's outbox for the paired private chat.
-- **On a peer** whose `herdr-relay.json` names a `hub`, it goes to the
+- **On a peer** whose `herdr-relay.json` names a `hub` (or says
+  `"hub_mode": "pull"`, where the alert is spooled for the hub to collect and
+  reported as `queued for the hub` if it has not answered in 30 s), it goes to the
   receiver through the same restricted SSH relay as `herdr-telegram text`,
   as the `owner-alert` action. The receiver accepts that action from any
   configured peer, two-way or outbound-only. The request may carry only a

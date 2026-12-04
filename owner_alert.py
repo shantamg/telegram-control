@@ -184,7 +184,10 @@ def alert(
         record.pop("pending")
         write_json(path, record)
         write_json(totals, {"sent": [*everything, now]})
-        return f"{key} {state}: {kind} {result.get('alert', 'sent')}"
+        # A pull peer's hub had not answered yet: the request is spooled, and its
+        # event id keeps the hub from delivering it twice.
+        outcome = result.get("alert") or ("queued for the hub" if result.get("queued") else "sent")
+        return f"{key} {state}: {kind} {outcome}"
 
 
 # Receiver side ------------------------------------------------------------

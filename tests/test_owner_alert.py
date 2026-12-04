@@ -203,7 +203,8 @@ class RelayTests(unittest.TestCase):
             self.serve("mmc-bot", dict(self.request, chat_id=-10012345))
         with self.assertRaisesRegex(StoreError, "not configured"):
             self.serve("stranger", self.request)
-        with self.assertRaisesRegex(StoreError, "from a peer to the receiver"):
+        # The hub direction: a peer's forced command serves only its own relay actions.
+        with self.assertRaisesRegex(StoreError, "supports only"):
             self.serve(None, self.request)
         self.assertEqual(self.outbox(), [])
 

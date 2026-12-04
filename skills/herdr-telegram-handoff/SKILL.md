@@ -19,6 +19,12 @@ The command identifies the agent from the terminal environment, checks its proce
 
 Keep working in the current conversation. The Telegram topic routes text and transcribed voice notes back to this pane. A prompt delivered from the topic contains a reply command for that message. For a Telegram prompt, use its reply command once with the actual answer on stdin. An incoming voice note already receives a spoken answer. For typed input requesting audio, append `:voice` to the reply ticket. This completes the turn. Then give the same answer in Herdr. Report any delivery error in Herdr.
 
+On a host whose hub collects requests instead of being called (a pull peer),
+any command may print `{"queued": true, ...}` after about 30 seconds. That
+means the hub has not answered yet and will carry the request out when it
+next connects: report it as queued in one line and carry on. Do not repeat the
+command to retry.
+
 ## A desk lead's topic
 
 A session whose Herdr terminal carries the desk labels `role=lead` and `desk`

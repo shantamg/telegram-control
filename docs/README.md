@@ -6,12 +6,14 @@ Start with the path that matches what you are trying to do.
 
 - [Install on a local Mac](getting-started/local-mac.md)
 - [Set up a Telegram project group](getting-started/telegram-group.md)
+- [Telegram voice and photos for remote Herdr sessions](getting-started/linux-herdr.md)
 
 ## User guides
 
 - [Choose providers and optional capabilities](guides/providers-and-capabilities.md)
 - [Customize prompts, defaults, and status presentation](guides/customization.md)
 - [Set a Linux host's time zone: local for people, UTC for machines](guides/host-timezone.md)
+- [Move the Telegram hub to another host in one cutover](guides/hub-cutover.md)
 - [Alert only the owner from an unattended job](guides/owner-alerts.md)
 
 ## Reference
