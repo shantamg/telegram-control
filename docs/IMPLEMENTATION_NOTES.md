@@ -3072,7 +3072,13 @@ before.
   `peak_bytes`, `oom_kill` and `signal_from` as far as it wrote them. The
   reclaimer first renames the scope file to a name of its own, and only
   the one whose rename succeeds logs it, so several processes reclaiming
-  the same lease (or a dead gate's lease and its wait marker) log it once.
+  the same lease log it once. Only a lease claims the scope file, never a
+  wait marker: a gate removes its marker before it writes its scope file,
+  so a marker is no run. A gate killed between admission and that removal
+  leaves both, and when the marker could also claim, the logged pool was
+  whichever reclaimer renamed first (`wait:heavy` instead of `heavy`): the
+  eight-thread test failed about one run in ten on Python 3.12 and 3.13
+  alike, and on both sides of the gate-run-records merge.
   A dead gate's wrapper and command usually keep running; if they still do
   at reclaim time, the record has the wrapper's start note only, and its
   final numbers land in a new scope file that nothing logs (a later run
@@ -3145,7 +3151,8 @@ Tested in `tests/test_resource_gate.py`. Unit tests cover the record shapes
 stderr, layer tags and when the forwarded copy is dropped or kept, a
 caller gone before a queued re-exec) and a dead gate's lease reclaimed by
 eight threads at once, with a wait marker beside it, logging one
-`gate_lost` record and leaving no scope file. `ForwardTest` runs the Linux
+`gate_lost` record in the lease's pool and leaving no scope file, and a
+lone dead wait marker beside a scope file logging nothing. `ForwardTest` runs the Linux
 forwarding path in-process on macOS too, by
 passing an emulated `sigtimedwait` (built on `sigwait`, so senders are not
 known): a signal is forwarded and named, a failed send is reported and the

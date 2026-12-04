@@ -1567,7 +1567,13 @@ def run_record(lease: dict, result: dict, signal_from: list[dict] = ()) -> dict:
 
 def log_lost_gate(lease: dict) -> None:
     """Log the run of a dead gate (one killed before finish_run) from the scope file its wrapper wrote, then
-    remove the file. Renaming it first claims it, so reclaimers racing on the same lease log it once."""
+    remove the file. Renaming it first claims it, so reclaimers racing on the same lease log it once.
+
+    A wait marker never claims it: a gate removes its marker before it writes its scope file, so a marker is
+    no run. A gate killed after admission can leave both its lease and its marker; were the marker allowed to
+    claim, the run's pool would be whichever reclaimer renamed first (wait:heavy instead of heavy)."""
+    if str(lease.get("pool")).startswith("wait:"):
+        return
     scope = STATE / "scopes" / f"{lease['pid']}.json"
     claimed = scope.with_name(f".{scope.name}.lost-{os.getpid()}")
     try:

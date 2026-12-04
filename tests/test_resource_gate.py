@@ -1661,6 +1661,13 @@ class MemoryTest(unittest.TestCase):
         gate.write_json(self.state / "heavy-1.json", lease)
         self.assertEqual(gate.leases(), [])
         self.assertFalse((self.state / "memory.jsonl").exists())
+        # A wait marker is no run (a gate removes it before writing its scope file), so it never claims one: the
+        # pool logged above must not depend on which reclaimer renames first.
+        gate.write_json(self.state / f"wait-{dead.pid}.json", {**lease, "pool": "wait:heavy"})
+        self.sidecar(pid=dead.pid, signal_from=[sent])
+        self.assertEqual(gate.leases(), [])
+        self.assertFalse((self.state / "memory.jsonl").exists())
+        self.assertTrue((self.state / "scopes" / f"{dead.pid}.json").exists())
 
     def test_a_caller_that_died_while_the_run_was_queued_is_recorded(self):
         bindir = self.root / "bin"
