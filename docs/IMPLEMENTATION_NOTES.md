@@ -2729,3 +2729,69 @@ A waiter touches its marker on every poll. Queue order skips any waiter whose
 marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
+
+## runaway-watch: observe and log only
+
+`deploy/runaway-watch.py` watches memory and disk growth on the Linux bots,
+written after the 2026-12-02 mmc-bot outage, in which a `gate job` Blender
+grew about 1.4 GB/h for seven hours until the host stopped answering. It
+groups processes into units (a gate scope, or the process tree below an
+agent's direct child), attributes each to the agent that started it (gate
+lease, then `HC_TERMINAL_ID`, then agent ancestry), fits each unit's size
+over 60, 10 and 5 minute windows, and classifies it as NOTICE, WARN or
+would-STOP against the host's headroom and memory PSI. Disk free space and
+per-process `write_bytes` rates are watched the same way.
+
+This first stage only observes. Its one output is one JSON object per event
+on stdout, which goes to the journal; there is no message, signal, gate hold
+or file write, and the source has no subprocess. An earlier design that also
+messaged owners through `hc send`, held the gate and could stop a runaway
+was split off after review: messaging through a terminal types into whatever
+owns it, and any child process would inherit the unit's OOM protection and
+priority. Enforcement is kept on its own branch until the logs from real
+hosts show what it would have done.
+
+Logging is capped twice: the same event for the same unit at most once per
+30 minutes, and at most 60 events an hour across the host, with the next
+logged event counting what was dropped by kind. `would-stop` and
+`host-critical` have their own cap of 10 an hour, except that the first of
+each in an hour is always logged, and at most five would-stops are logged
+per tick, by rank. A would-stop held by that hourly cap is named in the same
+tick by a `would-stop-held` line carrying only its unit, pid, rank and of,
+under its own cap of 6 an hour and the same per-unit dedup, so a runaway is
+not left unnamed until the cap frees. Low disk is one host episode, logged
+once per level with the writers from every unit inside. Every line is at
+most 4096 bytes and valid JSON: a longer record keeps its identifying fields
+exact and has its other strings cut, then its lists, before anything is
+dropped. That bounds a normal day at 1848 lines and 7.6 MB. A crash loop is
+bounded by `RestartSec=30`, at most 120 starts an hour each logging at most
+its caps; its likely shape (a `started` and a `host-critical` per start) is
+240 lines an hour. journald's per-unit limit (`LogRateLimitBurst=100` times
+a factor of 1 to 4 from the journal's remaining space) trims that to 100 to
+400 lines an hour and never drops a normal hour's 78.
+
+The journal keeps these lines for weeks, so no argument value, environment
+value or full path is logged. Pattern redaction was tried first and dropped:
+it missed values it had no pattern for (a positional argument, an unknown
+option's value) and some of its patterns were quadratic on dense 4 KB input.
+A command is now a summary built only from fixed lists in the code: the
+program if it is in `PROGRAMS` (else `other`), the next argument if it is
+in `VERBS`, and a count of the rest. An earlier parser that named scripts,
+modules and option names kept finding shapes that named a value, so it was
+replaced by the allowlist. A path is its last component, and a lease's names are logged only when
+shaped like the gate's. Only the first 4 KB of a command line is read. Tree units are sized by summed RSS, with the shared-page caveat in
+each event, because reading PSS from `smaps_rollup` every 30 s is not cheap on
+a thrashing host.
+
+The service is a system unit run as the agents' user, started with
+`python3 -I`, `MemoryHigh=192M`, `MemoryMax=256M` and `LimitCORE=0`; `OOMScoreAdjust` and `Nice`
+stay because it starts no children. How to read the log, install and undo:
+[runaway-watch.md](runaway-watch.md).
+
+Verified with `tests/test_runaway_watch.py` on the Mac under Python 3.12 and
+3.9: fake `/proc` and cgroup trees through the real parsers, the outage
+replay (notice 02:17:30, warn 06:59:40, would-stop 07:00:00, 14 log lines in
+seven hours), the caps, command summaries made only of listed words, linear cost on 4 KB pathological input, the worst-case line length, and an
+allow-list over the module's syntax tree (imports, how `os`, `socket`,
+`signal` and `sys` may be used, read-only opens, the notify socket), with a
+test that each of 25 hostile constructs appended to the source fails it. Not yet run on a bot.
