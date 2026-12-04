@@ -442,13 +442,29 @@ def find_linked_topic(store: DurableStore, terminal: Terminal) -> SurfaceBinding
     return store.resolve_surface_binding_by_id(rows[0]["binding_id"]) if rows else None
 
 
+TOPIC_NAME_LIMIT = 128
+
+
+def outbound_topic_name(name: str, peer: str) -> str:
+    """Name an outbound peer's topic so it shows, before anyone types, that it only receives posts.
+
+    The suffix names the peer (" · mac, posts only"); the base name is cut to keep
+    the whole within Telegram's limit, never the suffix.
+    """
+    suffix = f" · {peer}, posts only" if peer and len(peer) <= 32 else " · posts only"
+    base = name[:TOPIC_NAME_LIMIT - len(suffix)].rstrip()
+    return base + suffix
+
+
 def link_topic(
     store: DurableStore, terminal: Terminal, title: str, group: str | None, *,
     outbound_only: bool = False, default_group: str | None = None,
 ) -> SurfaceBinding:
     name = " ".join(title.split())
-    if not name or len(name) > 128:
+    if not name or len(name) > TOPIC_NAME_LIMIT:
         raise StoreError("Choose a Telegram topic name of 1 to 128 characters.")
+    if outbound_only:
+        name = outbound_topic_name(name, terminal.address.partition("/")[0])
     existing = find_linked_topic(store, terminal)
     if existing is not None:
         return existing

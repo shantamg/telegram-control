@@ -121,6 +121,28 @@ above lets the Mac's Tooling sessions open in "Telegram Control"); otherwise
 the topic opens in `group`. An explicit `--group` must be `group` or on that
 list. These topics receive posts from Herdr. The conversation continues in Herdr itself.
 
+Such a topic is named with a suffix, for example "Plates · mac, posts only",
+using the peer's name from `herdr-relay.json`, so the limit is visible before
+anyone types. The base name is shortened to keep the whole within Telegram's
+128 characters. What an outbound topic cannot do, and why:
+
+- **A reply never reaches the session.** A message, voice note or button
+  answer typed in the topic gets a fixed notice and is dropped. Nothing
+  connects into an outbound host, and having the host pull text from the
+  receiver and type it into a session would be a bot-to-Mac prompt path: a
+  session holding the owner's mail, cloud and keychain access would take
+  instructions from a bot, and the check that a message came from the owner
+  happens on that bot.
+- **Button questions (`ask`) are refused** for the same reason: the answer
+  would come back into the host.
+- **The receiver cannot tell whether the session is alive**, since `inspect`
+  is not offered for outbound peers. The topic closes when the host unlinks it
+  at session end, or by `prune` after its idle days.
+
+Linking, text, voice notes, photos and unlink work, as posts the host sends
+over its own outbound connection. For a conversation on the go, run the work
+in a session on a two-way host instead.
+
 ## Roll out the same commands across the fleet
 
 Install Herdr Core and a Codex CLI that supports `--no-daemon` on each host.

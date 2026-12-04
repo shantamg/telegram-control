@@ -1113,6 +1113,40 @@ class HerdrSpaceGroupTests(unittest.TestCase):
         self.assertEqual(binding.chat_id, self.chat("Scheduler 4"))
         self.assertEqual(api.call_args_list[1].kwargs["chat_id"], self.chat("Scheduler 4"))
 
+    def link_named(self, terminal, title, **kwargs):
+        """Link a topic through link_topic; return the name Telegram was asked to create."""
+        with patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+            handoff.bridge, "api_call", side_effect=[
+                {"type": "supergroup", "is_forum": True}, {"message_thread_id": 7},
+            ],
+        ) as api:
+            binding = handoff.link_topic(self.store, terminal, title, None, default_group="Lovely", **kwargs)
+        name = api.call_args_list[1].kwargs["name"]
+        self.assertEqual(binding.display_name, name)
+        return name, self.store.claim_outbox("sender").params["text"]
+
+    def test_outbound_link_names_the_topic_posts_only(self):
+        mac = handoff.Terminal("mac/t1", "mac/t1:" + "a" * 64, Path("/"), "outbound-only")
+        name, intro = self.link_named(mac, "Plates", outbound_only=True)
+        self.assertEqual(name, "Plates · mac, posts only")
+        self.assertLessEqual(len(name), 128)
+        # The intro still says the topic only receives posts.
+        self.assertIn("receives photos and voice notes", intro)
+
+    def test_outbound_link_truncates_a_long_name_before_the_suffix(self):
+        mac = handoff.Terminal("mac/t1", "mac/t1:" + "a" * 64, Path("/"), "outbound-only")
+        name, _ = self.link_named(mac, "x" * 128, outbound_only=True)
+        self.assertEqual(len(name), 128)
+        self.assertTrue(name.endswith(" · mac, posts only"))
+        self.assertEqual(name, "x" * (128 - len(" · mac, posts only")) + " · mac, posts only")
+        # An absurd peer name never pushes the base name out entirely.
+        self.assertEqual(handoff.outbound_topic_name("Plates", "p" * 200), "Plates · posts only")
+
+    def test_two_way_link_name_is_unchanged(self):
+        name, intro = self.link_named(self.peer(None), "x" * 128)
+        self.assertEqual(name, "x" * 128)
+        self.assertIn("Send a message or a voice note", intro)
+
     def test_unmapped_space_falls_back_to_cwd_then_to_the_peer_default(self):
         self.with_spaces()
         in_project = self.peer("Life", cwd=self.root / "telegram-control" / "sub")
