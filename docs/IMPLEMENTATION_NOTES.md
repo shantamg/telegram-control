@@ -2825,3 +2825,11 @@ Verified with `tests/test_herdr_host.py` (findings in a temp HOME, a clean and
 a missing skill folder, exit 1 still wins over 3, `check` exits 3 while
 `install` exits 0 on the same findings) and a real `check` with `HOME` set to
 a temp folder holding one unrendered and one legacy skill.
+
+## Codex template commands are unquoted shell lines
+
+Herdr does not YAML-parse a template's front matter. Its own reader takes the text after `command: ` as it is, quotes included, and starts it as a shell line (`sh -c`). On hq-bot, `hc templates` showed the installed review command as `"/home/ubuntu/.local/bin/codex --herdr-review"`, with the quotes. `sh -c '"/bin/echo hi"'` exits 127 because the shell looks for one program named `/bin/echo hi`. TIMEZONE.md recorded the same failure when a Claude template was quoted. `codex.md` worked only because its quoted value was a single word.
+
+`deploy/herdr-codex-template.md` now holds `command: {{CODEX_COMMAND}}` without quotes. `herdr-host.py install` fills it with `template_command(argv)`. That function backslash-escapes every character outside `[\w@%+=:,./-]` instead of wrapping words in quotes. The value then never starts with a quote, has no `: ` or ` #`, and reads the same as a YAML plain scalar and as a shell line. A home folder with a space gives `/home/a\ b/.local/bin/codex --herdr-review`. Control characters, including newlines, and empty words raise `ValueError`. The Claude template is still left alone: `wrap_claude_template` only adds a prefix to it, and refuses quoted values and launcher paths that need quoting.
+
+Verified in `tests/test_herdr_host.py`. The tests install into a temporary HOME, once plainly and once under a folder named with a space, `#` and `: `. For each Codex template they check that `shlex.split` of the command gives `[wrapper]`, `[wrapper, "--herdr-review"]` or `[wrapper, "--herdr-writer"]`, and that PyYAML reads the same command value as the raw line. A separate test runs a `template_command` line through `sh -c` and checks the arguments the program receives. Without PyYAML, the test skips only the YAML assertions. hq-bot has PyYAML, but CI does not install it yet, so on CI only the shell checks run. Hosts pick up the fix the next time the Herdr host installer runs. Until then they keep the quoted review and writer templates.
