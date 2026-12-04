@@ -843,6 +843,9 @@ REMOTE_PATH = "/usr/local/bin:/usr/bin:/bin"
 REMOTE_SWEEP_S = 2 * 3600
 REMOTE_MAX_WAIT_S = 3600
 UPLOAD_CHUNK = 6 << 20
+# Tests that ask git about their checkout get a one-commit repo of the shipped tree (its HEAD is not the caller's).
+SNAPSHOT = ('(cd "$1" && git init -q && git add -A && git -c user.name=gate -c user.email=gate@localhost '
+            'commit -q --no-verify -m "gate run --remote snapshot") >/dev/null 2>&1')
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}-[0-9a-f]{8}")
 # Only these /etc entries are visible in the sandbox; /etc also holds service credentials.
 SANDBOX_ETC = ["passwd", "group", "hosts", "resolv.conf", "nsswitch.conf", "localtime", "ssl", "ca-certificates",
@@ -1057,7 +1060,8 @@ def remote_exec(base: Path) -> int:
             gate = HOME / ".local/bin/gate"
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
-                    "timeout", "-k", "10", str(spec["limit_s"]), *sandbox, "/bin/sh", "-c", spec["command"]]
+                    "timeout", "-k", "10", str(spec["limit_s"]), *sandbox,
+                    "/bin/sh", "-c", f"{SNAPSHOT}\nexec /bin/sh -c \"$2\"", "sh", str(work / "tree"), spec["command"]]
             env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
             env.pop(NESTED, None)
             child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
@@ -1076,6 +1080,7 @@ def remote_exec(base: Path) -> int:
 
 
 def remote_start(base: Path, spec: dict) -> int:
+    os.umask(0o077)
     sweep_remote()
     if sandbox_argv(base, base, False) is None:
         print(f"no sandbox (bwrap) on {HOST}", file=sys.stderr)

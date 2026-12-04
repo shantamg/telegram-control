@@ -3546,9 +3546,14 @@ inside a git worktree, ships the working tree to another machine over `hc exec`
 and runs CMD there, in that host's own gate:
 
 - **What is shipped:** every file `git ls-files --cached --others
-  --exclude-standard` lists that exists: HEAD plus uncommitted edits and new
-  files, without ignored files, deletions applied, no `.git`. It goes as a
-  tar.gz in chunks of 6 MB, because `hc exec -i` takes at most 8 MB.
+  --exclude-standard` lists that exists, recursing into checked-out
+  submodules: HEAD plus uncommitted edits and new files, without ignored files,
+  deletions applied. It goes as a tar.gz in chunks of 6 MB, because
+  `hc exec -i` takes at most 8 MB. A submodule that is not checked out locally
+  is not shipped. No `.git` is shipped; before the command, the sandbox turns
+  the tree into a one-commit repo (`gate run --remote snapshot`), so tests that
+  ask git about their checkout work, but its HEAD is not the caller's and
+  uncommitted edits show as committed.
 - **Which repos:** only those whose remote URL names one of `remote_repos`
   (default: workflow-desks, telegram-control, resource-guard, herdr-flow,
   limits-dashboard); anything else exits 1 before contacting a machine.
@@ -3562,7 +3567,7 @@ and runs CMD there, in that host's own gate:
   `resource-gate.py` to `~/.cache/gate-remote/<run id>/gate.py` and drives it
   with `remote-side start|exec|poll|stop|clean`, so the remote code always
   matches the caller, whatever gate version the host has installed. `start`
-  extracts the tree (tarfile's `data` filter), then starts the runner as a
+  extracts the tree (tarfile's `data` filter, umask 077), then starts the runner as a
   transient `systemd-run --user` service in `gate-background.slice` with
   `Nice=10`, `RuntimeMaxSec` (time limit + one hour of queueing) and
   `ExecStopPost=rm -rf <work dir>`.
