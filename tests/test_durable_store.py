@@ -452,6 +452,37 @@ class DurableStoreTests(unittest.TestCase):
                 installed,
             )
 
+    def test_real_skill_sources_install_with_every_placeholder_rendered(self):
+        # Installs the repository's own skills, not stand-ins: a placeholder
+        # the installer does not know, or a skill carrying one that is not
+        # managed here, would reach agents as a literal "{{...}}" command.
+        source_directory = telegram_control.SKILLS_SOURCE_DIR
+        for skill in sorted(source_directory.glob("*/SKILL.md")):
+            if "{{" in skill.read_text(encoding="utf-8"):
+                self.assertIn(
+                    skill.parent.name, telegram_control.MANAGED_SHARED_SKILLS
+                )
+        root = Path(self.temporary_directory.name)
+        shared_directory = root / ".agents" / "skills"
+        telegram_control.install_managed_skills(
+            source_directory, shared_directory, root / ".claude" / "skills"
+        )
+        for name in telegram_control.MANAGED_SHARED_SKILLS:
+            for path in sorted((shared_directory / name).rglob("*")):
+                if path.is_file():
+                    with self.subTest(path=str(path.relative_to(root))):
+                        self.assertNotIn(
+                            "{{", path.read_text(encoding="utf-8")
+                        )
+
+        # The managed-turn command fails in a Herdr session, so the voice
+        # skill must name the Herdr route as well.
+        voice = (
+            shared_directory / "telegram-voice-message" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("agent_telegram.py voice", voice)
+        self.assertIn("herdr-telegram voice", voice)
+
     def test_duplicate_update_has_one_job_and_never_moves_offset_backwards(self):
         self.assertTrue(self.store.ingest_update(message_update(10), now=100))
         self.assertFalse(
