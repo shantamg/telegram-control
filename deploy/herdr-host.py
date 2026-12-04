@@ -248,6 +248,37 @@ def enable_history(home: Path) -> dict:
         raise ValueError("Session history service setup supports macOS and Linux.")
     return check(home)
 
+SKILL_DIRECTORIES = (".agents/skills", ".claude/skills")
+
+
+def skill_findings(home: Path) -> dict:
+    """Report installed skills that are broken or belong to the legacy model.
+
+    Read-only, and never raises: a finding is reported, not enforced.
+    """
+    unrendered, legacy = [], set()
+    for relative in SKILL_DIRECTORIES:
+        folder = home / relative
+        try:
+            entries = sorted(folder.iterdir()) if folder.is_dir() else []
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith("telegram-") and name != "herdr-telegram-handoff":
+                legacy.add(name)
+            skill = entry / "SKILL.md"
+            try:
+                if "{{" in skill.read_text(errors="replace"):
+                    unrendered.append(str(Path("~") / relative / name / "SKILL.md"))
+            except OSError:
+                continue
+    return {
+        "ok": not unrendered and not legacy,
+        "unrendered_skills": unrendered,
+        "legacy_skills": sorted(legacy),
+    }
+
 
 def check(host: Path) -> dict:
     _, deploy, bridge = base_paths(host)
@@ -279,6 +310,7 @@ def check(host: Path) -> dict:
         info["hub"] = relay["hub"]
     if relay.get("peers"):
         info["peers"] = sorted(relay["peers"])
+    info["skills"] = skill_findings(host)
     return info
 
 
@@ -312,7 +344,16 @@ def main() -> int:
     print(json.dumps(result, indent=2))
     if not all(result["tools"].values()):
         return 1
-    return 2 if result.get("matches_remote") is False else 0
+    if result.get("matches_remote") is False:
+        return 2
+    # Skill findings fail only the check itself: install and enable-history
+    # report them but still succeed, so the self-updater is never blocked.
+    if args.command == "check" and not result.get("skills", {}).get("ok", True):
+        print("Skill problems: " + json.dumps(
+            {key: value for key, value in result["skills"].items() if key != "ok" and value}
+        ), file=sys.stderr)
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

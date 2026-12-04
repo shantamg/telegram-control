@@ -161,7 +161,9 @@ python3 ~/.local/share/telegram-control/app/deploy/herdr-host.py check --compare
 ```
 
 Exit code 0 means the revision matches and all tools are present. Exit code 2
-means the installed and published revisions differ.
+means the installed and published revisions differ. Exit code 3 means only
+that an installed skill still holds an unfilled `{{…}}` placeholder or a legacy
+`telegram-*` skill is installed; the `skills` object in the report names them.
 
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming
