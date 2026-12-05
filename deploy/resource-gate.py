@@ -794,6 +794,42 @@ def check_spawn(args: argparse.Namespace) -> int:
     return 0
 
 
+def launch_spawn(args: argparse.Namespace) -> int:
+    """Serialize local capacity checks through the end of terminal startup."""
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", args.name) or args.name.startswith("-"):
+        sys.exit("gate launch-spawn: give a terminal name with letters, numbers, hyphens or underscores")
+    if not Path(args.cwd).is_absolute():
+        sys.exit("gate launch-spawn: give an absolute working directory")
+    if args.task.startswith("-"):
+        sys.exit("gate launch-spawn: the task must not begin with an option")
+    argv = [hc_command(), "run", "--bg", "--json", "--name", args.name, "--cwd", args.cwd,
+            "--label", f"spawned-by={os.environ.get('HC_TERMINAL_ID') or 'cli'}",
+            "--outlive-parent" if args.outlive_parent else "--no-parent", args.agent, args.task]
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "spawn.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"gate: another terminal is starting on {HOST}; retry after it starts.", file=sys.stderr)
+            return REFUSED
+        if OFF.exists():
+            print(f"gate: resource admission is off on {HOST}; restore it before starting a worker.",
+                  file=sys.stderr)
+            return REFUSED
+        cfg = settings()
+        reasons = overloads(snapshot(), cfg, "spawn")
+        if reasons:
+            print(refusal("spawn", reasons, "", cfg), file=sys.stderr)
+            return REFUSED
+        try:
+            code = subprocess.run(argv, timeout=150).returncode
+        except subprocess.TimeoutExpired:
+            print(f"gate: launch timed out on {HOST}; check Herdr for the terminal before retrying.",
+                  file=sys.stderr)
+            return 124
+        return 128 - code if code < 0 else code
+
+
 def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
@@ -861,15 +897,21 @@ def switch(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- remote runs
 
 # `gate run --remote` ships this worktree to another machine and runs the command there,
-# inside that host's gate and a sandbox. The other side is this same file, uploaded per run.
+# inside that host's gate and a sandbox. Both sides need the installed v2 protocol.
 REMOTE_REPOS = ["workflow-desks", "telegram-control", "resource-guard", "herdr-flow", "limits-dashboard"]
-REMOTE_DIR = HOME / ".cache/gate-remote"
+REMOTE_DIR = HOME / ".cache/gate-remote-v2"
 REMOTE_PATH = "/usr/local/bin:/usr/bin:/bin"
 REMOTE_SWEEP_S = 2 * 3600
 REMOTE_MAX_WAIT_S = 3600
 # Every poll touches the run's heartbeat; a runner whose caller has not polled for this long stops and cleans up.
-HEARTBEAT_S = float(os.environ.get("GATE_REMOTE_HEARTBEAT_S", 60))
+HEARTBEAT_S = 60
 UPLOAD_CHUNK = 6 << 20
+REMOTE_TREE_BYTES = 64 << 20
+REMOTE_EXPANDED_BYTES = 256 << 20
+REMOTE_TREE_FILES = 50_000
+REMOTE_MAX_STAGED = 16
+REMOTE_SPEC_BYTES = 16 << 10
+REMOTE_MAX_RUN_S = 4 * 3600
 # Tests that ask git about their checkout get a one-commit repo of the shipped tree (its HEAD is not the caller's).
 SNAPSHOT = ('(cd "$1" && git init -q && git add -A && git -c user.name=gate -c user.email=gate@localhost '
             'commit -q --no-verify -m "gate run --remote snapshot") >/dev/null 2>&1')
@@ -888,58 +930,72 @@ def hc_exec(machine: str, argv: list[str], stdin: bytes | None = None, timeout: 
         return subprocess.CompletedProcess(command, 255, b"", str(exc).encode())
 
 
-def remote_side(machine: str, run_id: str, op: str, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
-    """Run `remote-side OP` of the copy of this file uploaded for RUN_ID."""
-    script = 'run=$1; shift; exec python3 "$HOME/.cache/gate-remote/$run/gate.py" remote-side "$@"'
-    return hc_exec(machine, ["sh", "-c", script, "sh", run_id, op, run_id, *args], timeout=timeout)
+def remote_side(machine: str, run_id: str, op: str, *args: str, data: bytes | None = None,
+                timeout: int = 60) -> subprocess.CompletedProcess:
+    """Invoke the destination's installed gate. Keep the transport shell static."""
+    return hc_exec(machine, ["sh", "-c", 'exec "$HOME/.local/bin/gate" remote-v2 "$@"',
+                             "sh", op, run_id, *args], data, timeout)
 
 
-def machines() -> list[str]:
+def installed_remote_command(op: str, run_id: str, *args: str) -> list[str]:
+    return [str(HOME / ".local/bin/gate"), "remote-v2", op, run_id, *args]
+
+
+def machines() -> list[str] | None:
     try:
-        out = subprocess.run([hc_command(), "machine", "ls"], capture_output=True, text=True, timeout=20).stdout
-        listed = json.loads(out).get("machines", [])
-    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
-        return []
-    return [m["name"] for m in listed if m.get("state") == "connected" and m.get("name") != HOST]
+        out = subprocess.run([hc_command(), "machine", "ls"], capture_output=True, text=True,
+                             timeout=20, check=True).stdout
+        listed = json.loads(out)["machines"]
+        return [m["name"] for m in listed if m["state"] == "connected" and m["name"] != HOST]
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
 
 
 def probe(machine: str) -> tuple[dict | None, str]:
     """(free heavy slots and CPUs, "") or (None, why the machine cannot take a sandboxed run)."""
-    done = hc_exec(machine, ["python3", "-", "remote-side", "probe", "-"], Path(__file__).read_bytes(), timeout=30)
+    done = remote_side(machine, "-", "probe", timeout=30)
     why = done.stderr.decode(errors="replace").strip().splitlines()
     try:
         found = json.loads(done.stdout.decode().strip().splitlines()[-1])
     except (ValueError, IndexError):
         return None, f"exit {done.returncode}: {why[-1] if why else 'no answer'}"
-    if done.returncode != 0 or not found.get("sandbox"):
-        return None, found.get("problem") or f"exit {done.returncode}: {why[-1] if why else 'no sandbox'}"
+    if not isinstance(found, dict):
+        return None, "invalid runner response"
+    if done.returncode != 0 or found.get("protocol") != 2 or found.get("sandbox") is not True:
+        return None, found.get("problem") or f"exit {done.returncode}: {why[-1] if why else 'incompatible runner or no sandbox'}"
+    if any(type(found.get(key)) is not int or found[key] < 0 for key in ("free", "heavy_slots", "cpus")):
+        return None, "invalid resource counts from runner"
     return found, ""
 
 
-def pick_machine(wanted: str) -> tuple[str | None, str]:
-    """(machine, note). None means no remote run, and the note says why.
+def pick_machine(wanted: str) -> tuple[str | None, str, bool]:
+    """Return the machine, explanation and whether local fallback is allowed.
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
     machine with the most free heavy slots."""
     listed = settings()["remote_order"] if wanted == "auto" else []
     order = [m for m in listed if m != HOST]
     if listed and not order:
-        return None, f"remote_order lists no machine but {HOST}"
+        return None, f"remote_order lists no machine but {HOST}", True
     candidates = order or (machines() if wanted == "auto" else [wanted])
+    if candidates is None:
+        return None, "could not read the connected machine list", False
     if not candidates:
-        return None, "no other machine is connected"
+        return None, "no other machine is connected", True
     with ThreadPoolExecutor(len(candidates)) as pool:
         found = dict(zip(candidates, pool.map(probe, candidates)))
     usable = {m: info for m, (info, _why) in found.items() if info}
     if not usable:
-        return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items())
+        return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False
     if order:
         best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
         if best is None:
-            return None, f"no free heavy slot on {', '.join(order)} (remote_order), or unreachable"
+            return None, f"no free heavy slot on {', '.join(order)} (remote_order), or unreachable", len(usable) == len(candidates)
     else:
         best = max(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]))
-    return best, f"{best}: {usable[best]['free']} free heavy slot(s) of {usable[best]['heavy_slots']}, {usable[best]['cpus']} CPUs"
+    selected = usable[best]
+    note = f"{best}: {selected['free']} free heavy slot(s) of {selected['heavy_slots']}, {selected['cpus']} CPUs"
+    return best, note, False
 
 
 def tree_files(top: Path, prefix: str = "") -> list[str]:
@@ -969,9 +1025,26 @@ def worktree_payload() -> tuple[Path, str, bytes]:
     if repo is None:
         sys.exit(f"gate run --remote: only for the tooling repos ({', '.join(allowed)}); {top} is none of them")
     buffer = io.BytesIO()
+    if len(files) > REMOTE_TREE_FILES:
+        sys.exit("gate run --remote: too many files to ship")
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        expanded = 0
         for name in files:
-            tar.add(top / name, arcname=name, recursive=False)
+            member = tar.gettarinfo(str(top / name), arcname=name)
+            if member is None or not (member.isfile() or member.issym()):
+                sys.exit(f"gate run --remote: unsupported archive entry {name}")
+            expanded += member.size
+            if expanded > REMOTE_EXPANDED_BYTES:
+                sys.exit("gate run --remote: working tree is too large to ship")
+            if member.isfile():
+                with (top / name).open("rb") as stream:
+                    tar.addfile(member, stream)
+            else:
+                tar.addfile(member)
+            if buffer.tell() > REMOTE_TREE_BYTES:
+                sys.exit("gate run --remote: compressed working tree is too large to ship")
+    if buffer.tell() > REMOTE_TREE_BYTES:
+        sys.exit("gate run --remote: compressed working tree is too large to ship")
     return top, repo, buffer.getvalue()
 
 
@@ -981,8 +1054,8 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
     top, repo, payload = worktree_payload()
-    machine, note = pick_machine(args.remote)
-    if machine is None and args.remote != "auto":
+    machine, note, local_fallback = pick_machine(args.remote)
+    if machine is None and (args.remote != "auto" or not local_fallback):
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
         return 1
     if machine is None:
@@ -990,26 +1063,32 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         args.remote = None
         return run(args)
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
-    spec = {"command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
+    spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
+    spec_data = json.dumps(spec).encode()
+    if len(spec_data) > REMOTE_SPEC_BYTES:
+        sys.exit("gate run --remote: request is too large")
     print(f"gate: running on {note}; shipping {len(payload) // 1024} KB of {top.name}.", file=sys.stderr)
     stop = []
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: stop.append(number))
-    upload = hc_exec(machine, ["sh", "-c", 'umask 077 && mkdir -p "$HOME/.cache/gate-remote/$1" && '
-                               'cat > "$HOME/.cache/gate-remote/$1/gate.py"', "sh", run_id], Path(__file__).read_bytes())
-    for at in range(0, len(payload), UPLOAD_CHUNK):  # hc takes at most 8 MB on stdin
-        if upload.returncode == 0:
-            upload = hc_exec(machine, ["sh", "-c", 'cat >> "$HOME/.cache/gate-remote/$1/tree.tgz"', "sh", run_id],
-                             payload[at:at + UPLOAD_CHUNK], timeout=300)
-    started = upload.returncode == 0 and remote_side(machine, run_id, "start", json.dumps(spec), timeout=300)
+    upload = remote_side(machine, run_id, "prepare")
+    prepared = upload.returncode == 0
+    for at in range(0, len(payload), UPLOAD_CHUNK):
+        if upload.returncode or stop:
+            break
+        upload = remote_side(machine, run_id, "upload", str(at), data=payload[at:at + UPLOAD_CHUNK], timeout=300)
+    if stop:
+        if prepared:
+            remote_side(machine, run_id, "clean")
+        return 128 + stop[0]
+    started = upload.returncode == 0 and remote_side(machine, run_id, "start", data=spec_data, timeout=300)
     if not started or started.returncode != 0:
         detail = (started or upload).stderr.decode(errors="replace").strip()
         print(f"gate: could not start the run on {machine}: {detail}", file=sys.stderr)
-        remote_side(machine, run_id, "clean")
+        if prepared:
+            remote_side(machine, run_id, "clean")
         return 1
-    if b'"launch": "direct"' in started.stdout:
-        print(f"gate: note: {machine} has no systemd, so the run has no memory or task cap of its own unit.", file=sys.stderr)
     offset, failures, code, stopped_at, pause = 0, 0, None, None, 0.2
     try:
         while code is None:
@@ -1046,17 +1125,14 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         remote_side(machine, run_id, "clean")
 
 
-# The other side: `remote-side OP RUN_ID ...`, run from the copy uploaded to ~/.cache/gate-remote/RUN_ID/gate.py.
+# The destination runs `remote-v2 OP RUN_ID ...` using its own installation.
 
 def sandbox_argv(work: Path, cwd: Path, limits: tuple[int, int] | None = None) -> list[str] | None:
     """bwrap, started with an empty environment, with only /usr, a few /etc files and the scratch dir, and no
     network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible.
     limits (address-space bytes, processes) become the command's RLIMIT_AS and RLIMIT_NPROC: RLIMIT_NPROC counts
     the sandbox's own user namespace, so it is per run."""
-    mode = os.environ.get("GATE_REMOTE_SANDBOX", "bwrap")
     env = {"PATH": REMOTE_PATH, "HOME": str(work / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
-    if mode == "env":  # Tests and hosts without user namespaces: a clean environment only, no isolation.
-        return ["env", "-i", *(f"{k}={v}" for k, v in env.items()), "sh", "-c", f'cd "$1" && shift && exec "$@"', "sh", str(cwd)]
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return None
@@ -1099,6 +1175,8 @@ def sandbox_problem() -> str:
 def sweep_remote() -> None:
     """Remove scratch dirs left by runs that ended without cleaning up (killed hosts, lost callers)."""
     for base in REMOTE_DIR.glob("*"):
+        if not RUN_ID.fullmatch(base.name):
+            continue
         try:
             pid = int((base / "pid").read_text())
         except (OSError, ValueError):
@@ -1144,10 +1222,16 @@ def supervise(proc: subprocess.Popen, base: Path, log, stopped: list[int], done=
 
 
 def remote_exec(base: Path) -> int:
-    """The runner, in its own unit. It takes a heavy slot from the host's installed gate by running `remote-side hold`
+    """The runner, in its own unit. It takes a heavy slot from the host's installed gate by running `remote-v2 hold`
     through it, and runs the sandboxed command itself, so the unit's MemoryMax and TasksMax cover the command (an
     installed gate starts what it runs in a scope of gate.slice, outside this unit). Writes the exit code, stays
     until the caller has read it, then removes the run dir. A caller that stops polling ends the run."""
+    try:
+        require_remote_unit(base.name)
+    except (OSError, ValueError) as exc:
+        (base / "log").write_text(f"gate: destination unit refused the remote run: {exc}\n")
+        publish_remote_exit(base, 1)
+        return 1
     (base / "pid").write_text(str(os.getpid()))
     spec = json.loads((base / "spec.json").read_text())
     work = base / "work"
@@ -1158,25 +1242,28 @@ def remote_exec(base: Path) -> int:
     cfg = settings()
     try:
         with (base / "log").open("ab") as log:
-            sandbox = sandbox_argv(work, work / "tree" / spec["cwd"],
-                                   (memory_bytes(cfg["remote_memory_max"]), int(cfg["remote_tasks_max"])))
-            if sandbox is None:
-                log.write(f"gate: no sandbox (bwrap) on {HOST}; refusing to run.\n".encode())
-                return 1
             gate = HOME / ".local/bin/gate"
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
-                    sys.executable, str(base / "gate.py"), "remote-side", "hold", base.name]
+                    *installed_remote_command("hold", base.name)]
             env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
             env.pop(NESTED, None)
             holder = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
             code = supervise(holder, base, log, stopped, done=(base / "held").exists)
             if code is not None:  # refused (75, relayed), or ended before the slot was taken
                 return code
-            command = [sys.executable, str(base / "gate.py"), "remote-side", "limit", base.name, str(spec["limit_s"]),
-                       "--", *sandbox, "/bin/sh", "-c", f"{SNAPSHOT}\nexec /bin/sh -c \"$2\"", "sh",
-                       str(work / "tree"), spec["command"]]
-            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            try:
+                unpack_remote_tree(base)
+            except (OSError, ValueError, tarfile.TarError) as exc:
+                log.write(f"gate: could not prepare the worktree: {exc}\n".encode())
+                code = 1
+                return code
+            if stopped or caller_gone(base):
+                log.write(b"gate: stopped before starting the remote command.\n")
+                code = 1
+                return code
+            child = subprocess.Popen(installed_remote_command("job", base.name),
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
             code = supervise(child, base, log, stopped,
                              lost=lambda: f"{HOST}'s gate let go of the slot" if holder.poll() is not None else "")
             if code == 124:
@@ -1196,31 +1283,69 @@ def remote_exec(base: Path) -> int:
             except subprocess.TimeoutExpired:
                 holder.terminate()
         shutil.rmtree(work, ignore_errors=True)
-        staged = base / "code.tmp"
-        try:
-            staged.write_text(str(code))
-            staged.replace(base / "code")
-        except OSError:
-            pass  # the caller gave up and cleaned the run dir
-        while not caller_gone(base):
-            time.sleep(1)
-        shutil.rmtree(base, ignore_errors=True)
+        publish_remote_exit(base, code)
+
+
+def publish_remote_exit(base: Path, code: int) -> None:
+    staged = base / "code.tmp"
+    try:
+        staged.write_text(str(code))
+        staged.replace(base / "code")
+    except OSError:
+        pass  # the caller gave up and cleaned the run dir
+    while not caller_gone(base):
+        time.sleep(1)
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def remote_job(base: Path) -> int:
+    """Run the data-only remote request inside the installed sandbox."""
+    require_remote_unit(base.name)
+    spec = json.loads((base / "spec.json").read_text())
+    work = base / "work"
+    cfg = settings()
+    holder = int((base / "held").read_text())
+    if OFF.exists() or not alive(holder) or (base / "release").exists():
+        raise ValueError("remote job has no active resource admission")
+    sandbox = sandbox_argv(work, work / "tree" / spec["cwd"],
+                           (memory_bytes(cfg["remote_memory_max"]), int(cfg["remote_tasks_max"])))
+    if sandbox is None:
+        raise ValueError("no bwrap on this host")
+    argv = [*sandbox, "/bin/sh", "-c", f"{SNAPSHOT}\nexec /bin/sh -c \"$2\"", "sh",
+            str(work / "tree"), spec["command"]]
+    return remote_limit(spec["limit_s"], argv)
+
+
+def remote_cgroup(run_id: str) -> Path:
+    groups = Path("/proc/self/cgroup").read_text().splitlines()
+    group = next((line[3:] for line in groups if line.startswith("0::")), "")
+    if Path(group).name != f"gate-remote-{run_id}.service":
+        raise ValueError("remote job requires its destination systemd unit")
+    return Path("/sys/fs/cgroup") / group.lstrip("/")
+
+
+def require_remote_unit(run_id: str) -> None:
+    group = remote_cgroup(run_id)
+    cfg = settings()
+    if (int((group / "memory.max").read_text()) > memory_bytes(cfg["remote_memory_max"]) or
+            int((group / "pids.max").read_text()) > int(cfg["remote_tasks_max"]) or
+            int((group / "memory.swap.max").read_text()) != 0):
+        raise ValueError("destination systemd unit lacks the configured job limits")
 
 
 def unit_oom_kills(run_id: str) -> int:
-    """OOM kills in this process's cgroup when it is the run's own unit gate-remote-RUN_ID.service; else 0."""
+    """OOM kills in the remote run's own cgroup."""
     try:
-        group = Path("/proc/self/cgroup").read_text().strip().splitlines()[-1].split("::", 1)[1]
-        if Path(group).name != f"gate-remote-{run_id}.service":
-            return 0
-        events = Path(f"/sys/fs/cgroup{group}/memory.events").read_text()
-    except (OSError, IndexError):
+        events = (remote_cgroup(run_id) / "memory.events").read_text()
+    except (OSError, ValueError):
         return 0
     return next((int(line.split()[1]) for line in events.splitlines() if line.startswith("oom_kill ")), 0)
 
 
 def remote_hold(base: Path) -> int:
     """Run through the host's gate: hold its heavy slot until the runner releases it, ends, or the run dir goes."""
+    if OFF.exists() or not held_by_ancestor():
+        raise ValueError("remote job has no active resource admission")
     (base / "held").write_text(str(os.getpid()))
     try:
         runner = int((base / "pid").read_text())
@@ -1258,29 +1383,29 @@ def remote_limit(seconds: float, argv: list[str]) -> int:
 
 
 def remote_start(base: Path, spec: dict) -> int:
-    os.umask(0o077)
-    sweep_remote()
-    if sandbox_argv(base, base) is None:
-        print(f"no sandbox (bwrap) on {HOST}", file=sys.stderr)
-        return 1
-    (base / "work/home").mkdir(parents=True)
-    with tarfile.open(base / "tree.tgz", mode="r:gz") as tar:
-        tar.extractall(base / "work/tree", filter="data")
-    (base / "tree.tgz").unlink()
-    (base / "spec.json").write_text(json.dumps(spec))
-    (base / "heartbeat").touch()
+    problem = remote_support_problem()
+    if problem:
+        raise ValueError(problem)
+    with (base / "upload.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (base / "spec.json").exists() or not (base / "tree.tgz").is_file():
+            raise ValueError("run already started or missing worktree")
+        (base / "spec.json").write_text(json.dumps(spec))
+        (base / "heartbeat").touch()
     cfg = settings()
-    runner = [sys.executable, str(base / "gate.py"), "remote-side", "exec", base.name]
+    runner = installed_remote_command("exec", base.name)
     unit = ["systemd-run", "--user", "--quiet", "--collect", f"--unit=gate-remote-{base.name}",
             "--slice=gate-background.slice", "-p", "Nice=10",
             "-p", f"RuntimeMaxSec={spec['limit_s'] + REMOTE_MAX_WAIT_S + 120}",
             "-p", f"MemoryMax={cfg['remote_memory_max']}", "-p", "MemorySwapMax=0",  # swap would page a hog, not end it
             "-p", "OOMPolicy=continue",  # the OOM killer ends the hog; the run goes on to report it
             "-p", f"TasksMax={int(cfg['remote_tasks_max'])}",
-            "-p", f"ExecStopPost=/bin/rm -rf {base}", f"--setenv=HOME={HOME}",
-            *(f"--setenv={key}={os.environ[key]}" for key in ("GATE_REMOTE_SANDBOX", "GATE_REMOTE_HEARTBEAT_S")
-              if key in os.environ), "--", *runner]
-    if LINUX and os.environ.get("GATE_REMOTE_LAUNCH") != "direct":  # direct: tests standing in for macOS
+            "-p", f"ExecStopPost=/bin/rm -rf {base}", f"--setenv=HOME={HOME}", "--", *runner]
+    return launch_remote_unit(unit, runner)
+
+
+def launch_remote_unit(unit: list[str], runner: list[str]) -> int:
+    if LINUX:
         try:
             done = subprocess.run(unit, stdin=subprocess.DEVNULL, capture_output=True)
             why = done.stderr.decode(errors="replace").strip().splitlines()[-1:] if done.returncode else []
@@ -1292,10 +1417,7 @@ def remote_start(base: Path, spec: dict) -> int:
             return 1
         print(json.dumps({"launch": "systemd"}))
         return 0
-    subprocess.Popen(runner, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True, preexec_fn=lambda: os.nice(10))
-    print(json.dumps({"launch": "direct"}))
-    return 0
+    raise ValueError("remote runs require Linux systemd resource controls")
 
 
 def remote_poll(base: Path, offset: int) -> int:
@@ -1332,33 +1454,126 @@ def remote_stop(base: Path) -> int:
     return 0
 
 
+def remote_support_problem() -> str:
+    if OFF.exists():
+        return "destination resource gate is off"
+    if not LINUX or not shutil.which("systemd-run"):
+        return "remote runs require Linux systemd resource controls"
+    return sandbox_problem()
+
+
 def remote_probe() -> int:
     cfg = settings()
     held = leases()
     busy = len([l for l in held if l["pool"] in ("heavy", "wait:heavy")])
     free = 0 if overloads(snapshot(), cfg, "heavy") else max(0, int(cfg["heavy_slots"]) - busy)
-    gate = HOME / ".local/bin/gate"
-    problem = sandbox_problem() if os.access(gate, os.X_OK) else f"no gate at {gate}"
-    print(json.dumps({"host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]), "free": free,
-                      "sandbox": not problem, "problem": problem}))
+    problem = remote_support_problem()
+    print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]),
+                      "free": free, "sandbox": not problem, "problem": problem}))
+    return 0
+
+
+def check_remote_disk(path: Path, reserve: int) -> None:
+    usage = shutil.disk_usage(path)
+    threshold = settings()["max_disk_used_pct"]
+    if usage.free < reserve or 100 * (usage.used + reserve) / usage.total >= threshold:
+        raise ValueError("insufficient destination disk headroom")
+
+
+def unpack_remote_tree(base: Path) -> None:
+    check_remote_disk(base, REMOTE_EXPANDED_BYTES)
+    work = base / "work"
+    expanded = 0
+    (work / "home").mkdir(parents=True)
+    with tarfile.open(base / "tree.tgz", mode="r|gz") as tar:
+        seen = set()
+        for member in tar:
+            path = Path(member.name)
+            if path.is_absolute() or ".." in path.parts or ".git" in path.parts or not path.parts:
+                raise ValueError("invalid worktree archive path")
+            if len(seen) >= REMOTE_TREE_FILES or member.name in seen:
+                raise ValueError("too many or duplicate archive entries")
+            seen.add(member.name)
+            expanded += member.size
+            if member.size < 0 or expanded > REMOTE_EXPANDED_BYTES:
+                raise ValueError("expanded worktree is too large")
+            if not (member.isfile() or member.issym()):
+                raise ValueError(f"unsupported archive entry {member.name}")
+            tar.extract(member, work / "tree", filter="data")
+    (base / "tree.tgz").unlink()
+
+
+def read_remote_spec() -> dict:
+    raw = sys.stdin.buffer.read(REMOTE_SPEC_BYTES + 1)
+    if len(raw) > REMOTE_SPEC_BYTES:
+        raise ValueError("request is too large")
+    spec = json.loads(raw)
+    if not isinstance(spec, dict) or set(spec) != {"repo", "command", "cwd", "wait", "limit_s", "name", "source"}:
+        raise ValueError("invalid request fields")
+    for key in ("repo", "command", "cwd", "name", "source"):
+        if not isinstance(spec[key], str) or not spec[key] or "\0" in spec[key]:
+            raise ValueError(f"invalid request field {key}")
+    if spec["repo"] not in settings().get("remote_repos", REMOTE_REPOS):
+        raise ValueError("repository is not allowed on this host")
+    cwd = Path(spec["cwd"])
+    if cwd.is_absolute() or ".." in cwd.parts:
+        raise ValueError("working directory must be inside the worktree")
+    if type(spec["wait"]) is not bool or type(spec["limit_s"]) is not int or not 1 <= spec["limit_s"] <= REMOTE_MAX_RUN_S:
+        raise ValueError("invalid wait flag or run time limit")
+    return spec
+
+
+def stage_remote_tree(base: Path, offset: int) -> int:
+    chunk = sys.stdin.buffer.read(UPLOAD_CHUNK + 1)
+    if not chunk or len(chunk) > UPLOAD_CHUNK or offset < 0 or offset + len(chunk) > REMOTE_TREE_BYTES:
+        raise ValueError("invalid worktree chunk size")
+    if OFF.exists():
+        raise ValueError("destination resource gate is off")
+    check_remote_disk(base, len(chunk))
+    with (base / "upload.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (base / "spec.json").exists():
+            raise ValueError("run already started")
+        with (base / "tree.tgz").open("ab") as out:
+            if out.tell() != offset:
+                raise ValueError("unexpected worktree offset")
+            out.write(chunk)
     return 0
 
 
 def remote_side_main(args: argparse.Namespace) -> int:
-    if args.op == "probe":
-        return remote_probe()
-    if not RUN_ID.fullmatch(args.run_id):
-        sys.exit("remote-side: bad run id")
-    base = REMOTE_DIR / args.run_id
-    if args.op == "clean":
-        shutil.rmtree(base, ignore_errors=True)
-        return 0
-    return {"start": lambda: remote_start(base, json.loads(args.extra[0])),
-            "exec": lambda: remote_exec(base),
-            "hold": lambda: remote_hold(base),
-            "limit": lambda: remote_limit(float(args.extra[0]), args.extra[1:]),
-            "poll": lambda: remote_poll(base, int(args.extra[0])),
-            "stop": lambda: remote_stop(base)}[args.op]()
+    try:
+        if args.op == "probe":
+            return remote_probe()
+        if not RUN_ID.fullmatch(args.run_id):
+            raise ValueError("bad run id")
+        base = REMOTE_DIR / args.run_id
+        os.umask(0o077)
+        if args.op == "prepare":
+            if OFF.exists():
+                raise ValueError("destination resource gate is off")
+            REMOTE_DIR.mkdir(parents=True, exist_ok=True)
+            check_remote_disk(REMOTE_DIR, 0)
+            with (REMOTE_DIR / ".stage.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                sweep_remote()
+                if sum(RUN_ID.fullmatch(p.name) is not None for p in REMOTE_DIR.iterdir()) >= REMOTE_MAX_STAGED:
+                    raise ValueError("too many staged or running jobs")
+                base.mkdir()
+            return 0
+        if args.op == "clean":
+            shutil.rmtree(base, ignore_errors=True)
+            return 0
+        return {"upload": lambda: stage_remote_tree(base, int(args.extra[0])),
+                "start": lambda: remote_start(base, read_remote_spec()),
+                "exec": lambda: remote_exec(base),
+                "hold": lambda: remote_hold(base),
+                "job": lambda: remote_job(base),
+                "poll": lambda: remote_poll(base, int(args.extra[0])),
+                "stop": lambda: remote_stop(base)}[args.op]()
+    except (OSError, ValueError, IndexError) as exc:
+        print(f"remote-v2: {exc}", file=sys.stderr)
+        return 1
 
 
 # ---------------------------------------------------------------- install
@@ -1588,8 +1803,8 @@ def main() -> int:
                    help="with --remote: end the command after this long")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
-    p = sub.add_parser("remote-side")  # internal: the other end of `gate run --remote`
-    p.add_argument("op", choices=["probe", "start", "exec", "hold", "limit", "poll", "stop", "clean"])
+    p = sub.add_parser("remote-v2")  # internal destination protocol for `gate run --remote`
+    p.add_argument("op", choices=["probe", "prepare", "upload", "start", "exec", "hold", "job", "poll", "stop", "clean"])
     p.add_argument("run_id")
     p.add_argument("extra", nargs="*")
     p.set_defaults(func=remote_side_main)
@@ -1601,6 +1816,13 @@ def main() -> int:
     p.add_argument("what", choices=["spawn"])
     p.add_argument("--on")
     p.set_defaults(func=check_spawn)
+    p = sub.add_parser("launch-spawn", help="check local host resources and serialize a terminal launch")
+    p.add_argument("--name", required=True)
+    p.add_argument("--cwd", required=True)
+    p.add_argument("--outlive-parent", action="store_true")
+    p.add_argument("agent", choices=["claude", "codex"])
+    p.add_argument("task")
+    p.set_defaults(func=launch_spawn)
     p = sub.add_parser("wait")
     p.add_argument("what", choices=["spawn"])
     p.set_defaults(func=wait_spawn)
