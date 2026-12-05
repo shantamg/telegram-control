@@ -8,6 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import herdr_accounts
 import herdr_history as history
 
 
@@ -88,8 +89,14 @@ class IsolatedHistoryTest(unittest.TestCase):
                 if config:
                     config.mkdir()
                 env_check = f'  [ "$CLAUDE_CONFIG_DIR" = "{config}" ] || exit 24\n' if config else ""
+                # A resumed Claude also gets the setting that keeps its setup dialog off.
+                settings = (
+                    'if [ "$#" -gt 0 ]; then\n'
+                    '  [ "$1" = --settings ] && [ "$2" = \'%s\' ] || exit 26\n  shift 2\nfi\n'
+                    % herdr_accounts.CLAUDE_SETTINGS if kind == "claude" else ""
+                )
                 wrapper.write_text(
-                    '#!/bin/sh\nif [ "$#" = 2 ]; then\n'
+                    '#!/bin/sh\n' + settings + 'if [ "$#" = 2 ]; then\n'
                     f'  [ "$1" = "{flag}" ] && [ "$2" = "$(cat {marker.name})" ] || exit 23\n'
                     + env_check +
                     '  [ -n "$HC_TERMINAL_ID" ] || exit 25\n'
@@ -129,7 +136,8 @@ class IsolatedHistoryTest(unittest.TestCase):
                 replay = json.loads(self.run_command(SCRIPTS / "herdr-resume", original).stdout)["terminal"]
                 self.assertEqual(restored, replay)
                 active = self.core("terminal.get", terminal=restored)
-                self.assertEqual(active["argv"], [str(wrapper), flag, session])
+                settings = ["--settings", herdr_accounts.CLAUDE_SETTINGS] if kind == "claude" else []
+                self.assertEqual(active["argv"], [str(wrapper), *settings, flag, session])
                 self.assertEqual(active["name"], f"work-{kind}")
                 self.assertEqual(active["parent"], parent if kind == "codex" else None)
                 self.assertEqual(active["labels"]["agent.parent"], parent)

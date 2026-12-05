@@ -138,6 +138,8 @@ def main():
             command, environment = herdr_accounts.bound_launch(provider, command, os.environ)
         except (ai_accounts.AccountError, OSError) as exc:
             raise SystemExit(f"Herdr: could not apply this workspace's ai-accounts profile. {exc}")
+        if provider == "claude":
+            command = herdr_accounts.unattended_claude(command)
         os.execvpe(command[0], command, environment)
     elif name in ("herdr-telegram", "relay-helper", "handler"):
         entry = app / ("on_message.py" if name == "handler" else "herdr_telegram.py")

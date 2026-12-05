@@ -16,6 +16,22 @@ ROOT = Path(__file__).resolve().parents[1]
 CREDENTIALS = {"ANTHROPIC_API_KEY": "inherited", "OPENAI_API_KEY": "inherited", "KEEP": "yes"}
 
 
+class UnattendedClaudeTest(unittest.TestCase):
+    TEMPLATE = ["/usr/bin/python3", "/x/claude-trust-launcher.py", "/usr/bin/env", "TZ=UTC",
+                "/home/u/.local/bin/claude", "--permission-mode", "auto", "task"]
+
+    def test_setting_follows_the_claude_executable(self):
+        argv = herdr_accounts.unattended_claude(self.TEMPLATE)
+        self.assertEqual(argv, [*self.TEMPLATE[:5], "--settings", herdr_accounts.CLAUDE_SETTINGS,
+                                *self.TEMPLATE[5:]])
+        self.assertEqual(json.loads(herdr_accounts.CLAUDE_SETTINGS),
+                         {"skillOverrides": {"auto-mode-setup": "off"}})
+        self.assertEqual(herdr_accounts.unattended_claude(argv), argv)
+
+    def test_launch_without_a_claude_executable_is_unchanged(self):
+        self.assertEqual(herdr_accounts.unattended_claude(["codex", "claude-task"]), ["codex", "claude-task"])
+
+
 class BoundLaunchTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

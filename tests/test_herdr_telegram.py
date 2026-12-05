@@ -50,7 +50,7 @@ class HerdrTelegramTests(unittest.TestCase):
             "status": {"app": "claude-code", "state": "idle"},
         }
         with patch.object(
-            handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}] * 2
+            handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}, {"text": ""}] * 2
         ), patch.object(handoff, "agent_process", return_value=os.getpid()), patch.object(
             handoff, "provider_session_id", return_value="session-one"
         ):
@@ -60,6 +60,25 @@ class HerdrTelegramTests(unittest.TestCase):
                 utc = handoff.inspect_terminal("t1")
 
         self.assertEqual(pacific.target_id, utc.target_id)
+
+    def test_setup_dialog_the_agent_does_not_report_makes_it_blocked(self):
+        row = {
+            "address": "t1",
+            "state": "live",
+            "pid": os.getpid(),
+            "created_ms": 1,
+            "cwd": str(self.root),
+            "status": {"app": "claude-code", "state": "done"},
+        }
+        screen = (Path(__file__).parent / "fixtures/claude-auto-mode-setup-dialog.txt").read_text()
+        with patch.object(
+            handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}, {"text": screen}]
+        ), patch.object(handoff, "agent_process", return_value=os.getpid()), patch.object(
+            handoff, "provider_session_id", return_value="session-one"
+        ):
+            terminal = handoff.inspect_terminal("t1")
+        self.assertEqual(terminal.status, "blocked: setup dialog")
+        self.assertNotIn(terminal.status, handoff.DELIVERABLE_STATUSES)
 
     def test_repeated_handoff_reuses_topic_without_creating_managed_agent(self):
         binding = self.create_topic()
@@ -1075,7 +1094,7 @@ class HerdrSpaceGroupTests(unittest.TestCase):
             "cwd": str(self.root), "status": {"app": "claude-code", "state": "idle"},
             "labels": {"space": "Akasha", "agent.space_name": "Akasha"},
         }
-        with patch.object(handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}]), patch.object(
+        with patch.object(handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}, {"text": ""}]), patch.object(
             handoff, "agent_process", return_value=os.getpid()
         ), patch.object(handoff, "provider_session_id", return_value=None), patch.dict(
             os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}
@@ -1477,7 +1496,7 @@ class HerdrLeadTopicTests(unittest.TestCase):
             "labels": {"space": "Tooling", "desk": str(self.desk), "role": "lead"},
         }
         with patch.object(handoff, "inspect_terminal", REAL_INSPECT), patch.object(
-            handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}]
+            handoff, "hc", side_effect=[row, {"core": {"id": "core-one"}}, {"text": ""}]
         ), patch.object(
             handoff, "agent_process", return_value=os.getpid()
         ), patch.object(handoff, "provider_session_id", return_value=None), patch.dict(

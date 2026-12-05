@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from herdr_history import ADDRESS, HistoryError, PLACEMENT_LABELS, PROVIDER_HOME, SESSION_ID
 from herdr_history import hc_command, result, rpc
-from herdr_accounts import PINNED_HOME
+from herdr_accounts import PINNED_HOME, unattended_claude
 
 
 def core(method, **params):
@@ -26,7 +26,9 @@ def agent_command(kind, identity, template):
     if not binary:
         raise HistoryError(f"Install the {kind} CLI on this machine first.")
     role_args = [f"--herdr-{template[6:]}"] if kind == "codex" and template in {"codex-review", "codex-writer"} else []
-    return [binary, *role_args, "resume" if kind == "codex" else "--resume", identity]
+    if kind == "claude":
+        return unattended_claude([binary, "--resume", identity])
+    return [binary, *role_args, "resume", identity]
 
 
 def saved_layout(labels):
