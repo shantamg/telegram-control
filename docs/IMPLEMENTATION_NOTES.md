@@ -3541,7 +3541,7 @@ hq-bot has one heavy slot, and test runs queued on it for most of a busy day,
 while mmc-bot (8 CPUs, 4 heavy slots) and lovely-bot (8 CPUs, 2) sat idle. The
 owner allowed agents to run tests on other machines.
 
-`gate run --remote auto|<machine> [--wait] [--net] [--time-limit MIN] CMD`, run
+`gate run --remote auto|<machine> [--wait] [--time-limit MIN] CMD`, run
 inside a git worktree, ships the working tree to another machine over `hc exec`
 and runs CMD there, in that host's own gate:
 
@@ -3563,19 +3563,26 @@ and runs CMD there, in that host's own gate:
   installed gate is unusable. With `remote_order` set in the gate config (a
   list of machines; empty by default, because the repo names no machine),
   `auto` instead takes the first listed machine with a free heavy slot and
-  otherwise runs on the local gate. hq-bot sets `["mmc-bot", "lovely-bot"]`:
+  otherwise runs on the local gate; a `remote_order` naming only this machine
+  means no remote machine. hq-bot sets `["mmc-bot", "lovely-bot"]`:
   the desk suite took 124 s on mmc-bot (m7i) against 321 s on lovely-bot
-  (t3a). With no usable machine, the run falls back to the
-  local gate, with a note on stderr; a named machine that is down falls back
-  the same way.
+  (t3a). With no usable machine, `auto` falls back to the
+  local gate, with a note on stderr saying why each machine was unusable (the
+  probe's exit code and last stderr line). A named machine
+  (`--remote mmc-bot`) that is down or unusable is not a fallback: the run
+  exits 1 with that reason. A host names itself by its desk machine name
+  (`~/.config/desk/machine`, as `hc machine ls` names it) when it has one,
+  else by its hostname (lovely-bot's is `ip-172-31-26-21`).
 - **The other side is this same file.** Each run uploads the caller's
   `resource-gate.py` to `~/.cache/gate-remote/<run id>/gate.py` and drives it
   with `remote-side start|exec|poll|stop|clean`, so the remote code always
   matches the caller, whatever gate version the host has installed. `start`
   extracts the tree (tarfile's `data` filter, umask 077), then starts the runner as a
   transient `systemd-run --user` service in `gate-background.slice` with
-  `Nice=10`, `RuntimeMaxSec` (time limit + one hour of queueing) and
-  `ExecStopPost=rm -rf <work dir>`.
+  `Nice=10`, `RuntimeMaxSec` (time limit + one hour of queueing),
+  `MemoryMax=2G` and `TasksMax=512` (the host's `remote_memory_max` and
+  `remote_tasks_max`), so a runaway test cannot exhaust a production bot's
+  memory or PIDs, and `ExecStopPost=rm -rf <run dir>`.
 - **Inside that host's gate:** the runner calls the host's
   `~/.local/bin/gate run --pool heavy --name <repo>@<caller host>`, so slots,
   refusal (exit 75, relayed) and `--wait` queueing are the host's own. The
@@ -3585,9 +3592,14 @@ and runs CMD there, in that host's own gate:
   the caller polls (`remote-side poll <offset>`, 0.2–1 s) and prints the log as
   it grows. The exit code is the command's; 124 is the time limit (default 30
   minutes, `remote_time_limit_minutes`), 137 a runner that died without one.
-- **Cleanup:** the runner removes the work dir in `finally`; the service's
-  `ExecStopPost` removes it if the runner was killed; the caller removes the
-  whole run dir after the last poll; every `start` sweeps run dirs older than
+- **A caller that goes away:** every poll touches the run dir's `heartbeat`.
+  The runner checks it every 2 s; when no poll came for 60 s (a caller killed
+  with SIGKILL, a lost machine), it logs that, sends SIGTERM down the chain
+  (SIGKILL 20 s later) and cleans up.
+- **Cleanup:** the runner removes the work dir in `finally`, writes the exit
+  code, stays until the caller has removed the run dir after its last poll (or
+  stopped polling for 60 s), then removes the run dir itself; the service's
+  `ExecStopPost` removes the whole run dir if the runner was killed; every `start` sweeps run dirs older than
   two hours whose runner is gone. SIGINT, SIGTERM or SIGHUP to the caller stop
   the remote run (SIGTERM down the chain, `bwrap --die-with-parent`), clean up
   and exit 128+signal.
@@ -3595,7 +3607,9 @@ and runs CMD there, in that host's own gate:
 ### The sandbox
 
 The bots host production desks and credentials, so the command runs in
-`bwrap` with `--unshare-all` (no network unless `--net`), `--clearenv` with
+`bwrap`, itself started under `env -i` so the sandbox's PID 1 (bwrap, whose
+`/proc/1/environ` the command can read) carries nothing of the host unit's
+environment, with `--unshare-all` (no network), `--clearenv` with
 only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<run>/work/home`,
 `TMPDIR=/tmp` and `LANG`, `/usr` read-only, a private `/tmp`, `/proc` and
 `/dev`, the run's work dir, and only these `/etc` entries: passwd, group,
@@ -3603,6 +3617,9 @@ hosts, resolv.conf, nsswitch.conf, localtime, ssl, ca-certificates,
 alternatives, ld.so.*, os-release, mime.types. Nothing else of `/home`, `/etc`,
 `/run` or `/var` exists inside. Without a working `bwrap` a host refuses remote
 runs (`GATE_REMOTE_SANDBOX=env`, a clean environment only, exists for tests).
+`--net` is refused ("remote runs have no network; run locally if a test needs
+it"): `--share-net` would share the host's network namespace, and with it the
+EC2 metadata service and the instance role's credentials.
 
 Probed read-only on mmc-bot and lovely-bot (Ubuntu 24.04, kernel 7.0,
 systemd 255), as the unprivileged `ubuntu` user through `hc exec`:

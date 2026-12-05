@@ -3,7 +3,7 @@
 
 gate status                     host numbers, slot holders, waiters
 gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
-gate run --remote auto|M [--wait] [--net] CMD...
+gate run --remote auto|M [--wait] [--time-limit MIN] CMD...
                                 ship this worktree to another machine and run CMD there, sandboxed, in its gate
 gate job NAME CMD...            start a long background job in a low-priority slot
 gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
@@ -41,7 +41,17 @@ REFUSED = 75
 REMOTE_CHECK = "[ ! -x ~/.local/bin/gate ] || ~/.local/bin/gate check spawn"
 LINUX = sys.platform.startswith("linux")
 CPUS = os.cpu_count() or 1
-HOST = socket.gethostname().split(".")[0]
+
+
+def host_name() -> str:
+    """The desk machine name (as `hc machine ls` names it) when this host has one, else the hostname."""
+    try:
+        return (HOME / ".config/desk/machine").read_text().strip() or socket.gethostname().split(".")[0]
+    except OSError:
+        return socket.gethostname().split(".")[0]
+
+
+HOST = host_name()
 
 # Pools of admission. `slots` None means no slot is taken; the host check alone decides.
 # `cpu` False means the pool runs deprioritized, so CPU pressure does not block it.
@@ -61,6 +71,8 @@ DEFAULTS = {
     "long_hold_minutes": 30,
     "remote_time_limit_minutes": 30,
     "remote_order": [],  # machines `gate run --remote auto` tries in turn; empty: the one with most free slots
+    "remote_memory_max": "2G",  # systemd MemoryMax and TasksMax of a remote run on this host
+    "remote_tasks_max": 512,
 }
 # Set on the command a slot holder starts, as "<pool>-<slot>:<holder pid>"; a nested gate inside it runs directly.
 NESTED = "GATE_LEASE"
@@ -843,6 +855,8 @@ REMOTE_DIR = HOME / ".cache/gate-remote"
 REMOTE_PATH = "/usr/local/bin:/usr/bin:/bin"
 REMOTE_SWEEP_S = 2 * 3600
 REMOTE_MAX_WAIT_S = 3600
+# Every poll touches the run's heartbeat; a runner whose caller has not polled for this long stops and cleans up.
+HEARTBEAT_S = float(os.environ.get("GATE_REMOTE_HEARTBEAT_S", 60))
 UPLOAD_CHUNK = 6 << 20
 # Tests that ask git about their checkout get a one-commit repo of the shipped tree (its HEAD is not the caller's).
 SNAPSHOT = ('(cd "$1" && git init -q && git add -A && git -c user.name=gate -c user.email=gate@localhost '
@@ -886,7 +900,7 @@ def probe(machine: str) -> tuple[dict | None, str]:
     except (ValueError, IndexError):
         return None, f"exit {done.returncode}: {why[-1] if why else 'no answer'}"
     if done.returncode != 0 or not found.get("sandbox"):
-        return None, f"no working sandbox (bwrap) and gate{': ' + why[-1] if why else ''}"
+        return None, found.get("problem") or f"exit {done.returncode}: {why[-1] if why else 'no sandbox'}"
     return found, ""
 
 
@@ -895,7 +909,10 @@ def pick_machine(wanted: str) -> tuple[str | None, str]:
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
     machine with the most free heavy slots."""
-    order = [m for m in settings()["remote_order"] if m != HOST] if wanted == "auto" else []
+    listed = settings()["remote_order"] if wanted == "auto" else []
+    order = [m for m in listed if m != HOST]
+    if listed and not order:
+        return None, f"remote_order lists no machine but {HOST}"
     candidates = order or (machines() if wanted == "auto" else [wanted])
     if not candidates:
         return None, "no other machine is connected"
@@ -948,14 +965,20 @@ def worktree_payload() -> tuple[Path, str, bytes]:
 
 def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     text = command[0] if len(command) == 1 else shlex.join(command)
+    if args.net:  # bwrap --share-net would share the host's network, EC2 metadata service and role credentials included
+        print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
+        return 1
     machine, note = pick_machine(args.remote)
+    if machine is None and args.remote != "auto":
+        print(f"gate: cannot run remotely: {note}", file=sys.stderr)
+        return 1
     if machine is None:
         print(f"gate: no remote run ({note}); running on {HOST}'s gate instead.", file=sys.stderr)
         args.remote = None
         return run(args)
     top, repo, payload = worktree_payload()
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
-    spec = {"command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait, "net": args.net,
+    spec = {"command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
     print(f"gate: running on {note}; shipping {len(payload) // 1024} KB of {top.name}.", file=sys.stderr)
     stop = []
@@ -1011,8 +1034,9 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
 
 # The other side: `remote-side OP RUN_ID ...`, run from the copy uploaded to ~/.cache/gate-remote/RUN_ID/gate.py.
 
-def sandbox_argv(work: Path, cwd: Path, net: bool) -> list[str] | None:
-    """bwrap with only /usr, a few /etc files and the scratch dir; None when bwrap cannot run here."""
+def sandbox_argv(work: Path, cwd: Path) -> list[str] | None:
+    """bwrap, started with an empty environment, with only /usr, a few /etc files and the scratch dir, and no
+    network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible."""
     mode = os.environ.get("GATE_REMOTE_SANDBOX", "bwrap")
     env = {"PATH": REMOTE_PATH, "HOME": str(work / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
     if mode == "env":  # Tests and hosts without user namespaces: a clean environment only, no isolation.
@@ -1020,27 +1044,30 @@ def sandbox_argv(work: Path, cwd: Path, net: bool) -> list[str] | None:
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return None
-    argv = [bwrap, "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
+    argv = ["env", "-i", bwrap, "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--dir", "/etc"]
     for name in SANDBOX_ETC:
         argv += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
-    argv += ["--bind", str(work), str(work), "--chdir", str(cwd), "--unshare-all", *(["--share-net"] if net else []),
+    argv += ["--bind", str(work), str(work), "--chdir", str(cwd), "--unshare-all",
              "--die-with-parent", "--new-session", "--clearenv"]
     for key, value in env.items():
         argv += ["--setenv", key, value]
     return argv
 
 
-def sandbox_works() -> bool:
+def sandbox_problem() -> str:
+    """Why the sandbox cannot run a command here; "" when it can."""
     with tempfile.TemporaryDirectory() as directory:
-        argv = sandbox_argv(Path(directory), Path(directory), False)
+        argv = sandbox_argv(Path(directory), Path(directory))
         if argv is None:
-            return False
+            return "no bwrap"
         try:
-            return subprocess.run([*argv, "/bin/true"], capture_output=True, timeout=20).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+            done = subprocess.run([*argv, "/bin/true"], capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"sandbox: {exc}"
+        why = done.stderr.decode(errors="replace").strip().splitlines()
+        return f"sandbox exit {done.returncode}: {why[-1] if why else ''}" if done.returncode else ""
 
 
 def sweep_remote() -> None:
@@ -1058,15 +1085,23 @@ def sweep_remote() -> None:
             shutil.rmtree(base, ignore_errors=True)
 
 
+def caller_gone(base: Path) -> bool:
+    try:
+        return time.time() - (base / "heartbeat").stat().st_mtime > HEARTBEAT_S
+    except OSError:
+        return True  # the caller has cleaned the run dir
+
+
 def remote_exec(base: Path) -> int:
-    """The runner: the host's own gate around the sandboxed command. Writes the exit code, then removes the tree."""
+    """The runner: the host's own gate around the sandboxed command. Writes the exit code, stays until the caller
+    has read it, then removes the run dir. A caller that stops polling ends the run."""
     (base / "pid").write_text(str(os.getpid()))
     spec = json.loads((base / "spec.json").read_text())
     work = base / "work"
     code = 1
     try:
         with (base / "log").open("ab") as log:
-            sandbox = sandbox_argv(work, work / "tree" / spec["cwd"], spec["net"])
+            sandbox = sandbox_argv(work, work / "tree" / spec["cwd"])
             if sandbox is None:
                 log.write(f"gate: no sandbox (bwrap) on {HOST}; refusing to run.\n".encode())
                 return 1
@@ -1080,7 +1115,20 @@ def remote_exec(base: Path) -> int:
             child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
             for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(signum, lambda number, _frame: child.send_signal(number))
-            code = child.wait()
+            stopped_at = None
+            while True:
+                try:
+                    code = child.wait(timeout=2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if stopped_at is None and caller_gone(base):
+                    log.write(f"\ngate: the caller stopped polling for {HEARTBEAT_S:.0f}s; ending the run.\n".encode())
+                    log.flush()
+                    child.terminate()
+                    stopped_at = time.time()
+                elif stopped_at is not None and time.time() - stopped_at > 20:
+                    child.kill()
             code = 128 - code if code < 0 else code
             if code == 124:
                 log.write(f"\ngate: the time limit of {spec['limit_s']}s on {HOST} ended the run.\n".encode())
@@ -1088,14 +1136,20 @@ def remote_exec(base: Path) -> int:
     finally:
         shutil.rmtree(work, ignore_errors=True)
         staged = base / "code.tmp"
-        staged.write_text(str(code))
-        staged.replace(base / "code")
+        try:
+            staged.write_text(str(code))
+            staged.replace(base / "code")
+        except OSError:
+            pass  # the caller gave up and cleaned the run dir
+        while not caller_gone(base):
+            time.sleep(1)
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def remote_start(base: Path, spec: dict) -> int:
     os.umask(0o077)
     sweep_remote()
-    if sandbox_argv(base, base, False) is None:
+    if sandbox_argv(base, base) is None:
         print(f"no sandbox (bwrap) on {HOST}", file=sys.stderr)
         return 1
     (base / "work/home").mkdir(parents=True)
@@ -1103,11 +1157,14 @@ def remote_start(base: Path, spec: dict) -> int:
         tar.extractall(base / "work/tree", filter="data")
     (base / "tree.tgz").unlink()
     (base / "spec.json").write_text(json.dumps(spec))
+    (base / "heartbeat").touch()
+    cfg = settings()
     runner = [sys.executable, str(base / "gate.py"), "remote-side", "exec", base.name]
     unit = ["systemd-run", "--user", "--quiet", "--collect", f"--unit=gate-remote-{base.name}",
             "--slice=gate-background.slice", "-p", "Nice=10",
             "-p", f"RuntimeMaxSec={spec['limit_s'] + REMOTE_MAX_WAIT_S + 120}",
-            "-p", f"ExecStopPost=/bin/rm -rf {base / 'work'}", "--", *runner]
+            "-p", f"MemoryMax={cfg['remote_memory_max']}", "-p", f"TasksMax={int(cfg['remote_tasks_max'])}",
+            "-p", f"ExecStopPost=/bin/rm -rf {base}", "--", *runner]
     if (LINUX and os.environ.get("GATE_REMOTE_LAUNCH") != "direct" and shutil.which("systemd-run")
             and subprocess.run(unit, stdin=subprocess.DEVNULL, capture_output=True).returncode == 0):
         print(json.dumps({"launch": "systemd"}))
@@ -1122,6 +1179,10 @@ def remote_poll(base: Path, offset: int) -> int:
     if not (base / "spec.json").exists():
         print(json.dumps({"data": "", "next": offset, "code": 137}))
         return 0
+    try:
+        (base / "heartbeat").touch()
+    except OSError:
+        pass
     try:
         pid = int((base / "pid").read_text())
     except (OSError, ValueError):
@@ -1152,10 +1213,11 @@ def remote_probe() -> int:
     cfg = settings()
     held = leases()
     busy = len([l for l in held if l["pool"] in ("heavy", "wait:heavy")])
-    free = 0 if overloads(snapshot(), cfg, "heavy") else int(cfg["heavy_slots"]) - busy
+    free = 0 if overloads(snapshot(), cfg, "heavy") else max(0, int(cfg["heavy_slots"]) - busy)
     gate = HOME / ".local/bin/gate"
+    problem = sandbox_problem() if os.access(gate, os.X_OK) else f"no gate at {gate}"
     print(json.dumps({"host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]), "free": free,
-                      "sandbox": os.access(gate, os.X_OK) and sandbox_works()}))
+                      "sandbox": not problem, "problem": problem}))
     return 0
 
 
@@ -1396,7 +1458,7 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--remote", metavar="auto|MACHINE")
-    p.add_argument("--net", action="store_true", help="with --remote: allow network access")
+    p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # refused: remote runs have no network
     p.add_argument("--time-limit", type=float, metavar="MINUTES", default=settings()["remote_time_limit_minutes"],
                    help="with --remote: end the command after this long")
     p.add_argument("command", nargs=argparse.REMAINDER)

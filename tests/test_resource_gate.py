@@ -502,6 +502,8 @@ class RemoteRunTest(unittest.TestCase):
         hc = self.local / ".local/bin/hc"
         hc.write_text(FAKE_HC)
         hc.chmod(0o755)
+        (self.local / ".config/desk").mkdir(parents=True)
+        (self.local / ".config/desk/machine").write_text("caller-box\n")  # the desk machine name beats the hostname
         self.bots = {"bot-a": self.home(self.root / "m/bot-a", heavy_slots=1),
                      "bot-b": self.home(self.root / "m/bot-b", heavy_slots=3)}
         self.repo = self.root / "work/telegram-control"
@@ -559,7 +561,7 @@ class RemoteRunTest(unittest.TestCase):
         self.assertNotIn("gone.txt", listed)
         self.assertIn("\n0\n", listed)  # a clean one-commit git repo of the shipped tree
         lease = json.loads(done.stdout.strip().splitlines()[-1])
-        self.assertEqual((lease["source"], lease["name"]), (f"{gate.HOST}:{self.repo}", f"telegram-control@{gate.HOST}"))
+        self.assertEqual((lease["source"], lease["name"]), (f"caller-box:{self.repo}", "telegram-control@caller-box"))
         self.assertEqual(self.leftovers("bot-b"), [])  # its own run dir and the stale one
         self.assertEqual(self.leftovers("bot-a"), [])
 
@@ -596,9 +598,23 @@ class RemoteRunTest(unittest.TestCase):
             with self.subTest(env=env):
                 done = self.gate("--remote", "auto", "echo here; exit 4", **env)
                 self.assertEqual((done.returncode, done.stdout), (4, "here\n"), done.stderr)
-                self.assertIn(f"running on {gate.HOST}'s gate instead", done.stderr)
-        done = self.gate("--remote", "bot-a", "exit 5", FAKE_HC_DOWN="bot-a")
-        self.assertEqual(done.returncode, 5)
+                self.assertIn("running on caller-box's gate instead", done.stderr)
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "remote_order": ["caller-box"]}))
+        done = self.gate("--remote", "auto", "echo here")
+        self.assertEqual(done.stdout, "here\n")
+        self.assertIn("remote_order lists no machine but caller-box", done.stderr)
+
+    def test_a_named_machine_that_cannot_run_it_fails_with_the_reason(self):
+        done = self.gate("--remote", "bot-a", "echo here", FAKE_HC_DOWN="bot-a")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("cannot run remotely: bot-a: exit 1: hc: machine is not connected", done.stderr)
+
+    def test_network_is_refused(self):
+        done = self.gate("--remote", "bot-a", "--net", "echo here")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("remote runs have no network; run locally if a test needs it", done.stderr)
+        self.assertEqual(self.leftovers("bot-a"), [])
 
     def test_only_tooling_repos_may_run_remotely(self):
         subprocess.run(["git", "-C", str(self.repo), "remote", "set-url", "origin", "git@github.com:x/private-app.git"], check=True)
@@ -636,33 +652,46 @@ class RemoteRunTest(unittest.TestCase):
         self.assertFalse(gate.alive(pid))
         self.assertEqual(self.leftovers("bot-a"), [])
 
+    def test_a_caller_that_stops_polling_ends_the_remote_run_and_its_run_dir(self):
+        env = {**self.env, "GATE_REMOTE_HEARTBEAT_S": "3"}
+        caller = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo $$; exec sleep 60"],
+                                  cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        pid = int(caller.stdout.readline())
+        caller.kill()
+        caller.wait()
+        caller.stdout.close()
+        deadline = time.time() + 30
+        while (gate.alive(pid) or self.leftovers("bot-a")) and time.time() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(gate.alive(pid))
+        self.assertEqual(self.leftovers("bot-a"), [])
+
 
 class SandboxTest(unittest.TestCase):
     def test_bwrap_shows_only_usr_some_of_etc_and_the_scratch_dir(self):
         work = Path("/scratch/run")
         with unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"), \
                 unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
-            argv = gate.sandbox_argv(work, work / "tree", net=False)
-            networked = gate.sandbox_argv(work, work / "tree", net=True)
+            argv = gate.sandbox_argv(work, work / "tree")
         binds = [argv[i + 1] for i, arg in enumerate(argv) if arg in ("--bind", "--ro-bind", "--ro-bind-try")]
         self.assertEqual(binds, ["/usr", *(f"/etc/{name}" for name in gate.SANDBOX_ETC), str(work)])
         for flag in ("--unshare-all", "--clearenv", "--die-with-parent"):
             self.assertIn(flag, argv)
         self.assertNotIn("--share-net", argv)
-        self.assertIn("--share-net", networked)
+        self.assertEqual(argv[:3], ["env", "-i", "/usr/bin/bwrap"])  # bwrap is PID 1 inside; its environ is visible
         env = {argv[i + 1]: argv[i + 2] for i, arg in enumerate(argv) if arg == "--setenv"}
         self.assertEqual(env["HOME"], "/scratch/run/home")
 
-    @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and gate.sandbox_works(), "needs a working bwrap")
+    @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and not gate.sandbox_problem(), "needs a working bwrap")
     def test_bwrap_hides_home_and_network(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             (work / "tree").mkdir()
-            script = ("import os, socket\nprint(os.path.exists(%r))\n"
+            script = ("import os, socket\nprint(os.path.exists(%r))\nprint(repr(open('/proc/1/environ').read()))\n"
                       "try:\n    socket.create_connection(('1.1.1.1', 53), 2)\nexcept OSError:\n    print('offline')") % str(Path.home())
-            out = subprocess.run([*gate.sandbox_argv(work, work / "tree", net=False), "python3", "-c", script],
+            out = subprocess.run([*gate.sandbox_argv(work, work / "tree"), "python3", "-c", script],
                                  capture_output=True, text=True, timeout=20)
-        self.assertEqual((out.returncode, out.stdout), (0, "False\noffline\n"), out.stderr)
+        self.assertEqual((out.returncode, out.stdout), (0, "False\n''\noffline\n"), out.stderr)
 
 
 if __name__ == "__main__":
