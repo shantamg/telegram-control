@@ -2859,6 +2859,7 @@ def register_group_command(args: argparse.Namespace) -> None:
             git_repository_root=git_repository_root,
             provider=args.provider,
             chat_id=args.chat_id,
+            replace=bool(getattr(args, "replace", False)),
         )
     print(json.dumps(registration, ensure_ascii=False))
 
@@ -3809,6 +3810,10 @@ def build_parser() -> argparse.ArgumentParser:
     register_group_parser.add_argument("--provider", choices=("codex", "claude"))
     register_group_parser.add_argument(
         "--chat-id", type=int, help="The group's chat ID, when known; it then matches by ID, not title.",
+    )
+    register_group_parser.add_argument(
+        "--replace", action="store_true",
+        help="Change an existing unbound registration. A bound one needs its group removed first.",
     )
     register_group_parser.add_argument("--list", action="store_true", help="Print every registration.")
     register_group_parser.set_defaults(function=register_group_command)

@@ -9,7 +9,7 @@ Telegram account can press.
 ## Register (on the receiver)
 
 ```sh
-./telegram_control.py register-group --name "Water" --folder ~/telegram/water [--provider codex] [--chat-id -100…]
+./telegram_control.py register-group --name "Water" --folder ~/telegram/water [--provider codex] [--chat-id -100…] [--replace]
 ./telegram_control.py register-group --list
 ```
 
@@ -17,10 +17,16 @@ Telegram account can press.
   the private config; the home folder by default), and pass the same workspace
   check as `/bind`. Git metadata is recorded only when the folder is exactly a
   repository root.
+- The name is the group's title. Control characters (including NUL), DEL,
+  C1 controls, and bidirectional embedding, override, isolate and mark
+  characters are refused, as when a group is authorized.
 - The registration is a `controller_state` row (`forum_registration:<title>`).
   There is no schema change, and older code ignores the row.
-- Registering the same title again replaces an unbound registration. A bound
-  one can only be repeated unchanged: moving it means revoking the group first.
+- Registering the same title again unchanged does nothing. Changing an unbound
+  registration (another folder, provider or chat ID) needs `--replace`. A bound
+  one (pinned to a chat that holds an active workspace on its folder) can only
+  be repeated unchanged: moving it means removing that group first with
+  `/removegroup`, which releases the pin.
 
 ## Which group matches
 
@@ -41,13 +47,32 @@ Telegram account can press.
 | Adds the bot to the group (the `new_chat_members` service message he sent) | "Set up <group> for this workspace?" with the registered folder and **Authorize and bind**: one tap authorizes and binds |
 | Sends any first message in an unauthorized registered group | The same card |
 | Taps **Authorize forum** on the generic welcome card | "✅ <group> is authorized.", then "Bind <group> to this workspace?" with the folder |
-| Sends a bare `/bind` in an authorized group with no folder | "Bind <group> to this workspace?" with the folder |
+| Sends a bare `/bind` in an authorized group with no folder | "Bind <group> to this workspace?" with the folder. This also works with the Control agent enabled; there, any other text (a path or a description) still goes to Control, and a bare `/bind` in an unregistered group gets today's reply. |
 | `/bind <path>` | Today's flow with that path; the registration is not used |
 
 The card says "This folder was registered for this group with register-group."
-After the tap, the bind is the ordinary one (`authorize_and_bind_forum_workspace`),
-and the registration is pinned to the group's chat ID, so a later rename or a
-lookalike group cannot claim it.
+The card's buttons carry the registration exactly as it was shown.
+
+## When the owner taps
+
+1. The folder is validated again and must still lie inside the discovery roots.
+2. In the one transaction that authorizes and binds the group
+   (`authorize_and_bind_forum_workspace`), the registration is re-read and
+   pinned to the group's chat ID. Nothing is bound, and the group is not
+   authorized, when:
+   - the registration is already pinned to another chat (two groups with the
+     same title were both prompted, and the other was confirmed first);
+   - the registration changed since the card was shown, or is gone;
+   - the folder is meanwhile another active group's workspace;
+   - the pin cannot be written.
+3. On a refusal the owner reads "❌ Nothing was bound." and the reason, and the
+   card's buttons are cleared. He is then offered what holds now: the current
+   registration's card if there is one, otherwise the generic welcome card (for
+   a group that was not yet authorized) or the typed-path request.
+
+Once pinned, a later rename or a lookalike group cannot claim the
+registration. Removing the group (`/removegroup`) releases the pin in the same
+transaction that revokes it, so the title matches again.
 
 ## Not supported, and why
 
@@ -68,14 +93,22 @@ lookalike group cannot claim it.
 `tests/test_forum_registration.py`:
 
 - Store: title matching, the chat-ID pin, a folder already bound elsewhere,
-  pin-on-bind and refusing to move a bound registration, invalid input.
+  pin-on-bind and refusing to move a bound registration, invalid input and
+  control or bidi characters in names, `--replace` for an unbound one, a bind
+  refused when the registration is pinned elsewhere or changed, and
+  `/removegroup` releasing the pin.
 - Handler:
   - Bot added → prefilled card → the owner's tap binds and pins the chat.
-  - Bare `/bind` after authorization → prefilled card.
+  - Bare `/bind` after authorization → prefilled card, with or without the
+    Control agent.
+  - Two same-title groups both prompted, both tapped: only the first binds;
+    the second is told why and offered the generic card.
+  - A registration changed, or a folder that left the discovery roots, between
+    the card and the tap: refused and re-offered.
   - An unregistered group keeps the typed path.
   - A folder outside the discovery roots is not offered.
-- CLI: `register-group` writes and lists, and refuses a folder outside the
-  roots.
+- CLI: `register-group` writes and lists, refuses a folder outside the roots,
+  needs `--replace` to re-point, and refuses a bidi-override name.
 
 The full suite (`python3 -m unittest discover -s tests`) shows the same 4
 speech-runtime failures as `main` and no new ones.

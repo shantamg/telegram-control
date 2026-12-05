@@ -3906,6 +3906,21 @@ rebuild: a mixed-version schema change for the running daemons. Every change
 here is handler-side or CLI-side and reaches no daemon code, so no restart is
 needed. The flow and its verification are in `docs/FLOW.md`.
 
-Verified: `tests/test_forum_registration.py`, 10 tests, all OK. The full suite
+Review fixes (same month). The tap, not the prompt, is where a registration is
+claimed: `authorize_and_bind_forum_workspace(registration=<snapshot>)` re-reads
+the row inside its `BEGIN IMMEDIATE` and raises `ForumRegistrationConflict`
+(rolling back the authorization too) when it is pinned to another chat,
+changed since the card, or its folder is another active workspace. Two
+same-title groups prompted together therefore cannot both bind it; the handler
+also re-checks the discovery roots, says why nothing was bound, and re-offers
+whatever is valid now. `teardown_forum_workspace` clears any pin on the
+removed chat. `register-group` now needs `--replace` to change an existing
+unbound registration, and refuses names with control or bidi characters. A
+bare `/bind` offers a registered folder with the Control agent enabled too.
+Callback payloads now carry the registration snapshot (a dict) instead of its
+name; the branch was never merged, so no older payload exists.
+
+Verified: `tests/test_forum_registration.py`, 20 tests, all OK, each new test
+failing before its fix. The full suite
 has 742 tests; the same 4 voice/speech failures occur on `main` (732) under a
 temporary HOME without the speech runtime, and there are no new ones.
