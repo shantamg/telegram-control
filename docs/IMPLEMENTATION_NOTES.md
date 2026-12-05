@@ -3878,3 +3878,34 @@ This does not change isolation or stop behavior for jobs. A remote heavy run
 still has a destination-host heavy slot, time and process limits, and the
 systemd memory cap where supported. The remote runner streams an end reason
 back to the invoking tool without ending the Herdr session.
+
+## Registered groups: one-tap bind of a known folder (December 2026)
+
+The owner asked not to look up or type known folders when binding groups.
+`telegram_control.py register-group --name <title> --folder <path>` records a
+`forum_registration:<title>` row in `controller_state`; there is no schema
+change. The handler offers it through the existing confirmation card
+(`send_forum_binding_prompt`, the same path as the installer's seed). Four
+moments trigger it:
+
+- the owner's `new_chat_members` service message that adds the bot;
+- a first message in an unauthorized group;
+- the `authorize_forum` tap;
+- a bare `/bind`.
+
+A registration pinned to a chat ID matches only that chat. An unpinned one
+matches an exact title (case and spacing aside), unless its folder is another
+active group's workspace or no longer validates within the discovery roots.
+Anything else falls back to the typed path. The confirmed bind pins the
+registration to the chat ID (`mark_forum_registration_bound`). The owner's tap
+is still required.
+
+`my_chat_member` was considered and left out. Collecting it needs a new
+`inbox_jobs.kind`, which the column's CHECK constraint turns into a table
+rebuild: a mixed-version schema change for the running daemons. Every change
+here is handler-side or CLI-side and reaches no daemon code, so no restart is
+needed. The flow and its verification are in `docs/FLOW.md`.
+
+Verified: `tests/test_forum_registration.py`, 10 tests, all OK. The full suite
+has 742 tests; the same 4 voice/speech failures occur on `main` (732) under a
+temporary HOME without the speech runtime, and there are no new ones.

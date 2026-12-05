@@ -13765,6 +13765,180 @@ class DurableStore:
         )
         return True
 
+    FORUM_REGISTRATION_PREFIX = "forum_registration:"
+
+    @staticmethod
+    def _registration_name(display_name: str) -> str:
+        return " ".join(str(display_name).strip().split())
+
+    def register_forum_project(
+        self,
+        *,
+        display_name: str,
+        project_path: str,
+        working_directory: Optional[str] = None,
+        git_repository_root: Optional[str] = None,
+        provider: Optional[str] = None,
+        chat_id: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Record the private forum a known project expects, before it is bound.
+
+        The group's chat ID usually does not exist yet, so a registration is
+        matched first by a recorded chat ID and otherwise by the group's exact
+        title. Binding still needs the owner's tap; a registration only fills
+        in the folder he would otherwise type. Kept in controller_state, which
+        older code ignores, so no schema change is needed.
+        """
+        name = self._registration_name(display_name)
+        workspace = str(project_path)
+        workdir = str(working_directory or project_path)
+        git_root = str(git_repository_root) if git_repository_root is not None else None
+        if (
+            not name
+            or len(name) > 128
+            or not Path(workspace).is_absolute()
+            or not Path(workdir).is_absolute()
+            or (git_root is not None and not Path(git_root).is_absolute())
+            or provider not in (None, "codex", "claude")
+            or (chat_id is not None and int(chat_id) >= 0)
+        ):
+            raise StoreError("Forum project registration is invalid.")
+        registration = {
+            "display_name": name,
+            "project_path": workspace,
+            "working_directory": workdir,
+            "git_repository_root": git_root,
+            "provider": provider,
+            "chat_id": int(chat_id) if chat_id is not None else None,
+        }
+        key = self.FORUM_REGISTRATION_PREFIX + name.casefold()
+        timestamp = time.time() if now is None else float(now)
+        owns_transaction = not self.connection.in_transaction
+        if owns_transaction:
+            self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute(
+                "SELECT value FROM controller_state WHERE key = ?", (key,)
+            ).fetchone()
+            if row is not None:
+                current = json.loads(str(row["value"]))
+                bound_chat = current.get("chat_id")
+                unchanged = {k: v for k, v in current.items() if k != "chat_id"} == {
+                    k: v for k, v in registration.items() if k != "chat_id"
+                }
+                if bound_chat is not None and (
+                    not unchanged
+                    or (chat_id is not None and int(chat_id) != int(bound_chat))
+                ):
+                    raise StoreError(
+                        f"{name} is already registered and bound to chat {bound_chat}."
+                    )
+                if bound_chat is not None:
+                    registration["chat_id"] = int(bound_chat)
+            self.connection.execute(
+                """
+                INSERT INTO controller_state(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(registration, separators=(",", ":"), sort_keys=True), timestamp),
+            )
+            if owns_transaction:
+                self.connection.execute("COMMIT")
+        except BaseException:
+            if owns_transaction:
+                self.connection.execute("ROLLBACK")
+            raise
+        return registration
+
+    def forum_registrations(self) -> list[dict[str, Any]]:
+        """Every registered project, unreadable rows skipped."""
+        registrations = []
+        for row in self.connection.execute(
+            "SELECT value FROM controller_state WHERE key LIKE ? ORDER BY key",
+            (self.FORUM_REGISTRATION_PREFIX + "%",),
+        ):
+            try:
+                value = json.loads(str(row["value"]))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(value, dict) and value.get("display_name") and value.get("project_path"):
+                registrations.append(value)
+        return registrations
+
+    def registered_project_for_forum(
+        self,
+        *,
+        chat_id: int,
+        display_name: str,
+    ) -> Optional[dict[str, Any]]:
+        """The one registration this forum may claim, or None when unknown or ambiguous.
+
+        A registration pinned to this chat ID wins. Otherwise only an unpinned
+        registration whose name is exactly the group's title (case and spacing
+        aside) matches, and only when its folder is not already some other
+        active forum's workspace.
+        """
+        registrations = self.forum_registrations()
+        pinned = [r for r in registrations if r.get("chat_id") is not None and int(r["chat_id"]) == int(chat_id)]
+        if len(pinned) == 1:
+            return pinned[0]
+        if pinned:
+            return None
+        title = self._registration_name(display_name).casefold()
+        named = [
+            r for r in registrations
+            if r.get("chat_id") is None and self._registration_name(r["display_name"]).casefold() == title
+        ]
+        if len(named) != 1:
+            return None
+        taken = self.connection.execute(
+            """
+            SELECT 1 FROM forum_workspaces
+            WHERE project_path = ? AND state = 'active' AND chat_id != ?
+            """,
+            (str(named[0]["project_path"]), int(chat_id)),
+        ).fetchone()
+        return None if taken is not None else named[0]
+
+    def mark_forum_registration_bound(
+        self,
+        *,
+        chat_id: int,
+        display_name: str,
+        project_path: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Pin a registration to the chat ID its confirmed bind used, once."""
+        key = self.FORUM_REGISTRATION_PREFIX + self._registration_name(display_name).casefold()
+        row = self.connection.execute(
+            "SELECT value FROM controller_state WHERE key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            registration = json.loads(str(row["value"]))
+        except (TypeError, ValueError):
+            return False
+        if (
+            not isinstance(registration, dict)
+            or str(registration.get("project_path", "")) != str(project_path)
+            or (registration.get("chat_id") is not None and int(registration["chat_id"]) != int(chat_id))
+        ):
+            return False
+        registration["chat_id"] = int(chat_id)
+        self.connection.execute(
+            "UPDATE controller_state SET value = ?, updated_at = ? WHERE key = ?",
+            (
+                json.dumps(registration, separators=(",", ":"), sort_keys=True),
+                time.time() if now is None else float(now),
+                key,
+            ),
+        )
+        return True
+
     def request_controller_restart(
         self,
         reason: str = "",
