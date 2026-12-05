@@ -3577,7 +3577,8 @@ and runs CMD there, in that host's own gate:
 - **Use the installed destination runner.** Each call invokes
   `~/.local/bin/gate remote-v2` through the existing authenticated `hc exec`
   connection. The probe verifies protocol 2, an enabled gate, Linux systemd
-  support and the sandbox. The request carries a bounded JSON spec and tar.gz
+  support and the sandbox. New callers also require the destination to
+  advertise workspace and log limits. The request carries a bounded JSON spec and tar.gz
   data only. The destination validates the repository label, working-directory
   path, run duration, upload offsets, compressed and expanded sizes, file
   count and archive paths. It stages up to 16 jobs with up to 64 MiB compressed

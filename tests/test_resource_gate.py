@@ -752,6 +752,17 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (1, ""))
         self.assertIn("unsupported protocol", done.stderr)
 
+    def test_destination_without_write_limits_is_refused_before_staging(self):
+        lost = self.bots["bot-a"] / ".local/bin/gate"
+        probe = {"protocol": 2, "host": "bot-a", "cpus": 2, "heavy_slots": 1, "free": 1, "sandbox": True}
+        lost.write_text("#!/bin/sh\necho '" + json.dumps(probe) + "'\n")
+        done = self.gate("--remote", "bot-a", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("does not enforce workspace and log limits", done.stderr)
+        calls = [json.loads(row) for row in (self.root / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual([call["argv"][4] for call in calls], ["probe"])
+        self.assertEqual(self.leftovers("bot-a"), [])
+
     def test_disabled_destination_gate_refuses_before_staging(self):
         (self.bots["bot-a"] / ".config/resource-gate/off").touch()
         done = self.gate("--remote", "bot-a", "echo should-not-run")

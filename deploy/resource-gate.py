@@ -978,6 +978,8 @@ def probe(machine: str) -> tuple[dict | None, str]:
         return None, "invalid runner response"
     if done.returncode != 0 or found.get("protocol") != 2 or found.get("sandbox") is not True:
         return None, found.get("problem") or f"exit {done.returncode}: {why[-1] if why else 'incompatible runner or no sandbox'}"
+    if found.get("bounded_writes") is not True:
+        return None, "destination runner does not enforce workspace and log limits"
     if any(type(found.get(key)) is not int or found[key] < 0 for key in ("free", "heavy_slots", "cpus")):
         return None, "invalid resource counts from runner"
     return found, ""
@@ -1537,7 +1539,7 @@ def remote_probe() -> int:
     free = 0 if overloads(snapshot(), cfg, "heavy") else max(0, int(cfg["heavy_slots"]) - busy)
     problem = remote_support_problem()
     print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]),
-                      "free": free, "sandbox": not problem, "problem": problem}))
+                      "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True}))
     return 0
 
 
