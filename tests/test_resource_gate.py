@@ -213,20 +213,48 @@ class SummaryTest(unittest.TestCase):
     """A lease, a wait marker and `gate status` hold the command's summary, never its text."""
     EXAMPLES = {
         "npm test": "npm test",
-        "cd app && pnpm --filter web run typecheck": "pnpm",
-        "CI=1 FOO_SECRET=invented sudo -u bob env -u X nice -n 5 timeout 60 python3 -m pytest -q": "python3 -m",
-        "git push origin main": "git push origin",
-        "bash -lc 'MY_SECRET=invented make'": "bash -c",
-        "sh -c 'cat x'": "sh -c",
-        "tool -p invented": "tool -p",
+        "cd app && pnpm --filter web run typecheck": "pnpm run typecheck",
+        "CI=1 FOO_SECRET=invented sudo -u bob env -u X nice -n 5 timeout 60 python3 -m pytest -q": "python3 -m pytest",
+        "git push origin main": "git push",
+        "bash -lc 'MY_SECRET=invented make'": "bash -c make",
+        "bash -lc 'cd x && make check'": "bash -c make check",
+        "sh -c 'cat x'": "sh -c cat",
+        "cargo test -p invented": "cargo test -p",
         "echo invented | docker login --password-stdin": "echo",
         "make -j8 all": "make",
-        "gh secret set FOO --body invented": "gh secret set",
+        "make -j4 test": "make test",
+        "gh secret set FOO --body invented": "gh",
         "MY_SECRET=$(echo invented) make test": "make test",
         "A=1;MY_SECRET=invented;make": "make",
-        "./node_modules/.bin/tsc -b": "tsc -b",
+        "/usr/local/bin/tsc -b": "tsc",
+        "npm run test:unit": "npm run",
+        # not installed here, or not a plain lowercase name: the program is "?"
+        "invented run": "?",
+        "AKIAINVENTED0EXAMPLE list": "?",
+        "/opt/invented/bin/tool run": "?",
+        # a wrapper option the gate does not know: its value could be taken for the program
+        "env -P invented ls": "?",
+        "flock lock -c 'curl -u u:invented'": "?",
+        "sudo --chdir invented ls": "ls",
         "": "",
     }
+    INSTALLED = {"npm", "pnpm", "python3", "git", "bash", "sh", "cat", "make", "cargo", "echo", "docker", "gh", "ls",
+                 "/usr/local/bin/tsc", "curl", "bw", "mysqladmin", "redis-cli", "openssl", "ssh", "xargs", "psql"}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name) / "resource-gate"
+        for patch in (unittest.mock.patch.object(gate, "STATE", self.state),
+                      unittest.mock.patch.object(gate.shutil, "which",
+                                                 lambda name: name if name in self.INSTALLED else None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fingerprint(self, command: str) -> str:
+        key = (self.state / "summary.key").read_bytes()
+        return "fp:" + __import__("hmac").new(key, command.encode(), "sha256").hexdigest()[:10]
+
     S = "Zq9fakeVAL7x"  # the verifier's invented secrets, from its two round-two harnesses
     L = "q" * 20
     HARNESS_ONE = {
@@ -360,23 +388,75 @@ class SummaryTest(unittest.TestCase):
         "header many": "auth: x " * 1250, "-u many": "-u a:b " * 1400, "AKIA run": "AKIA" * 2500,
     }
 
-    # Runs of the harnesses' invented values; a 10-hex digest holding one of these is a 1 in 10^10 chance.
-    MARKERS = [S, S.lower(), "Zq9", *(char * 10 for char in "qABcdeFGhj")]
+    W = "hunterhorse"  # round three: a lowercase word that passed a shape check
+    HARNESS_THREE = {
+        "program=literal token": "ghp_INVENTED0123abcdXYZ --x",
+        "program=AKIA": "AKIAINVENTED0EXAMPLE list",
+        "abs path secret dir": "/opt/ghp_INVENTED0123abcd/bin/tool run",
+        "lowercase positional": f"bw unlock {W}",
+        "mysqladmin password": f"mysqladmin password {W}",
+        "redis auth": f"redis-cli auth {W}",
+        "openssl passwd": f"openssl passwd {W}",
+        "lowercase program": f"{W} run",
+        "xargs": f"xargs {W}",
+        "nohup": f"nohup {W} run",
+        "time": f"time {W}",
+        "stdbuf -oL": f"stdbuf -oL {W}",
+        "ssh host cmd": f"ssh prodhost {W}",
+        "sudo --chdir": f"sudo --chdir {W} ls",
+        "env -P": f"env -P {W} ls",
+        "flock -c": f"flock lock -c 'curl -u u:{W}'",
+        "git word": f"git {W}",
+        "bash -c word": f"bash -c '{W} run'",
+        "wrapped dir": f"/opt/{W}/bin/psql x",
+    }
 
-    def test_the_summary_is_the_program_and_subcommand_words_and_a_hash(self):
+    # Runs of the harnesses' invented values; a 10-hex fingerprint holding one of these is a 1 in 10^10 chance.
+    MARKERS = [S, S.lower(), "Zq9", "INVENTED", W, *(char * 10 for char in "qABcdeFGhj")]
+
+    def test_the_summary_is_the_program_and_allowlisted_words_and_a_fingerprint(self):
         for command, words in self.EXAMPLES.items():
             with self.subTest(command=command):
-                digest = "sha:" + __import__("hashlib").sha256(command.encode()).hexdigest()[:10]
-                self.assertEqual(gate.command_summary(command), f"{words} {digest}".strip())
+                summary = gate.command_summary(command)
+                self.assertEqual(summary, f"{words} {self.fingerprint(command)}".strip())
 
-    def test_runs_that_differ_only_in_a_secret_share_the_words_not_the_hash(self):
+    def test_runs_that_differ_only_in_a_secret_share_the_words_not_the_fingerprint(self):
         one, two = (gate.command_summary(f"FOO_SECRET={value} npm test") for value in ("invented-1", "invented-2"))
         self.assertEqual((one.split()[:2], two.split()[:2]), (["npm", "test"], ["npm", "test"]))
         self.assertNotEqual(one, two)
 
+    def test_the_fingerprint_key_is_private_to_this_machine(self):
+        command = "MY_SECRET=invented npm test"
+        first = gate.command_summary(command)
+        key = self.state / "summary.key"
+        self.assertEqual((len(key.read_bytes()), key.stat().st_mode & 0o777), (32, 0o600))
+        self.assertEqual(gate.command_summary(command), first)
+        self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["summary.key"])
+        key.write_bytes(os.urandom(32))  # another machine's key: the same line has another fingerprint
+        self.assertNotEqual(gate.command_summary(command), first)
+        self.assertNotIn(__import__("hashlib").sha256(command.encode()).hexdigest()[:10], first)
+
+    def test_nested_substitutions_take_linear_time(self):
+        command = "X=" + "$(echo " * 20000 + ")" * 20000 + " npm test"
+        started = time.monotonic()
+        self.assertEqual(gate.command_summary(command).split()[:2], ["npm", "test"])
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_the_busiest_processes_show_their_summary_not_their_arguments(self):
+        ps = (f"  4242 99.0 sh -c GH_TOKEN=ghp_INVENTEDinvented0123; while :; do :; done\n"
+              f"  4343 75.0 /opt/{self.S}/bin/tool --token {self.S}\n")
+        with unittest.mock.patch.object(gate.subprocess, "check_output", return_value=ps):
+            lines = gate.busiest()
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"pid 4242 .* sh -c$")
+        self.assertRegex(lines[1], r"pid 4343 .* \?$")
+        for line in lines:
+            self.assertNotIn("INVENTED", line)
+            self.assertNotIn(self.S, line)
+
     def test_no_invented_secret_from_the_harnesses_reaches_a_stored_record(self):
-        cases = {**self.HARNESS_ONE, **self.HARNESS_TWO, **self.HARNESS_LONG}
-        self.assertEqual(len(cases), 64 + 48 + 18)
+        cases = {**self.HARNESS_ONE, **self.HARNESS_TWO, **self.HARNESS_LONG, **self.HARNESS_THREE}
+        self.assertEqual(len(cases), 64 + 48 + 18 + len(self.HARNESS_THREE))
         with tempfile.TemporaryDirectory() as root:
             for name, command in cases.items():
                 with self.subTest(case=name):
@@ -489,8 +569,9 @@ class GateProcessTest(unittest.TestCase):
         shown = self.gate("run", "--", command)
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertNotIn("invented", shown.stdout)
-        self.assertEqual(json.loads(shown.stdout)["command"], gate.command_summary(command))
-        self.assertRegex(json.loads(shown.stdout)["command"], r"^sh -c sha:[0-9a-f]{10}$")
+        with unittest.mock.patch.object(gate, "STATE", Path(self.env["XDG_STATE_HOME"]) / "resource-gate"):
+            self.assertEqual(json.loads(shown.stdout)["command"], gate.command_summary(command))
+        self.assertRegex(json.loads(shown.stdout)["command"], r"^sh -c cat fp:[0-9a-f]{10}$")
 
     def test_capacity_launch_ignores_heavy_slots_but_refuses_host_pressure(self):
         launch = self.capacity_launch()

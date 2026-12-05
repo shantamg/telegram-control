@@ -26,6 +26,7 @@ from pathlib import Path
 
 REDACTED = "[redacted]"
 MAX_FIELD = 4096  # longer fields are cut first, which bounds the time a line takes
+MAX_PASSES = 8  # a field still changing after this many passes is replaced whole
 _R = re.escape(REDACTED)
 _VALUE = r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|'"()<>]+)"""  # a header value: it sits inside quotes
 _SECRET_WORD = (r"(?:secret|token|passw(?:or)?d|pgpass|api[_-]?key|access[_-]?key|private[_-]?key|auth|credential"
@@ -57,8 +58,17 @@ class _Quotes:
         return self.state
 
 
+# The next character that can change each quote state: a backslash, the closing quote, or (outside quotes) an opener
+_QUOTE_STOPS = {None: re.compile(r"""[\\'"$]"""), '"': re.compile(r'[\\"]'), "$'": re.compile(r"[\\']"),
+                "'": re.compile("'")}
+
+
 def _scan_quotes(text: str, i: int, end: int, state: str | None) -> tuple[str | None, int]:
     while i < end:
+        stop = _QUOTE_STOPS[state].search(text, i, end)
+        if not stop:
+            return state, end
+        i = stop.start()
         c = text[i]
         if state in (None, '"', "$'") and c == "\\":
             i += 2
@@ -179,10 +189,36 @@ def _json_value(match: re.Match) -> str:
     return f"{match[1]}{REDACTED}"
 
 
+class _NamedPattern:
+    """A pattern that holds a secret only when its captured name matches `name`. The regex finds each candidate
+    name in one linear pass (the lookahead and backreference keep it from backtracking), and the name is checked
+    once, instead of every secret word being tried at every character of a long word. Matches as re.finditer and
+    re.sub would with the name test inside the regex: a candidate that fails is retried from its next character."""
+
+    def __init__(self, pattern: str, group: int, name: str):
+        self.pattern, self.group, self.name = re.compile(pattern, re.I), group, re.compile(name, re.I)
+
+    def finditer(self, text: str):
+        pos = 0
+        while pos <= len(text) and (match := self.pattern.search(text, pos)):
+            if self.name.fullmatch(match[self.group]):
+                yield match
+                pos = max(match.end(), match.start() + 1)
+            else:
+                pos = match.start() + 1
+
+    def sub(self, replacement: str, text: str) -> str:
+        out, pos = [], 0
+        for match in self.finditer(text):
+            out += [text[pos:match.start()], match.expand(replacement)]
+            pos = match.end()
+        return "".join(out) + text[pos:]
+
+
 # A match ends where a secret shell word starts; the word, found by _word_end, goes to the function
 _WORD_REDACTIONS = [
     # NAME=value, --api-key=value, ?token=value: a name holding a secret word
-    (re.compile(rf"(?<![\w.-]){_SECRET_NAME}=", re.I), _whole),
+    (_NamedPattern(rf"(?<![\w.-])(?=([\w.-]+))\1=", 1, rf"{_SECRET_NAME}"), _whole),
     # --token value, -password value (not --token --next-flag)
     (re.compile(rf"(?<![\w-])--?{_SECRET_FLAG}\s+(?!-)", re.I), _whole),
     # openssl's pass:value
@@ -199,8 +235,9 @@ _REDACTIONS = [
     (re.compile(rf'("{_SECRET_NAME}"\s*:\s*)({_R}|"(?:[^"\\]|\\.)*"?|[^\s,}}\]\'"]+)', re.I), _json_value),
     (re.compile(rf'(\\"{_SECRET_NAME}\\"\s*:\s*)({_R}|\\"(?:(?!\\")[^"])*(?:\\")?|[^\s,}}\]\\\'"]+)', re.I), _json_value),
     # Header-style `X-Api-Key: value`, `Authorization: Basic value`
-    (re.compile(rf"((?<![\w-])[\w-]*{_SECRET_WORD}[\w-]*:\s*(?:(?:Bearer|Basic|Token)\s+)?)(?!//)"
-                rf"(?!{_R})(?!(?:Bearer|Basic|Token)\s){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
+    (_NamedPattern(rf"((?<![\w-])(?=([\w-]+))\2:\s*(?:(?:Bearer|Basic|Token)\s+)?)(?!//)"
+                   rf"(?!{_R})(?!(?:Bearer|Basic|Token)\s){_VALUE}", 2, rf"[\w-]*{_SECRET_WORD}[\w-]*"),
+     rf"\g<1>{REDACTED}"),
     (re.compile(rf"(\bBearer\s+)(?!{_R})[^\s'\"]+", re.I), rf"\g<1>{REDACTED}"),
     # Token shapes, also glued to what comes before (X=abcghp_...)
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{20,}"
@@ -231,7 +268,9 @@ def redact(command: str) -> str:
     """The command with secret values replaced by [redacted]: the whole shell word after a secret-named assignment
     or flag, curl -u's and a URL's password, a token in a URL, JSON secret keys' values, Bearer tokens, known token
     shapes, and -p<password> for mysql and sshpass. Names, flags and the rest of the line stay. A field is cut to
-    MAX_FIELD characters before and after, which bounds its time. Idempotent. Best effort, and known to miss: a
+    MAX_FIELD characters, which bounds its time. Idempotent: a pass and the cut repeat until
+    neither changes anything (a cut can leave a new partial match, such as `Authorization:Be`), and a field that
+    has not settled after MAX_PASSES becomes [redacted] whole. Best effort, and known to miss: a
     secret that is only a positional argument or input (SQL in a heredoc, `gh secret set --body v`, `echo v |
     docker login --password-stdin`), names it does not know (PASSPHRASE, SIGNING_KEY_PEM, DB_PASS_PLAIN, -P),
     JSON beyond a flat "key": value (arrays, nested escapes, \\u-escaped keys), userinfo without a scheme, and
@@ -239,7 +278,7 @@ def redact(command: str) -> str:
     TOKENIZERS_PARALLELISM=false, `name:value` where the name holds auth or token). The gate itself stores no command text for this
     reason; this is only for cleaning what an earlier gate wrote."""
     command = command[:MAX_FIELD]
-    for _ in range(4):  # one pass can expose another match (a quote it closed); repeat until nothing changes
+    for _ in range(MAX_PASSES):
         before = command
         for pattern, replacement in _REDACTIONS:
             command = pattern.sub(replacement, command)
@@ -247,9 +286,10 @@ def redact(command: str) -> str:
             command = _redact_words(pattern, replace, command)
         if _GLUED_P.search(command):
             command = _GLUED_PASSWORD.sub(rf"\g<1>{REDACTED}", command)
+        command = command[:MAX_FIELD]
         if command == before:
-            break
-    return command[:MAX_FIELD]
+            return command
+    return REDACTED
 
 
 def redact_value(value):
@@ -290,7 +330,8 @@ def main() -> int:
     args = parser.parse_args()
     path = args.file
     original = path.read_bytes()
-    lines = original.decode("utf-8", errors="surrogateescape").splitlines(keepends=True)
+    # Lines end at \n only: splitlines() would also split at U+2028, \x1c or \r inside a line
+    lines = re.findall(r"[^\n]*\n|[^\n]+$", original.decode("utf-8", errors="surrogateescape"))
     cleaned = [redact_line(line) for line in lines]
     changed = sum(before != after for before, after in zip(lines, cleaned))
     if changed:

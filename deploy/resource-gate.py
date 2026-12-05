@@ -17,6 +17,7 @@ import argparse
 import base64
 import fcntl
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -323,7 +324,8 @@ def long_note(held: list[dict], cfg: dict) -> str | None:
 
 
 def busiest() -> list[str]:
-    """Top CPU users, with their Herdr terminal or systemd unit when this account can see it."""
+    """Top CPU users, with their Herdr terminal or systemd unit when this account can see it. A process shows as
+    its command_summary, never its arguments, which can hold a secret."""
     try:
         out = subprocess.check_output(["ps", "-A", "-o", "pid=,pcpu=,args="], text=True, timeout=3)
     except (OSError, subprocess.SubprocessError):
@@ -344,7 +346,7 @@ def busiest() -> list[str]:
                 owner = f"terminal {terminal}" if terminal else unit
             except OSError:
                 owner = "another account"
-        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {args[:70]}")
+        lines.append(f"  {cpu:5.0f}% pid {pid:<8} {owner:<28} {command_summary(args, fingerprint=False)}")
     return lines
 
 
@@ -563,49 +565,153 @@ def classify(command: str) -> str | None:
 
 # ---------------------------------------------------------------- what a lease records of a command
 
-# A secret can sit anywhere in a command line, so the gate stores no command text: only what names the work.
-WRAPPERS = {**PREFIXES, "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user", "--group"}}
-SUMMARY_PROGRAM = re.compile(r"[A-Za-z0-9][\w.+-]{0,30}")
-# A subcommand-like word (test, push, run); no digits, so no token or version-like value passes
-SUMMARY_WORD = re.compile(r"[a-z][a-z._-]{0,30}")
+# A secret can sit anywhere in a command line, so the gate stores no command text, only allowlisted words: the
+# program, if it is installed here, and the common subcommands and flags below.
+SUMMARY_WORDS = frozenset({
+    "test", "run", "build", "install", "ci", "lint", "check", "fmt", "typecheck", "start", "dev", "serve", "push",
+    "pull", "fetch", "clone", "status", "diff", "log", "-m", "-p", "-k", "-x", "unittest", "pytest", "jest",
+    "vitest", "tsc",
+})
+SUMMARY_PROGRAM = re.compile(r"[a-z][a-z0-9._+-]{0,30}")
+# Wrappers the summary looks through: (options that take a value, options that do not). Any other option of a
+# wrapper makes the summary "?", because its value could be taken for the program.
+WRAPPERS = {
+    "env": ({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}, {"-i", "-0", "--ignore-environment", "--null"}),
+    "sudo": ({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--chdir", "--prompt",
+              "--close-from", "--host", "--role", "--type", "--other-user"},
+             {"-E", "-H", "-n", "-S", "-i", "-s", "-k", "-b", "-P", "--preserve-env", "--set-home",
+              "--non-interactive", "--stdin", "--login", "--shell", "--background"}),
+    "nice": ({"-n", "--adjustment"}, set()),
+    "time": (set(), {"-p", "-v", "--portability", "--verbose"}),
+    "nohup": (set(), set()),
+    "setsid": (set(), {"-f", "-w", "--fork", "--wait"}),
+    "exec": ({"-a"}, {"-c", "-l"}),
+    "command": (set(), {"-p"}),
+    "caffeinate": ({"-t", "-w"}, {"-d", "-i", "-m", "-s", "-u"}),
+    "stdbuf": ({"-i", "-o", "-e", "--input", "--output", "--error"}, set()),
+    "ionice": ({"-c", "-n", "-p", "--class", "--classdata"}, {"-t"}),
+    "timeout": ({"-s", "-k", "--signal", "--kill-after"}, {"--foreground", "--preserve-status", "-v", "--verbose"}),
+    "gtimeout": ({"-s", "-k", "--signal", "--kill-after"}, {"--foreground", "--preserve-status", "-v", "--verbose"}),
+    "flock": ({"-w", "-E", "--timeout", "--conflict-exit-code"},
+              {"-x", "-s", "-n", "-o", "-u", "-e", "--exclusive", "--shared", "--nonblock", "--close", "--unlock"}),
+    "heavy.sh": (set(), set()),
+}
+# Commands that change the shell, not run work; a segment starting with one is skipped
+SUMMARY_SKIPPED = {"cd", "pushd", "popd", "export", "source", ".", "set", "unset", "shopt", "umask", "ulimit"}
 
 
-def command_summary(command: str) -> str:
-    """The program, up to two subcommand-like words after it, and a hash of the whole line: `npm run test
-    sha:0123456789`, `python3 -m sha:…`, `bash -c sha:…`. Leading NAME=value words, wrappers (env, sudo, nice,
-    timeout N, ...) and `cd` commands are skipped. A word stops the summary unless it matches SUMMARY_WORD; a
-    one-letter flag is kept and ends it, so a flag's value never follows. echo and printf keep no words."""
-    digest = "sha:" + hashlib.sha256(command.encode("utf-8", "surrogateescape")).hexdigest()[:10]
-    text = command
-    while SUBSTITUTION.search(text):
-        text = SUBSTITUTION.sub("_", text)
-    for argv in segments(text):
-        while argv and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]) or os.path.basename(argv[0]) in WRAPPERS):
-            if "=" in argv[0]:
-                argv = argv[1:]
-                continue
-            head = os.path.basename(argv[0])
-            argv = skip_flags(argv[1:], WRAPPERS[head])
-            if head in ("timeout", "gtimeout", "flock"):
-                argv = argv[1:]
-        program = os.path.basename(argv[0]) if argv else ""
-        if not program or program in ("cd", "pushd"):
+def without_substitutions(text: str) -> str:
+    """The text with each outermost $(…) and `…` replaced by `_`, in one pass; one never closed runs to the end."""
+    out, i, depth = [], 0, 0
+    while i < len(text):
+        if text.startswith("$(", i):
+            if not depth:
+                out.append("_")
+            depth, i = depth + 1, i + 2
+        elif depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        elif text[i] == "`":
+            end = text.find("`", i + 1)
+            out.append("_")
+            i = len(text) if end < 0 else end + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def unwrap(argv: list[str]) -> list[str] | None:
+    """argv without leading NAME=value words and wrappers; None when a wrapper has an option the gate does not know."""
+    while argv:
+        head = os.path.basename(argv[0])
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]):
+            argv = argv[1:]
             continue
-        if not SUMMARY_PROGRAM.fullmatch(program):
-            return f"? {digest}"
+        if head not in WRAPPERS:
+            return argv
+        valued, plain = WRAPPERS[head]
+        argv = argv[1:]
+        while argv and argv[0].startswith("-") and argv[0] != "-":
+            option = argv[0]
+            if option == "--":
+                argv = argv[1:]
+                break
+            if option in valued:
+                argv = argv[2:]
+            elif option in plain or option.split("=", 1)[0] in valued | plain or option[:2] in valued \
+                    or (head == "nice" and re.fullmatch(r"-\d+", option)):
+                argv = argv[1:]
+            else:
+                return None
+        if head in ("timeout", "gtimeout", "flock"):
+            argv = argv[1:]
+    return argv
+
+
+def summary_key() -> bytes | None:
+    """This machine's random key for the summary's fingerprint, created mode 0600 on first use; None if unwritable."""
+    path = STATE / "summary.key"
+    try:
+        key = path.read_bytes()
+        if len(key) == 32:
+            return key
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        fd, staged = tempfile.mkstemp(prefix=".summary.key.", dir=STATE)  # mode 0600
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(os.urandom(32))
+        staged = Path(staged)
+        try:
+            os.link(staged, path)  # the first writer wins; no reader sees a partial key
+        except FileExistsError:
+            pass
+        finally:
+            staged.unlink()
+        key = path.read_bytes()
+    except OSError:
+        return None
+    return key if len(key) == 32 else None
+
+
+def command_summary(command: str, fingerprint: bool = True) -> str:
+    """What a lease shows of a command: the program, up to three allowlisted words, and a fingerprint of the
+    whole line, `npm run test fp:0123456789`. The program is kept only if it is installed here (`shutil.which`)
+    and its basename matches SUMMARY_PROGRAM, else it is `?`. Leading NAME=value words, wrappers (env, sudo,
+    nice, timeout N, ...) and segments such as `cd x` are skipped; a wrapper option the gate does not know gives
+    `?`. Words are kept only from SUMMARY_WORDS; `bash -c SCRIPT` keeps `-c` and the script's own summary words;
+    echo and printf keep none. The
+    fingerprint is the HMAC-SHA256 of the line under this machine's summary_key, first 10 hex digits."""
+    key = summary_key() if fingerprint else None
+    digest = [f"fp:{hmac.new(key, command.encode('utf-8', 'surrogateescape'), 'sha256').hexdigest()[:10]}"] \
+        if key else []
+    for argv in segments(without_substitutions(command)):
+        argv = unwrap(argv)
+        if argv is None:
+            return " ".join(["?", *digest])
+        if not argv or os.path.basename(argv[0]) in SUMMARY_SKIPPED:
+            continue
+        program = os.path.basename(argv[0])
+        if not (SUMMARY_PROGRAM.fullmatch(program) and shutil.which(argv[0])):
+            return " ".join(["?", *digest])
         kept = [program]
-        if program in ("sh", "bash", "zsh", "dash") and any(re.fullmatch(r"-[a-z]*c[a-z]*", a) for a in argv[1:]):
-            kept.append("-c")
+        flag = next((i for i, a in enumerate(argv) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), None)
+        if program in ("sh", "bash", "zsh", "dash") and flag:
+            script = [a for a in argv[flag + 1:] if a != "--"][:1]
+            inner = command_summary(script[0], fingerprint=False).split() if script else []
+            kept += ["-c", *(word for word in inner if word != "?")][:4]
         elif program not in ("echo", "printf"):
-            for word in argv[1:3]:
-                if re.fullmatch(r"-[a-z]", word):
+            for word in argv[1:]:
+                if len(kept) == 4:
+                    break
+                if word in SUMMARY_WORDS and word not in kept:
                     kept.append(word)
-                    break
-                if not SUMMARY_WORD.fullmatch(word):
-                    break
-                kept.append(word)
-        return " ".join([*kept, digest])
-    return digest
+        return " ".join([*kept, *digest])
+    return " ".join(digest)
 
 
 def target_host(command: str) -> str | None:

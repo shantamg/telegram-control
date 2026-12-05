@@ -2617,18 +2617,46 @@ place in the queue. Both must be positive numbers with the poll below the stale
 limit; otherwise the gate warns on stderr and uses 5 and 30.
 
 A lease or wait marker, and so every `gate status` line and refusal that shows
-another run, stores no command text, only `command_summary`: the program's
-basename, up to two more words, and `sha:` with the first 10 hex digits of the
-SHA-256 of the whole command line, for example `npm run test sha:…`,
-`python3 -m sha:…`, `bash -c sha:…`, `git push origin sha:…`. It skips leading
-`NAME=value` words, the wrappers env, sudo, nice, `timeout N`, flock, nohup and
-the others classification knows, and `cd` commands; `$(…)` and backticks are
-dropped first. A following word is kept only if it matches
-`[a-z][a-z._-]{0,30}` (no digits, `=` or `:`); a one-letter flag (`-m`, `-p`)
-is kept and ends the summary, so a flag's value never follows; `sh`/`bash -c`
-keeps only `-c`; echo and printf keep no word. Runs that differ only in a
-secret show the same words and different hashes; the hash matches a run
-against a command line its author still has.
+another run, stores no command text, only `command_summary`, built from
+allowlists rather than secret shapes: `npm run test fp:0123456789`. The parts:
+
+- The program: the basename of the first word, kept only if `shutil.which`
+  finds it on this machine (a bare name on `PATH`, or a path that exists and is
+  executable) and it matches `^[a-z][a-z0-9._+-]{0,30}$`; anything else is `?`.
+  So a token, `$TOKEN`, a word that is not installed, or an absolute path whose
+  basename is not a plain lowercase name, never shows.
+- Up to three more words, only from `SUMMARY_WORDS`: test, run, build, install,
+  ci, lint, check, fmt, typecheck, start, dev, serve, push, pull, fetch, clone,
+  status, diff, log, -m, -p, -k, -x, unittest, pytest, jest, vitest, tsc. Every
+  other word is dropped, wherever it is, so `make -j4 test` is `make test` and
+  `npm run test:unit` is `npm run` (a script name shows only if it is in the
+  list). `sh`/`bash -c SCRIPT` keeps `-c` and the script's own summary words;
+  echo and printf keep none.
+- Leading `NAME=value` words and the wrappers in `WRAPPERS` (env, sudo, nice,
+  time, nohup, setsid, exec, command, caffeinate, stdbuf, ionice, `timeout N`,
+  `flock LOCK`, heavy.sh) are skipped, with the options each is known to take.
+  A wrapper option not in that table (`env -P x`, `flock -c '…'`) makes the
+  whole summary `?`, because its value would otherwise be read as the program.
+  Segments starting with cd, pushd, popd, export, source, `.`, set, unset,
+  shopt, umask or ulimit are skipped. `$(…)` and backticks are replaced by `_`
+  first, in one linear pass (the previous loop was quadratic in the nesting:
+  16 KB of nested `$(` took up to 7.8 s and now takes 0.01 s; 160 KB takes 0.15 s).
+- `fp:` and the first 10 hex digits of HMAC-SHA256 of the whole command line
+  under this machine's key, `~/.local/state/resource-gate/summary.key`: 32
+  random bytes, created mode 0600 on first use (written to a private temporary
+  file and hard-linked into place, so concurrent first uses agree on one key),
+  never printed or logged. A plain hash would let anyone who reads a lease
+  confirm a guessed password when the rest of the line is known; without the
+  key the fingerprint confirms nothing. Runs that differ only in a secret show
+  the same words and different fingerprints, and the fingerprint still matches
+  a run against a command line its author still has, on the same machine.
+  Fingerprints from different machines are not comparable. If the key cannot
+  be read or created, the summary has no fingerprint.
+
+`busiest()`, the "Busiest processes" list in every refusal (which the hook
+returns to the agent's transcript), shows each process as its
+`command_summary` without a fingerprint, never its `ps` arguments: before
+round three a busy `sh -c 'GH_TOKEN=… …'` showed its token there.
 
 Why not redact: the earlier version replaced secret-shaped values with
 `[redacted]`. Two adversarial rounds found 21 of 50 new shapes leaking
@@ -2646,12 +2674,17 @@ line, goes to the journal.
 `memory.jsonl` written by an earlier gate (run on mmc-bot, owner-approved,
 2026-12-05: 142 of 2296 lines changed). It holds the old `redact`, now only
 there: in place, atomically, mode 0600, printing only how many lines changed;
-a backup only with `--backup`. Each field is cut to 4 KB before and after
-redacting, the quote scan continues from the previous match instead of
-restarting, and the header pattern anchors at a word start, so the worst
-adversarial 4 KB field takes about 0.4 s (it took 16 s). It repeats a pass
-until nothing changes, which makes it idempotent (0 of 20 000 fuzzed inputs
-change on a second run). Round two added `$(…)` and backticks running to the
+a backup only with `--backup`. Lines end at `\n` only (`splitlines()` also
+split a line at a raw U+2028). Each field is cut to 4 KB, then a pass of every
+pattern and the cut repeat until neither changes anything, so a second run
+changes 0 lines; a cut can expose a new partial match such as
+`Authorization:Be`, which the earlier fixed four passes left for the next run.
+A field still changing after 8 passes becomes `[redacted]` whole. Speed: the
+quote scan jumps between quote characters with a regex instead of stepping
+through every character, and the two patterns keyed on a secret name
+(`NAME=` and `Name: value` headers) find each candidate name in one linear
+pass and test the name once, instead of trying every secret word at every
+character. Round two added `$(…)` and backticks running to the
 end of the word, an empty URL user (`redis://:…@`), and `npm_`, `hf_`,
 `AIza`, `sk_live_`/`rk_test_`, `xapp-`, `pypi-`, `xoxe-`/`xoxs-`. Documented
 limits, not fixed: unknown names (`PASSPHRASE`, `SIGNING_KEY_PEM`,
@@ -2663,7 +2696,10 @@ token. Verified with `tests/test_resource_gate.py`: `SummaryTest` runs the
 verifier's two harnesses (130 commands, invented secrets) through
 `lease_record`, with and without `GATE_REMOTE_COMMAND`, a written wait marker
 and the `gate status` line, and finds none of their secrets; a real `gate run`
-reads its own lease and sees only `sh -c sha:…`.
+reads its own lease and sees only `sh -c cat fp:…`. Round three adds the
+verifier's third harness (lowercase positional passwords, unknown wrapper
+options, a token as the program) to the same test, and checks `busiest()`
+against a fake `ps` line holding an invented token.
 
 The hook denies an unwrapped heavy command with the exact `gate run '<cmd>'`
 to run instead; when the host is full it returns the refusal: host numbers,
