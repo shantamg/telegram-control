@@ -620,11 +620,14 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 config = json.loads((Path.home() / ".config/resource-gate/config.json").read_text())
 gate.HEARTBEAT_S = float(config.get("test_heartbeat_s", 60))
+gate.REMOTE_LOG_BYTES = int(config.get("test_log_bytes", gate.REMOTE_LOG_BYTES))
 
-def sandbox(work, cwd, limits=None):
+def sandbox(work, limits=None):
+    gate.REMOTE_JOB_ROOT = work
+    (work / "tree").rename(work / "input")
     env = {"PATH": gate.REMOTE_PATH, "HOME": str(work / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
     return ["env", "-i", *(f"{key}={value}" for key, value in env.items()),
-            "sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", str(cwd)]
+            "sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", str(work)]
 
 launch_systemd = gate.launch_remote_unit
 def launch(unit, runner):
@@ -749,6 +752,17 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (1, ""))
         self.assertIn("unsupported protocol", done.stderr)
 
+    def test_destination_without_write_limits_is_refused_before_staging(self):
+        lost = self.bots["bot-a"] / ".local/bin/gate"
+        probe = {"protocol": 2, "host": "bot-a", "cpus": 2, "heavy_slots": 1, "free": 1, "sandbox": True}
+        lost.write_text("#!/bin/sh\necho '" + json.dumps(probe) + "'\n")
+        done = self.gate("--remote", "bot-a", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("does not enforce workspace and log limits", done.stderr)
+        calls = [json.loads(row) for row in (self.root / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual([call["argv"][4] for call in calls], ["probe"])
+        self.assertEqual(self.leftovers("bot-a"), [])
+
     def test_disabled_destination_gate_refuses_before_staging(self):
         (self.bots["bot-a"] / ".config/resource-gate/off").touch()
         done = self.gate("--remote", "bot-a", "echo should-not-run")
@@ -865,6 +879,20 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("only for the tooling repos", done.stderr)
         self.assertEqual(self.leftovers("bot-a"), [])
 
+    def test_excess_combined_output_stops_only_the_job_and_reports_the_limit(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_log_bytes": 4096}))
+        done = self.gate("--remote", "bot-a",
+                         "python3 -c 'import os,time; os.write(1,b\"a\"*2300); os.write(2,b\"b\"*2300); time.sleep(40)'")
+        self.assertEqual(done.returncode, gate.REMOTE_OUTPUT_EXCEEDED, done.stderr)
+        self.assertEqual(len(done.stdout.encode()), 4096)
+        self.assertIn("aaa", done.stdout)
+        self.assertIn("bbb", done.stdout)
+        self.assertIn("remote output exceeded the 4096-byte log limit", done.stdout)
+        self.assertEqual(self.leftovers("bot-a"), [])
+        followup = self.gate("--remote", "bot-a", "echo next-job")
+        self.assertEqual((followup.returncode, followup.stdout), (0, "next-job\n"), followup.stderr)
+
     def test_time_limit_ends_the_run_and_cleans_up(self):
         done = self.gate("--remote", "bot-a", "--time-limit", "0.03", "sleep 30")
         self.assertEqual(done.returncode, 124, done.stderr)
@@ -916,19 +944,25 @@ class SandboxTest(unittest.TestCase):
         work = Path("/scratch/run")
         with unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"), \
                 unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
-            argv = gate.sandbox_argv(work, work / "tree")
+            argv = gate.sandbox_argv(work)
         binds = [argv[i + 1] for i, arg in enumerate(argv) if arg in ("--bind", "--ro-bind", "--ro-bind-try")]
-        self.assertEqual(binds, ["/usr", *(f"/etc/{name}" for name in gate.SANDBOX_ETC), str(work)])
+        self.assertEqual(binds, ["/usr", *(f"/etc/{name}" for name in gate.SANDBOX_ETC), str(work / "tree")])
+        self.assertNotIn("--bind", argv)
+        mount = argv.index("--size")
+        self.assertEqual(argv[mount:mount + 4], ["--size", str(gate.REMOTE_WORKSPACE_BYTES), "--tmpfs", "/work"])
+        self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == "--remount-ro"], ["/", "/dev", "/proc"])
+        self.assertEqual(argv[argv.index("/tmp") - 2:argv.index("/tmp") + 1], ["--symlink", "/work/tmp", "/tmp"])
+        self.assertIn("--disable-userns", argv)
         for flag in ("--unshare-user", "--unshare-net", "--unshare-pid", "--clearenv", "--die-with-parent"):
             self.assertIn(flag, argv)
         self.assertNotIn("--unshare-user-try", argv)  # RLIMIT_NPROC counts per user namespace
         self.assertNotIn("--share-net", argv)
         self.assertEqual(argv[:3], ["env", "-i", "/usr/bin/bwrap"])  # bwrap is PID 1 inside; its environ is visible
         env = {argv[i + 1]: argv[i + 2] for i, arg in enumerate(argv) if arg == "--setenv"}
-        self.assertEqual(env["HOME"], "/scratch/run/home")
+        self.assertEqual(env["HOME"], "/work/home")
         with unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"), \
                 unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
-            limited = gate.sandbox_argv(work, work / "tree", (gate.memory_bytes("2G"), 512))
+            limited = gate.sandbox_argv(work, (gate.memory_bytes("2G"), 512))
         self.assertEqual(limited[len(argv):], ["--", "prlimit", f"--as={2 << 30}", "--nproc=512", "--"])
 
     def test_a_node_linked_from_outside_usr_shows_only_its_own_install(self):
@@ -941,7 +975,7 @@ class SandboxTest(unittest.TestCase):
         which = lambda name, path=None: str(root / "node") if name == "node" else "/usr/bin/bwrap"
         with unittest.mock.patch.object(gate.shutil, "which", side_effect=which), \
                 unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
-            argv = gate.sandbox_argv(Path("/scratch/run"), Path("/scratch/run/tree"))
+            argv = gate.sandbox_argv(Path("/scratch/run"))
         self.assertIn(["--ro-bind", str(root / "opt/node-v1"), str(root / "opt/node-v1")],
                       [argv[i:i + 3] for i in range(len(argv))])
         self.assertNotIn(str(root / "opt"), argv)
@@ -969,13 +1003,30 @@ class SandboxTest(unittest.TestCase):
             gate.memory_bytes("lots")
 
     @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and not gate.sandbox_problem(), "needs a working bwrap")
+    def test_workspace_home_and_tmp_share_a_budget_and_leave_host_tree_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "tree").mkdir()
+            (work / "tree/old").write_text("test")
+            with unittest.mock.patch.object(gate, "REMOTE_WORKSPACE_BYTES", 1 << 20):
+                argv = gate.sandbox_argv(work)
+            script = ("mkdir -p /work/tree /work/home /work/tmp; "
+                      "dd if=/dev/zero of=/work/tree/a bs=1024 count=700 status=none; "
+                      "dd if=/dev/zero of=$HOME/b bs=1024 count=200 status=none; "
+                      "! dd if=/dev/zero of=/tmp/c bs=1024 count=200 status=none")
+            out = subprocess.run([*argv, "sh", "-ec", script], capture_output=True, text=True, timeout=20)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("No space left on device", out.stderr)
+            self.assertEqual(sorted(p.name for p in (work / "tree").iterdir()), ["old"])
+
+    @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and not gate.sandbox_problem(), "needs a working bwrap")
     def test_bwrap_hides_home_and_network(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             (work / "tree").mkdir()
             script = ("import os, socket\nprint(os.path.exists(%r))\nprint(repr(open('/proc/1/environ').read()))\n"
                       "try:\n    socket.create_connection(('1.1.1.1', 53), 2)\nexcept OSError:\n    print('offline')") % str(Path.home())
-            out = subprocess.run([*gate.sandbox_argv(work, work / "tree"), "python3", "-c", script],
+            out = subprocess.run([*gate.sandbox_argv(work), "python3", "-c", script],
                                  capture_output=True, text=True, timeout=20)
         self.assertEqual((out.returncode, out.stdout), (0, "False\n''\noffline\n"), out.stderr)
 
@@ -983,9 +1034,10 @@ class SandboxTest(unittest.TestCase):
     def test_bwrap_limits_processes_and_address_space_and_shows_the_cgroup(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
+            (work / "tree").mkdir()
             script = ("import resource\nfor name in ('RLIMIT_NPROC', 'RLIMIT_AS'):\n"
                       "    print(*resource.getrlimit(getattr(resource, name)))\nprint(open('/proc/self/cgroup').read().strip())")
-            out = subprocess.run([*gate.sandbox_argv(work, work, (1 << 30, 64)), "python3", "-c", script],
+            out = subprocess.run([*gate.sandbox_argv(work, (1 << 30, 64)), "python3", "-c", script],
                                  capture_output=True, text=True, timeout=20)
         self.assertEqual(out.stdout.splitlines()[:2], ["64 64", f"{1 << 30} {1 << 30}"], out.stderr)
         self.assertEqual(out.stdout.splitlines()[2], Path("/proc/self/cgroup").read_text().strip())  # no cgroup namespace
