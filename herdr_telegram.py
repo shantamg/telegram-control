@@ -326,20 +326,28 @@ def inspect_terminal(address: str, *, from_agent: bool = False, same_user: bool 
     if not cwd or not Path(cwd).is_absolute():
         raise StoreError("The Herdr terminal's working directory is unavailable.")
     return Terminal(
-        address, f"{address}:{digest}", Path(cwd), screen_status(address, status["state"]),
+        address, f"{address}:{digest}", Path(cwd),
+        screen_status(address, status["app"], status["state"]),
         terminal_space(labels), **desk_labels(row, labels),
     )
 
 
-def screen_status(address: str, state: str) -> str:
+def screen_status(address: str, app: str, state: str) -> str:
     """The agent's own status, or "blocked: <what>" when a modal it did not report waits on screen.
 
     Claude Code's auto-mode setup dialog leaves the status at done, and a
-    message typed into it is lost; see herdr_screen.
+    message typed into it is lost; see herdr_screen. Only Claude Code's screen
+    is read: herdr_screen knows its prompt box, and another agent's (Codex
+    draws `▔` rows of its own) would look like a modal. A screen that cannot
+    be read leaves the reported status.
     """
-    if state not in {"idle", "done"}:
+    if app != "claude-code" or state not in {"idle", "done"}:
         return state
-    dialog = herdr_screen.blocking_dialog(str(hc("read", address).get("text") or ""))
+    try:
+        screen = str(hc("read", address).get("text") or "")
+    except StoreError:
+        return state
+    dialog = herdr_screen.blocking_dialog(screen)
     return f"blocked: {dialog}" if dialog else state
 
 

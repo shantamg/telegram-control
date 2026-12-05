@@ -3747,7 +3747,12 @@ machine's settings.
 bottom of the screen is a modal box (a row of `▔` with no prompt box below it),
 it returns `setup dialog` for Claude Code's setup and onboarding titles and
 `dialog: <title>` for any other modal. `inspect_terminal` reads the screen
-(`hc read`) only when Herdr says `idle` or `done`. When a modal is open, the
+(`hc read`) only for Claude Code (`claude-code`) and only when Herdr says
+`idle` or `done`. Other agents' screens are never read: the check knows Claude's
+prompt box, and an idle Codex screen with a row of `▔` above its composer was
+read as a modal and became `blocked` (mmc-bot t5f, caught in review). A read that
+fails or times out keeps Herdr's own status, so delivery, opening a topic and
+teardown never fail on the screen check. When a modal is open, the
 terminal's status becomes `blocked: setup dialog`. That status is not
 deliverable, so the Telegram inbox retries quietly instead of typing into the
 dialog. A peer's `inspect` relays the same status, and an older receiver also
@@ -3755,4 +3760,8 @@ treats it as not deliverable. `hc` itself (herdr-core, from releases.herdr.dev)
 still reports `done`. `desk watch` lives in workflow-desks and needs the same
 check there. The test fixture `tests/fixtures/claude-auto-mode-setup-dialog.txt`
 is a screen captured read-only from a renewed lead (only the transcript above
-the dialog is replaced).
+the dialog is replaced). `tests/fixtures/codex-idle-composer.txt` is that
+Codex terminal's screen, its transcript cut and the `▔` row restored;
+`ScreenStatusTest` checks that it is never read, that a failed read (StoreError
+or HerdrBusy) leaves `done`, and that a Claude setup dialog still reads
+`blocked: setup dialog`.
