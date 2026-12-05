@@ -2602,7 +2602,9 @@ otherwise 2). `narrow` (a test runner given test files) takes no slot. `job`
 `gate-background.slice` at `CPUWeight=20`, so it yields to agents. `spawn`
 (`herdr-spawn`, or `hc run TEMPLATE` from an agent) takes no slot. Every pool
 except `job` is refused while the host is overloaded: CPU pressure of the
-user's `app.slice` (where agent terminals run) at or above 40% on Linux, load
+user's `app.slice` (where agent terminals run) at or above 40% on Linux (for
+`spawn`, `some avg60` at or above 60% since December 2026; see "Gate metrics
+log" below), load
 above 1.5 per CPU on macOS, available memory under 10%, or disk 90% used.
 `git worktree add` is refused only on the disk limit. Limits are overridable in
 `~/.config/resource-gate/config.json`.
@@ -3878,3 +3880,126 @@ This does not change isolation or stop behavior for jobs. A remote heavy run
 still has a destination-host heavy slot, time and process limits, and the
 systemd memory cap where supported. The remote runner streams an end reason
 back to the invoking tool without ending the Herdr session.
+
+## Gate metrics log and the avg60 spawn rule (December 2026)
+
+Each host's gate appends events to
+`~/.local/state/resource-gate/metrics-YYYY-MM.jsonl` (UTC month, mode 0600).
+This is part A of section 4 of the capacity report REPORT-2. Each event is one
+`O_APPEND` write of one JSON line under 4 KB, so concurrent gates never
+interleave lines. A line that would be longer keeps its scalar fields and gets
+`"truncated": 1`. When a new month's file is created, files older than the
+newest three are deleted. A line holds no command, summary or environment.
+The only trace of the command is `fp`, the same keyed fingerprint the lease
+summary carries, which groups repeats of one command line. A failure to write
+prints a warning and never stops the work.
+
+Every line has `v` (1), `ts`, `host`, `ev`, and the calling terminal's `term`,
+`desk` (the slug of its `desk` label), `role` (`lead`, `worker`, `verifier` or
+`other`) and `item` (its `item` label). The gate reads these labels once per
+process with `hc get`.
+
+- `admit` comes from `gate run` with outcome `admitted`, `refused` or `gave_up`
+  (a `--max-wait` that ran out), and from a run let through by `gate off`
+  (reason `off`). It records the pool, `wait_s`, reason codes, PSI `some`
+  avg10 and avg60, load, memory, slot use, waiters, `run_id` and `fp`.
+- `end` follows every local run. `cpu_s`, `mem_peak_mb` and `oom` come from
+  the run's own scope under `gate.slice`, which the gate reads every second
+  because the scope disappears when the run ends. When the child's own
+  `wait4` rusage is higher, the gate takes that instead; without a scope,
+  rusage is the only source.
+- `remote` is written by the sending machine. It records the target and the
+  `pick`: `first_free`, `local_fallback`, `no_slot`, `unreachable` or
+  `no_sandbox`. Probe, upload and start times come next. `remote_wait_s` is
+  the time until the destination's slot was held: the poll now reports `held`,
+  and an older destination leaves it null. Then come `run_s`, `exit` and
+  `path_error`. Exit 75 counts as `refused`, 124 as `time_limit` and 125 (the
+  output budget) as `sandbox`. A stopped caller is `stopped`, a failed start
+  is `start_failed` and 30 failed polls are `lost_contact`. The sender also
+  writes an `end` with placement `remote:<machine>` and no cgroup numbers.
+  The destination logs `admit` and, from its runner, an `end` with its unit's
+  cgroup numbers and `source` (the caller's host). Both sides use the same
+  `run_id`, passed as `GATE_RUN_ID`.
+- `spawn` comes from `gate check spawn` and `gate launch-spawn`. The outcome is
+  `started` (for `check`: the check passed), `refused_cpu`, `refused_memory`,
+  `refused_disk`, `start_lock`, `off`, `launch_timeout` or `error` (a rejected
+  argument or a failed launch). The event also records `attempt`,
+  `since_first_s`, PSI avg10 and avg60, `live_sessions` and `live_by_role`.
+  A caller that passes the same `--attempt-of ID` on each retry gets attempts
+  counted from the first try. The count is kept per ID in
+  `state/resource-gate/spawn-attempts/`, and IDs unused for 7 days are
+  dropped. `check spawn --on M` does not forward `--attempt-of`, because an
+  older gate on M would reject it.
+- `sample` comes from `gate sample`, which `gate-sample.timer` runs every 60 s
+  in `gate-background.slice`. It records CPU busy and steal since the previous
+  sample (kept in `sample-cpu.last`; it is not a `.json` file, because
+  `leases()` in every gate version reads each `state/*.json` as a lease). It
+  also records PSI `some avg60` of app.slice, gate.slice and the host, the
+  host's `full avg60`, load, memory, heavy and background slot use, waiters,
+  and working and live agent sessions from `hc ls`.
+
+`gate install` writes and enables the timer. `gate uninstall` disables it and
+keeps the unit files.
+
+`gate metrics [--since 7d] [--json]` reads only these files and prints
+aggregates: admissions by pool and outcome with wait p50 and p90, refusal
+reasons, runs by placement, remote picks and path errors, spawn outcomes and
+retries, and sample spreads. The JSON has the extra fields the weekly
+`desk capacity report` asked for:
+
+- `by_day`: the same aggregates for each UTC day;
+- `admit.<pool>.refused_wait_s`: the sum and count of seconds spent waiting
+  after a refusal;
+- `sample.heavy_busy_pct_hour_max`: the busiest UTC hour's mean heavy-slot
+  use. Each sample records `heavy_total` for this.
+
+### Spawn admission on avg60 at 60%
+
+A new agent session is now refused at PSI `some avg60` of 60% or more
+(`spawn_pressure_window`, `spawn_pressure_pct`). Heavy and narrow runs keep
+`some avg10` at 40% (`cpu_pressure_pct`). To revert, put
+`"spawn_pressure_window": "avg10", "spawn_pressure_pct": 40` in
+`~/.config/resource-gate/config.json`. The undo note that `gate install`
+writes says the same. A window other than `avg10` or `avg60` is refused with
+a warning and `avg60` is used.
+
+Replay of 2026-12-05 (REPORT-2 section 2): the lead's spawn helpers logged
+59 CPU refusals from 18:57Z to 21:05Z. The gate printed only avg10 then, so
+avg60 at each refusal was rebuilt. All the readings were placed on one
+timeline from each helper's birth time and its 60 s retry sleeps. avg10 was
+taken as the stall share, and avg60 was computed as PSI's 60 s exponential
+average of it. avg60 could be rebuilt for 48 refusals. The new rule would
+have admitted 17 of them (35%) and still refused 31, which were at a rebuilt
+avg60 of 60–83% in the 20:30–21:01Z peak. The other 11 had no reading in the
+2 minutes before, so their avg60 is unknown. 6 of those 11 had avg10 under
+60%, so 17 to about 23 of the 59 would have been avoided.
+
+The rebuild was checked against 23 minutes of true avg10 and avg60 read every
+2 s on hq-bot at 21:27–21:50Z, under similar load (6–7 working sessions).
+With readings thinned to one every 20–30 s, the estimate's median error was
++0.2 to +0.4 points (p90 |error| 5–6). It gave the same verdict as the true
+avg60 at 44 of 52 old-rule refusals. In the true readings, 246 of the 543
+samples that the old rule refused had avg60 under 60 (45%). The replay
+cannot model feedback: workers admitted earlier would have raised the load.
+Every decision is now logged, so `gate metrics` will show the effect
+directly.
+
+Verified with `tests/test_resource_gate.py`, using fake PSI files, a fake
+`/proc/stat`, a fake `systemctl` and the fake-machine `hc`:
+
+- `SpawnPressureTest`: a spike refuses heavy work but not a session, sustained
+  pressure refuses a session, the old rule is one setting away, the host file
+  is read when app.slice has none, and a bad window falls back.
+- `MetricsLogTest`: the common fields, a 0600 monthly file, labels read once,
+  the 4 KB cap, 4 processes writing 800 lines of 3 KB with every line whole,
+  three months kept, the sample's CPU delta and slices, the aggregates and
+  their window, and the reason codes.
+- `GateProcessTest`: admitted, refused and gave_up runs with an end, carrying
+  `fp` and no secret. Spawn attempts are counted across retries, and the
+  start lock is logged. Install enables the timer and uninstall disables it.
+- `RemoteRunTest`: `remote` and `end` on the caller and `admit` and `end` on
+  the destination share one run id, and the fallback and unreachable picks
+  are logged.
+
+The whole file passed locally and on mmc-bot. The full discover ran on mmc-bot through
+`gate run --remote auto --wait`; the only failures were the four known voice tests.

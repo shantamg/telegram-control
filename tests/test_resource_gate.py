@@ -1,4 +1,6 @@
+import argparse
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -21,8 +23,9 @@ CLEANUP_SPEC = importlib.util.spec_from_file_location("redact_gate_memory", CLEA
 cleanup = importlib.util.module_from_spec(CLEANUP_SPEC)
 CLEANUP_SPEC.loader.exec_module(cleanup)
 
-RELAXED = {"cpu_pressure_pct": 101, "load_per_cpu": 10_000, "min_mem_available_pct": 0, "max_disk_used_pct": 101}
-OVERLOADED = {**RELAXED, "cpu_pressure_pct": -1, "load_per_cpu": -1}
+RELAXED = {"cpu_pressure_pct": 101, "spawn_pressure_pct": 101, "load_per_cpu": 10_000, "min_mem_available_pct": 0,
+           "max_disk_used_pct": 101}
+OVERLOADED = {**RELAXED, "cpu_pressure_pct": -1, "spawn_pressure_pct": -1, "load_per_cpu": -1}
 # A waiter looks again every 0.2 s here, not every 5 s, and loses its place after 3 s without looking.
 FAST_WAITS = {"wait_poll_s": 0.2, "stale_wait_s": 3}
 
@@ -619,6 +622,116 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual((refused.returncode, refused.stdout), (gate.REFUSED, ""))
         self.assertIn("resource admission is off", refused.stderr)
 
+    def metrics(self) -> list[dict]:
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        return [json.loads(line) for path in sorted(state.glob("metrics-*.jsonl"))
+                for line in path.read_text().splitlines()]
+
+    def test_runs_log_admission_and_end_with_a_fingerprint_not_the_command(self):
+        home = Path(self.directory.name) / "home"  # an hc that knows t9z's labels, never the live server
+        hc = home / ".local/bin/hc"
+        hc.parent.mkdir(parents=True)
+        hc.write_text('#!/bin/sh\n[ "$1 $2" = "get t9z" ] && echo \'{"labels": {"desk": "/x/desks/demo", '
+                      '"role": "verifier", "item": "abcd"}}\'\n')
+        hc.chmod(0o755)
+        self.env["HOME"] = str(home)
+        command = "FOO_SECRET=invented-two sh -c 'exit 3'"
+        self.assertEqual(self.gate("run", "--", command).returncode, 3)
+        holder = self.hold_slot()
+        try:
+            self.assertEqual(self.gate("run", "--", command).returncode, gate.REFUSED)
+            self.assertEqual(self.gate("run", "--wait", "--max-wait", "0.5", "--", command).returncode, gate.REFUSED)
+        finally:
+            holder.terminate()
+            holder.communicate(timeout=10)
+        events = self.metrics()
+        self.assertNotIn("invented", json.dumps(events))
+        self.assertNotIn("FOO_SECRET", json.dumps(events))
+        mine = [e for e in events if e.get("fp") or e["ev"] == "end"]
+        admit, end = mine[0], mine[1]
+        self.assertEqual({k: admit[k] for k in ("ev", "pool", "outcome", "reasons", "slots_used", "slots_total",
+                                                "term", "desk", "role", "item")},
+                         {"ev": "admit", "pool": "heavy", "outcome": "admitted", "reasons": [], "slots_used": 1,
+                          "slots_total": 1, "term": "t9z", "desk": "demo", "role": "verifier", "item": "abcd"})
+        with unittest.mock.patch.object(gate, "STATE", Path(self.env["XDG_STATE_HOME"]) / "resource-gate"):
+            self.assertEqual(admit["fp"], gate.command_fingerprint(command))
+        for key in ("psi_some_avg10", "psi_some_avg60", "load1", "mem_avail_pct", "waiters", "wait_s"):
+            self.assertIn(key, admit)
+        self.assertEqual({k: end[k] for k in ("ev", "run_id", "placement", "exit", "oom")},
+                         {"ev": "end", "run_id": admit["run_id"], "placement": "local", "exit": 3, "oom": 0})
+        self.assertGreaterEqual(end["mem_peak_mb"], 0)
+        refused = [e for e in events if e["ev"] == "admit" and e.get("fp") == admit["fp"]][1:]
+        self.assertEqual([(e["outcome"], e["reasons"]) for e in refused],
+                         [("refused", ["slots_full"]), ("gave_up", ["slots_full"])])
+        self.assertGreaterEqual(refused[1]["wait_s"], 0.5)
+
+    def test_spawn_checks_and_launches_log_each_attempt(self):
+        launch = self.capacity_launch()  # its fake hc also keeps these checks off the live server
+        self.limits(OVERLOADED)
+        for _ in range(2):
+            self.assertEqual(self.gate("check", "spawn", "--attempt-of", "lead:item-1").returncode, gate.REFUSED)
+        self.limits(RELAXED)
+        self.assertEqual(self.gate("check", "spawn", "--attempt-of", "lead:item-1").returncode, 0)
+        self.assertEqual(self.gate("check", "spawn").returncode, 0)
+        self.assertNotEqual(self.gate("check", "spawn", "--attempt-of", "../x").returncode, 0)
+        self.assertEqual(self.gate("launch-spawn", "--attempt-of", "w2", *launch[1:], "Do work").returncode, 0)
+        self.gate("off", "test")
+        self.assertEqual(self.gate("launch-spawn", "--attempt-of", "w2", *launch[1:], "Do work").returncode,
+                         gate.REFUSED)
+        self.gate("on")
+        self.assertNotEqual(self.gate("launch-spawn", "--attempt-of", "w2", "--name", "bad name", "--cwd",
+                                      self.env["HOME"], "claude", "x").returncode, 0)
+        spawns = [e for e in self.metrics() if e["ev"] == "spawn"]
+        self.assertEqual([(e["outcome"], e["attempt"]) for e in spawns],
+                         [("refused_cpu", 1), ("refused_cpu", 2), ("started", 3), ("started", 1),
+                          ("started", 1), ("off", 2), ("error", 3)])
+        self.assertGreater(spawns[2]["since_first_s"], 0)
+        self.assertEqual(spawns[3]["since_first_s"], 0)
+        for event in spawns:
+            self.assertTrue({"psi_some_avg10", "psi_some_avg60", "live_sessions", "live_by_role"} <= set(event))
+
+    def test_a_concurrent_launch_logs_the_start_lock(self):
+        launch = self.capacity_launch()
+        with subprocess.Popen([sys.executable, str(GATE), *launch, "hold-start"], env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as starting:
+            try:
+                self.assertEqual(starting.stdout.readline(), "run\n")
+                self.assertEqual(self.gate(*launch, "Other").returncode, gate.REFUSED)
+            finally:
+                starting.stdin.write("started\n")  # the fake hc finishes its launch
+                starting.stdin.close()
+                starting.wait(timeout=10)
+        self.assertEqual([e["outcome"] for e in self.metrics() if e["ev"] == "spawn"], ["start_lock", "started"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "systemd user units")
+    def test_install_enables_the_sample_timer_and_uninstall_disables_it(self):
+        home = Path(self.directory.name) / "home"
+        bin_dir = home / "bin"
+        bin_dir.mkdir(parents=True)
+        calls = home / "systemctl.calls"
+        for tool in ("systemctl", "systemd-run"):
+            (bin_dir / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> "{calls}"\n')
+            (bin_dir / tool).chmod(0o755)
+        self.env.update(HOME=str(home), PATH=f"{bin_dir}:{self.env['PATH']}")
+        installed = self.gate("install")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        units = home / ".config/systemd/user"
+        timer = (units / "gate-sample.timer").read_text()
+        self.assertIn("OnUnitActiveSec=60", timer)
+        self.assertIn(f"{home}/.local/share/herdr-tools/resource-gate.py sample",
+                      (units / "gate-sample.service").read_text())
+        self.assertIn("systemctl --user enable --now gate-sample.timer", calls.read_text())
+        self.assertEqual(json.loads(installed.stdout)["timer"],
+                         [str(units / "gate-sample.service"), str(units / "gate-sample.timer")])
+        again = self.gate("install")
+        self.assertEqual(json.loads(again.stdout)["timer"], [])
+        self.assertEqual(self.gate("uninstall").returncode, 0)
+        self.assertIn("systemctl --user disable --now gate-sample.timer", calls.read_text())
+        self.assertTrue((units / "gate-sample.timer").exists())
+        sampled = self.gate("sample")
+        self.assertEqual(sampled.returncode, 0, sampled.stderr)
+        self.assertEqual(self.metrics()[-1]["ev"], "sample")
+
     def test_light_commands_pass_silently(self):
         self.limits(OVERLOADED)
         for command in ("git status", "cat x | grep y", "sed -i s/a/b/ f"):
@@ -883,6 +996,202 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
 
 
+def psi_text(avg10: float, avg60: float, full60: float = 0.0) -> str:
+    return (f"some avg10={avg10:.2f} avg60={avg60:.2f} avg300=1.00 total=123\n"
+            f"full avg10=0.00 avg60={full60:.2f} avg300=0.00 total=4\n")
+
+
+class SpawnPressureTest(unittest.TestCase):
+    """Spawn admission reads PSI `some avg60` at 60% by default; heavy runs keep `avg10` at 40%. Fake PSI files."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.files = {scope: self.root / f"{scope}.pressure" for scope in ("agents", "gate", "host")}
+        patcher = unittest.mock.patch.object(gate, "PSI_FILES", self.files)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def reasons(self, pool: str, **config) -> list[str]:
+        cfg = {**gate.DEFAULTS, "min_mem_available_pct": 0, "max_disk_used_pct": 101, **config}
+        return gate.overloads(gate.snapshot(), cfg, pool)
+
+    def test_a_short_spike_refuses_heavy_work_but_not_a_new_session(self):
+        self.files["agents"].write_text(psi_text(avg10=85, avg60=48))
+        self.assertEqual(self.reasons("heavy"), ["CPU pressure 85% (limit 40%)"])
+        self.assertEqual(self.reasons("spawn"), [])
+
+    def test_sustained_pressure_refuses_a_new_session(self):
+        self.files["agents"].write_text(psi_text(avg10=30, avg60=60))
+        self.assertEqual(self.reasons("spawn"), ["CPU pressure 60% over 60 s (limit 60%)"])
+        self.assertEqual(self.reasons("heavy"), [])
+
+    def test_the_old_rule_is_one_setting_away(self):
+        self.files["agents"].write_text(psi_text(avg10=45, avg60=20))
+        self.assertEqual(self.reasons("spawn"), [])
+        self.assertEqual(self.reasons("spawn", spawn_pressure_window="avg10", spawn_pressure_pct=40),
+                         ["CPU pressure 45% (limit 40%)"])
+
+    def test_without_the_agents_slice_it_reads_the_host(self):
+        self.files["host"].write_text(psi_text(avg10=10, avg60=75))
+        snap = gate.snapshot()
+        self.assertEqual((snap["cpu_pressure_scope"], snap["cpu_pressure_avg60_pct"]), ("host", 75.0))
+        self.assertEqual(len(self.reasons("spawn")), 1)
+
+    def test_a_bad_window_falls_back_to_avg60_with_a_warning(self):
+        config = self.root / "config"
+        config.mkdir()
+        (config / "config.json").write_text(json.dumps({"spawn_pressure_window": "avg5"}))
+        with unittest.mock.patch.object(gate, "CONFIG", config), \
+                unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(gate.settings()["spawn_pressure_window"], "avg60")
+        self.assertIn("spawn_pressure_window 'avg5'", err.getvalue())
+
+
+class MetricsLogTest(unittest.TestCase):
+    """The metrics log in-process: line format and limits, retention, the sample event and the aggregates."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR")))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.state = self.root / "state"
+        self.files = {scope: self.root / f"{scope}.pressure" for scope in ("agents", "gate", "host")}
+        self.stat = self.root / "stat"
+        self.sessions = [{"agent": "claude", "status": "working"}, {"agent": "codex", "status": "done"},
+                         {"agent": "claude", "status": "working", "machine": "elsewhere"}]
+        for target, value in (("STATE", self.state), ("PSI_FILES", self.files), ("PROC_STAT", self.stat),
+                              ("SAMPLE_CPU", self.state / "sample-cpu.last"), ("_CONTEXT", {}),
+                              ("agent_sessions", self.fake_sessions)):
+            patcher = unittest.mock.patch.object(gate, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_sessions(self, label=None):
+        return [t for t in self.sessions if t.get("machine") in (None, gate.HOST)]
+
+    def events(self) -> list[dict]:
+        return [json.loads(line) for path in sorted(self.state.glob("metrics-*.jsonl"))
+                for line in path.read_text().splitlines()]
+
+    def test_every_event_carries_the_common_fields_in_a_private_monthly_file(self):
+        gate.log_event("admit", pool="heavy", outcome="admitted")
+        [path] = self.state.glob("metrics-*.jsonl")
+        self.assertEqual(path.name, time.strftime("metrics-%Y-%m.jsonl", time.gmtime()))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        [event] = self.events()
+        self.assertEqual(set(event) - {"pool", "outcome"},
+                         {"v", "ts", "host", "ev", "term", "desk", "role", "item"})
+        self.assertEqual((event["v"], event["ev"], event["host"]), (1, "admit", gate.HOST))
+        self.assertRegex(event["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_the_terminal_labels_give_desk_role_and_item(self):
+        labels = {"labels": {"desk": "/home/someone/desks/tooling", "role": "worker", "item": "tlxo"}}
+        with unittest.mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t13n"}), \
+                unittest.mock.patch.object(gate, "hc_json", return_value=labels) as asked:
+            gate.log_event("sample")
+            gate.log_event("sample")
+        asked.assert_called_once_with("get", "t13n")  # once per process
+        self.assertEqual({k: self.events()[0][k] for k in ("term", "desk", "role", "item")},
+                         {"term": "t13n", "desk": "tooling", "role": "worker", "item": "tlxo"})
+
+    def test_a_line_stays_under_4_kb_and_whole(self):
+        gate.log_event("spawn", outcome="started", live_by_role={f"r{i}": i for i in range(2000)}, attempt=3)
+        [line] = (self.state / time.strftime("metrics-%Y-%m.jsonl", time.gmtime())).read_text().splitlines()
+        self.assertLess(len(line.encode()) + 1, gate.METRICS_LINE_MAX)
+        event = json.loads(line)
+        self.assertEqual((event["truncated"], event["attempt"], "live_by_role" in event), (1, 3, False))
+
+    def test_concurrent_writers_leave_whole_lines(self):
+        script = (f"import importlib.util,sys; s=importlib.util.spec_from_file_location('g', {str(GATE)!r}); "
+                  "g=importlib.util.module_from_spec(s); s.loader.exec_module(g); g._CONTEXT.update(term=None); "
+                  "[g.log_event('sample', pad='x'*3000, i=i) for i in range(200)]")
+        env = {**os.environ, "XDG_STATE_HOME": str(self.root / "xdg")}
+        env.pop("HC_TERMINAL_ID", None)
+        writers = [subprocess.Popen([sys.executable, "-c", script], env=env) for _ in range(4)]
+        self.assertEqual([w.wait(timeout=60) for w in writers], [0] * 4)
+        [path] = (self.root / "xdg/resource-gate").glob("metrics-*.jsonl")
+        lines = path.read_text().splitlines()
+        self.assertEqual(len(lines), 800)
+        self.assertTrue(all(json.loads(line)["pad"] == "x" * 3000 for line in lines))
+
+    def test_three_months_are_kept(self):
+        self.state.mkdir()
+        for month in ("2026-08", "2026-09", "2026-10", "2026-11"):
+            (self.state / f"metrics-{month}.jsonl").write_text("")
+        (self.state / "heavy-1.lock").write_text("")
+        with unittest.mock.patch.object(gate.time, "time", return_value=1796515200.0):  # 2026-12-05
+            gate.log_event("sample")
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()),
+                         ["heavy-1.lock", "metrics-2026-10.jsonl", "metrics-2026-11.jsonl", "metrics-2026-12.jsonl"])
+
+    def test_a_sample_reads_cpu_since_the_last_one_and_pressure_of_each_slice(self):
+        self.files["agents"].write_text(psi_text(70, 62.5))
+        self.files["gate"].write_text(psi_text(20, 11))
+        self.files["host"].write_text(psi_text(75, 66, full60=3.5))
+        self.stat.write_text("cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 1 2 3\n")
+        gate.sample(None)
+        self.stat.write_text("cpu  250 0 150 900 100 0 0 100 0 0\ncpu0 1 2 3\n")  # +150 +50 +200 idle +100 steal
+        gate.sample(None)
+        first, second = self.events()
+        self.assertEqual((first["cpu_busy_pct"], first["steal_pct"]), (None, None))
+        self.assertEqual({k: second[k] for k in ("cpu_busy_pct", "steal_pct", "psi_some_avg60_app",
+                                                 "psi_some_avg60_gate", "psi_some_avg60_host", "psi_full_avg60",
+                                                 "sessions_working", "sessions_live", "heavy_used", "bg_used",
+                                                 "waiters")},
+                         {"cpu_busy_pct": 60.0, "steal_pct": 20.0, "psi_some_avg60_app": 62.5,
+                          "psi_some_avg60_gate": 11.0, "psi_some_avg60_host": 66.0, "psi_full_avg60": 3.5,
+                          "sessions_working": 1, "sessions_live": 2, "heavy_used": 0, "bg_used": 0, "waiters": 0})
+        self.assertEqual(sorted(p.name for p in self.state.glob("*.json")), [])  # nothing leases() would read
+
+    def test_aggregates_cover_the_window_only(self):
+        now = time.time()
+        stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - ago))
+        self.state.mkdir()
+        rows = [
+            {"ts": stamp(9 * 86400), "ev": "admit", "pool": "heavy", "outcome": "refused", "reasons": ["memory"]},
+            {"ts": stamp(60), "ev": "admit", "pool": "heavy", "outcome": "admitted", "wait_s": 0, "reasons": []},
+            {"ts": stamp(50), "ev": "admit", "pool": "heavy", "outcome": "admitted", "wait_s": 120,
+             "reasons": ["slots_full"]},
+            {"ts": stamp(40), "ev": "admit", "pool": "heavy", "outcome": "refused", "reasons": ["cpu_pressure"]},
+            {"ts": stamp(30), "ev": "end", "placement": "local", "exit": 1, "run_s": 30, "cpu_s": 20, "oom": 0},
+            {"ts": stamp(30), "ev": "remote", "target": "bot-a", "pick": "first_free", "path_error": "none"},
+            {"ts": stamp(20), "ev": "spawn", "outcome": "refused_cpu", "attempt": 1},
+            {"ts": stamp(10), "ev": "spawn", "outcome": "started", "attempt": 2, "since_first_s": 65},
+        ]
+        busy = [{"ts": f"2026-11-01T{h}:0{m}:00Z", "ev": "sample", "heavy_used": used, "heavy_total": 2}
+                for h, m, used in ((10, 1, 2), (10, 2, 1), (11, 1, 0))]
+        rows += busy  # outside the 7-day window
+        self.assertEqual(gate.heavy_busy_by_hour(busy), {"2026-11-01T10": 75.0, "2026-11-01T11": 0.0})
+        self.assertEqual(gate.metrics_summary(busy)["sample"]["heavy_busy_pct_hour_max"], 75.0)
+        (self.state / time.strftime("metrics-%Y-%m.jsonl", time.gmtime(now))).write_text(
+            "".join(json.dumps(row) + "\n" for row in rows) + "not json\n")
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            gate.metrics(argparse.Namespace(since="7d", json=True))
+        found = json.loads(out.getvalue())
+        self.assertEqual(found["events"], 7)
+        self.assertEqual(found["admit"]["heavy"]["outcomes"], {"admitted": 2, "refused": 1})
+        self.assertEqual(found["admit"]["heavy"]["wait_s"]["max"], 120)
+        self.assertEqual(found["refusal_reasons"], {"cpu_pressure": 1})
+        self.assertEqual((found["runs"]["placement"], found["runs"]["failed"]), ({"local": 1}, 1))
+        self.assertEqual(found["spawn"]["outcomes"], {"refused_cpu": 1, "started": 1})
+        self.assertEqual((found["spawn"]["retried"], found["spawn"]["since_first_s_started"]["p50"]), (1, 65))
+        self.assertEqual(found["remote"]["pick"], {"first_free": 1})
+        self.assertEqual(found["admit"]["heavy"]["refused_wait_s"], {"sum": 120, "n": 1})
+        self.assertEqual(sum(day["events"] for day in found["by_day"].values()), 7)
+        self.assertNotIn("by_day", next(iter(found["by_day"].values())))
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            gate.metrics(argparse.Namespace(since="7d", json=False))
+        self.assertIn("Admission, heavy: admitted 2, refused 1", out.getvalue())
+
+    def test_reason_codes(self):
+        self.assertEqual(gate.reason_codes(["CPU pressure 50% (limit 40%)", "load 9 on 2 CPUs (limit 3)",
+                                            "memory 5% available (limit 10%)", "disk 95% used (limit 90%)",
+                                            "all 2 heavy slots are in use", "1 earlier request is waiting"]),
+                         ["cpu_pressure", "disk", "memory", "queue_ahead", "slots_full"])
+
+
 class CodexTrustTest(unittest.TestCase):
     """`gate install` records Codex's approval of the gate's own hook, so a new Codex home runs the gate at once."""
 
@@ -1062,6 +1371,15 @@ sys.exit(gate.main())
 """
 
 
+def metric_lines(home: Path) -> list[dict]:
+    """Every event in a fake home's metrics log, which must be private and hold whole lines."""
+    events = []
+    for path in sorted((home / ".local/state/resource-gate").glob("metrics-*.jsonl")):
+        assert path.stat().st_mode & 0o777 == 0o600, oct(path.stat().st_mode)
+        events += [json.loads(line) for line in path.read_text().splitlines()]
+    return events
+
+
 USER_SYSTEMD = gate.LINUX and bool(shutil.which("systemd-run")) and subprocess.run(
     ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
 
@@ -1141,6 +1459,22 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((lease["source"], lease["name"]), (f"caller-box:{self.repo}", "telegram-control@caller-box"))
         self.assertEqual(self.leftovers("bot-b"), [])  # its own run dir and the stale one
         self.assertEqual(self.leftovers("bot-a"), [])
+        sent = metric_lines(self.local)
+        remote = next(e for e in sent if e["ev"] == "remote")
+        self.assertEqual((remote["host"], remote["target"], remote["pick"], remote["exit"], remote["path_error"]),
+                         ("caller-box", "bot-b", "first_free", 3, "none"))
+        self.assertIsNotNone(remote["remote_wait_s"])  # the destination's poll says when its slot was held
+        for key in ("probe_ms", "upload_kb", "upload_s", "start_s", "run_s"):
+            self.assertIsInstance(remote[key], (int, float), key)
+        self.assertIn({"ev": "end", "placement": "remote:bot-b", "exit": 3, "run_id": remote["run_id"]},
+                      [{k: e.get(k) for k in ("ev", "placement", "exit", "run_id")} for e in sent])
+        there = metric_lines(self.bots["bot-b"])
+        self.assertEqual([(e["ev"], e["run_id"]) for e in there if e["ev"] in ("admit", "end")],
+                         [("admit", remote["run_id"]), ("end", remote["run_id"])])
+        end = next(e for e in there if e["ev"] == "end")
+        self.assertEqual((end["placement"], end["source"], end["exit"]), ("local", "caller-box", 3))
+        for event in sent + there:
+            self.assertNotIn("wc -l", json.dumps(event))
 
     def test_uses_the_installed_runner_and_sends_only_request_data(self):
         result = self.gate("--remote", "bot-a", "echo from-installed-runner")
@@ -1222,9 +1556,15 @@ class RemoteRunTest(unittest.TestCase):
         done = self.gate("--remote", "auto", "echo here; exit 4", FAKE_HC_MACHINES="")
         self.assertEqual((done.returncode, done.stdout), (4, "here\n"), done.stderr)
         self.assertIn("running on caller-box's gate instead", done.stderr)
+        logged = metric_lines(self.local)
+        self.assertEqual([(e["ev"], e.get("pick") or e.get("outcome") or e.get("placement")) for e in logged],
+                         [("remote", "local_fallback"), ("admit", "admitted"), ("end", "local")])
+        self.assertEqual(len({e["run_id"] for e in logged}), 1)  # one run id ties the three together
         down = self.gate("--remote", "auto", "echo here", FAKE_HC_DOWN="bot-a,bot-b")
         self.assertEqual((down.returncode, down.stdout), (1, ""))
         self.assertIn("cannot run remotely:", down.stderr)
+        self.assertEqual({k: metric_lines(self.local)[-1][k] for k in ("ev", "pick", "path_error", "exit")},
+                         {"ev": "remote", "pick": "unreachable", "path_error": "start_failed", "exit": 1})
         config = self.local / ".config/resource-gate/config.json"
         config.write_text(json.dumps({**RELAXED, "remote_order": ["caller-box"]}))
         done = self.gate("--remote", "auto", "echo here")

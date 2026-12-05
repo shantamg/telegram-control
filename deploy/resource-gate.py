@@ -6,7 +6,10 @@ gate run [--wait] CMD...        run CMD while holding a slot (one argument runs 
 gate run --remote auto|M [--wait] [--time-limit MIN] CMD...
                                 ship this worktree to another machine and run CMD there, sandboxed, in its gate
 gate job NAME CMD...            start a long background job in a low-priority slot
-gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
+gate check spawn [--on M] [--attempt-of ID]
+                                exit 75 with the refusal when a new agent session would overload
+gate metrics [--since 7d] [--json]
+                                aggregates of this host's metrics log (no command text in it)
 gate off [REASON] | gate on     kill switch for this host
 gate hook                       Claude Code / Codex PreToolUse hook (reads the tool call on stdin)
 gate install | gate uninstall   wire or unwire the hooks and the `gate` command on this host
@@ -31,6 +34,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -66,7 +70,12 @@ POOLS = {
 DEFAULTS = {
     "heavy_slots": 1 if CPUS <= 2 else 2,
     "job_slots": 1,
-    "cpu_pressure_pct": 40.0,
+    "cpu_pressure_pct": 40.0,  # heavy and narrow runs: PSI `some avg10` at or above this refuses
+    # A new agent session: PSI `some` over this window at or above this refuses. avg10 at 40% refused on
+    # one-minute spikes (REPORT-2 section 2); to go back, set "spawn_pressure_window": "avg10" and
+    # "spawn_pressure_pct": 40 in config.json.
+    "spawn_pressure_window": "avg60",
+    "spawn_pressure_pct": 60.0,
     "load_per_cpu": 1.5,
     "min_mem_available_pct": 10.0,
     "max_disk_used_pct": 90.0,
@@ -101,23 +110,39 @@ def settings() -> dict:
               f"numbers with wait_poll_s below stale_wait_s; using {DEFAULTS['wait_poll_s']} and "
               f"{DEFAULTS['stale_wait_s']}.", file=sys.stderr)
         cfg["wait_poll_s"], cfg["stale_wait_s"] = DEFAULTS["wait_poll_s"], DEFAULTS["stale_wait_s"]
+    if cfg["spawn_pressure_window"] not in ("avg10", "avg60"):
+        print(f"gate: spawn_pressure_window {cfg['spawn_pressure_window']!r} in {CONFIG / 'config.json'} must be "
+              f"avg10 or avg60; using {DEFAULTS['spawn_pressure_window']}.", file=sys.stderr)
+        cfg["spawn_pressure_window"] = DEFAULTS["spawn_pressure_window"]
     return cfg
 
 
 # ---------------------------------------------------------------- host numbers
 
-def cpu_pressure() -> tuple[float, str] | None:
-    """CPU stall share of the user's foreground work. Background jobs live in their own slice."""
-    uid = os.getuid()
-    for path in (
-        f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/cpu.pressure",
-        "/proc/pressure/cpu",
-    ):
-        try:
-            line = Path(path).read_text().splitlines()[0]
-        except (OSError, IndexError):
-            continue
-        return float(line.split()[1].split("=")[1]), ("agents" if "app.slice" in path else "host")
+PSI_WINDOWS = ("avg10", "avg60", "avg300")
+USER_CGROUP = Path(f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service")
+# cpu.pressure of the agents (app.slice), of gated runs (gate.slice) and of the whole host.
+PSI_FILES = {"agents": USER_CGROUP / "app.slice/cpu.pressure", "gate": USER_CGROUP / "gate.slice/cpu.pressure",
+             "host": Path("/proc/pressure/cpu")}
+
+
+def read_psi(path: Path) -> dict | None:
+    """{"some": {"avg10": .., "avg60": .., "avg300": ..}, "full": {...}} from a pressure file, or None."""
+    try:
+        lines = path.read_text().splitlines()
+        return {line.split()[0]: {key: float(value) for key, value in (item.split("=") for item in line.split()[1:])
+                                  if key in PSI_WINDOWS} for line in lines if line.split()}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def cpu_pressure() -> tuple[dict, str] | None:
+    """PSI `some` averages of the user's foreground work, else of the host, and which. Background jobs live
+    in their own slice."""
+    for scope in ("agents", "host"):
+        psi = read_psi(PSI_FILES[scope])
+        if psi and "some" in psi:
+            return psi["some"], scope
     return None
 
 
@@ -140,7 +165,8 @@ def snapshot() -> dict:
     mem_pct, mem_gb = memory()
     return {
         "host": HOST, "cpus": CPUS, "load1": round(os.getloadavg()[0], 2),
-        "cpu_pressure_pct": pressure[0] if pressure else None,
+        "cpu_pressure_pct": pressure[0].get("avg10") if pressure else None,
+        "cpu_pressure_avg60_pct": pressure[0].get("avg60") if pressure else None,
         "cpu_pressure_scope": pressure[1] if pressure else None,
         "mem_available_pct": round(mem_pct, 1), "mem_available_gb": round(mem_gb, 1),
         "disk_used_pct": round(100 * disk.used / disk.total, 1),
@@ -150,9 +176,13 @@ def snapshot() -> dict:
 def overloads(snap: dict, cfg: dict, pool: str) -> list[str]:
     reasons = []
     if POOLS[pool]["cpu"]:
-        if snap["cpu_pressure_pct"] is not None:
-            if snap["cpu_pressure_pct"] >= cfg["cpu_pressure_pct"]:
-                reasons.append(f"CPU pressure {snap['cpu_pressure_pct']:.0f}% (limit {cfg['cpu_pressure_pct']:.0f}%)")
+        window, limit = ("avg10", cfg["cpu_pressure_pct"]) if pool != "spawn" else \
+            (cfg["spawn_pressure_window"], cfg["spawn_pressure_pct"])
+        pressure = snap["cpu_pressure_pct"] if window == "avg10" else snap["cpu_pressure_avg60_pct"]
+        if pressure is not None:
+            if pressure >= limit:
+                over = "" if window == "avg10" else f" over {window[3:]} s"
+                reasons.append(f"CPU pressure {pressure:.0f}%{over} (limit {limit:.0f}%)")
         elif snap["load1"] >= cfg["load_per_cpu"] * CPUS:
             reasons.append(f"load {snap['load1']} on {CPUS} CPUs (limit {cfg['load_per_cpu'] * CPUS:.0f})")
     if snap["mem_available_pct"] < cfg["min_mem_available_pct"]:
@@ -678,6 +708,12 @@ def summary_key() -> bytes | None:
     return key if len(key) == 32 else None
 
 
+def command_fingerprint(command: str) -> str | None:
+    """The first 10 hex digits of the HMAC-SHA256 of the line under this machine's summary_key."""
+    key = summary_key()
+    return hmac.new(key, command.encode("utf-8", "surrogateescape"), "sha256").hexdigest()[:10] if key else None
+
+
 def command_summary(command: str, fingerprint: bool = True) -> str:
     """What a lease shows of a command: the program, up to three allowlisted words, and a fingerprint of the
     whole line, `npm run test fp:0123456789`. The program is kept only if it is installed here (`shutil.which`)
@@ -686,9 +722,8 @@ def command_summary(command: str, fingerprint: bool = True) -> str:
     `?`. Words are kept only from SUMMARY_WORDS; `bash -c SCRIPT` keeps `-c` and the script's own summary words;
     echo and printf keep none. The
     fingerprint is the HMAC-SHA256 of the line under this machine's summary_key, first 10 hex digits."""
-    key = summary_key() if fingerprint else None
-    digest = [f"fp:{hmac.new(key, command.encode('utf-8', 'surrogateescape'), 'sha256').hexdigest()[:10]}"] \
-        if key else []
+    fp = command_fingerprint(command) if fingerprint else None
+    digest = [f"fp:{fp}"] if fp else []
     for argv in segments(without_substitutions(command)):
         argv = unwrap(argv)
         if argv is None:
@@ -817,12 +852,18 @@ def run(args: argparse.Namespace) -> int:
         return run_remote(args, command)
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
-    if OFF.exists() or held_by_ancestor():
+    run_id = os.environ.pop("GATE_RUN_ID", None) or new_run_id()
+    if held_by_ancestor():
         os.execvp(argv[0], argv)
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
+    fp = command_fingerprint(os.environ.get("GATE_REMOTE_COMMAND", text))
+    if OFF.exists():
+        log_event("admit", pool=pool, outcome="admitted", wait_s=0, reasons=["off"], **host_fields(), run_id=run_id,
+                  fp=fp)
+        os.execvp(argv[0], argv)
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
-    record = lease_record(pool, name, text)
+    record = {**lease_record(pool, name, text), "run_id": run_id}
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
@@ -832,19 +873,28 @@ def run(args: argparse.Namespace) -> int:
         pass
     fd, reasons = admit(pool, record, cfg)
     if fd is None and not args.wait:
+        log_admit(pool, "refused", record, reasons, cfg, fp)
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
         return REFUSED
     if fd is None:
         fd = wait_for(pool, record, cfg, reasons, args.max_wait, text)
         if fd is None:
+            log_admit(pool, "gave_up", record, reasons, cfg, fp)
             return REFUSED
+    log_admit(pool, "admitted", record, reasons, cfg, fp)
     marker.unlink(missing_ok=True)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
+    started = time.time()
     child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: child.send_signal(number))
-    code = child.wait()
+    watch = ScopeWatch(child.pid)
+    _pid, status, rusage = os.wait4(child.pid, 0)
+    child.returncode = code = os.waitstatus_to_exitcode(status)
     code = 128 - code if code < 0 else code
+    if "GATE_REMOTE_COMMAND" not in os.environ:  # a remote run's own runner logs its end, with its unit's numbers
+        log_event("end", run_id=run_id, placement="local", exit=code, run_s=round(time.time() - started, 1),
+                  **watch.result(rusage))
     for path in (STATE / f"{pool}-{record['pid']}.json", *STATE.glob(f"{pool}-*.json")):
         try:
             if json.loads(path.read_text()).get("pid") == record["pid"]:
@@ -901,6 +951,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
                 os.environ["GATE_WAIT_SINCE"] = repr(record["started"])
+                os.environ["GATE_RUN_ID"] = record["run_id"]
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             marker.touch()  # heartbeat: a stopped waiter stops touching and loses its place (queue_reasons)
             fd, reasons = admit(pool, record, cfg)
@@ -937,13 +988,25 @@ def wait_spawn(args: argparse.Namespace) -> int:
     return 0
 
 
+def attempt_of(args: argparse.Namespace) -> str | None:
+    if args.attempt_of is not None and not ATTEMPT_ID.fullmatch(args.attempt_of):
+        sys.exit("gate: --attempt-of takes an ID of letters, digits, . _ : - (up to 64), the same on each retry")
+    return args.attempt_of
+
+
 def check_spawn(args: argparse.Namespace) -> int:
+    """`started` in its spawn event means the check let the start go ahead. --on checks that host's gate,
+    which logs it there (without --attempt-of, which an older gate there would reject)."""
     if args.on:
         return subprocess.run([hc_command(), "exec", "--on", args.on, REMOTE_CHECK]).returncode
+    attempt = attempt_of(args)
     if OFF.exists():
+        log_spawn("off", attempt)
         return 0
     cfg = settings()
-    reasons = overloads(snapshot(), cfg, "spawn")
+    snap = snapshot()
+    reasons = overloads(snap, cfg, "spawn")
+    log_spawn(spawn_refusal_outcome(reasons) if reasons else "started", attempt, snap)
     if reasons:
         print(refusal("spawn", reasons, "", cfg))
         return REFUSED
@@ -951,13 +1014,15 @@ def check_spawn(args: argparse.Namespace) -> int:
 
 
 def launch_spawn(args: argparse.Namespace) -> int:
-    """Serialize local capacity checks through the end of terminal startup."""
-    if not re.fullmatch(r"[a-z0-9_-]{1,32}", args.name) or args.name.startswith("-"):
-        sys.exit("gate launch-spawn: give a terminal name with letters, numbers, hyphens or underscores")
-    if not Path(args.cwd).is_absolute():
-        sys.exit("gate launch-spawn: give an absolute working directory")
-    if args.task.startswith("-"):
-        sys.exit("gate launch-spawn: the task must not begin with an option")
+    """Serialize local capacity checks through the end of terminal startup. Logs one spawn event per call."""
+    attempt = attempt_of(args)
+    problem = ("give a terminal name with letters, numbers, hyphens or underscores"
+               if not re.fullmatch(r"[a-z0-9_-]{1,32}", args.name) or args.name.startswith("-") else
+               "give an absolute working directory" if not Path(args.cwd).is_absolute() else
+               "the task must not begin with an option" if args.task.startswith("-") else "")
+    if problem:
+        log_spawn("error", attempt)
+        sys.exit(f"gate launch-spawn: {problem}")
     argv = [hc_command(), "run", "--bg", "--json", "--name", args.name, "--cwd", args.cwd,
             "--label", f"spawned-by={os.environ.get('HC_TERMINAL_ID') or 'cli'}",
             "--outlive-parent" if args.outlive_parent else "--no-parent", args.agent, args.task]
@@ -966,24 +1031,31 @@ def launch_spawn(args: argparse.Namespace) -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            log_spawn("start_lock", attempt)
             print(f"gate: another terminal is starting on {HOST}; retry after it starts.", file=sys.stderr)
             return REFUSED
         if OFF.exists():
+            log_spawn("off", attempt)
             print(f"gate: resource admission is off on {HOST}; restore it before starting a worker.",
                   file=sys.stderr)
             return REFUSED
         cfg = settings()
-        reasons = overloads(snapshot(), cfg, "spawn")
+        snap = snapshot()
+        reasons = overloads(snap, cfg, "spawn")
         if reasons:
+            log_spawn(spawn_refusal_outcome(reasons), attempt, snap)
             print(refusal("spawn", reasons, "", cfg), file=sys.stderr)
             return REFUSED
         try:
             code = subprocess.run(argv, timeout=150).returncode
         except subprocess.TimeoutExpired:
+            log_spawn("launch_timeout", attempt, snap)
             print(f"gate: launch timed out on {HOST}; check Herdr for the terminal before retrying.",
                   file=sys.stderr)
             return 124
-        return 128 - code if code < 0 else code
+        code = 128 - code if code < 0 else code
+        log_spawn("started" if code == 0 else "error", attempt, snap)
+        return code
 
 
 def job(args: argparse.Namespace) -> int:
@@ -1143,34 +1215,38 @@ def probe(machine: str) -> tuple[dict | None, str]:
     return found, ""
 
 
-def pick_machine(wanted: str) -> tuple[str | None, str, bool]:
-    """Return the machine, explanation and whether local fallback is allowed.
+def pick_machine(wanted: str) -> tuple[str | None, str, bool, str]:
+    """Return the machine, explanation, whether local fallback is allowed, and the metrics log's `pick`:
+    first_free (a machine was chosen), or why none was: no_slot, unreachable or no_sandbox.
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
     machine with the most free heavy slots."""
     listed = settings()["remote_order"] if wanted == "auto" else []
     order = [m for m in listed if m != HOST]
     if listed and not order:
-        return None, f"remote_order lists no machine but {HOST}", True
+        return None, f"remote_order lists no machine but {HOST}", True, "no_slot"
     candidates = order or (machines() if wanted == "auto" else [wanted])
     if candidates is None:
-        return None, "could not read the connected machine list", False
+        return None, "could not read the connected machine list", False, "unreachable"
     if not candidates:
-        return None, "no other machine is connected", True
+        return None, "no other machine is connected", True, "unreachable"
     with ThreadPoolExecutor(len(candidates)) as pool:
         found = dict(zip(candidates, pool.map(probe, candidates)))
     usable = {m: info for m, (info, _why) in found.items() if info}
     if not usable:
-        return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False
+        answered = any(not why.startswith("exit ") for _info, why in found.values())
+        return (None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False,
+                "no_sandbox" if answered else "unreachable")
     if order:
         best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
         if best is None:
-            return None, f"no free heavy slot on {', '.join(order)} (remote_order), or unreachable", len(usable) == len(candidates)
+            return (None, f"no free heavy slot on {', '.join(order)} (remote_order), or unreachable",
+                    len(usable) == len(candidates), "no_slot")
     else:
         best = max(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]))
     selected = usable[best]
     note = f"{best}: {selected['free']} free heavy slot(s) of {selected['heavy_slots']}, {selected['cpus']} CPUs"
-    return best, note, False
+    return best, note, False, "first_free"
 
 
 def tree_files(top: Path, prefix: str = "") -> list[str]:
@@ -1229,15 +1305,22 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
     top, repo, payload = worktree_payload()
-    machine, note, local_fallback = pick_machine(args.remote)
+    run_id, asked = new_run_id(), time.monotonic()
+    machine, note, local_fallback, pick = pick_machine(args.remote)
+    times = {"probe_ms": round(1000 * (time.monotonic() - asked)), "upload_kb": len(payload) // 1024}
+    remote_event = lambda target, **fields: log_event("remote", run_id=run_id, target=target, pick=pick, **times,
+                                                      **fields)
     if machine is None and (args.remote != "auto" or not local_fallback):
+        remote_event(args.remote, exit=1, path_error="start_failed")
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
         return 1
     if machine is None:
+        pick = "local_fallback"
+        remote_event("local", path_error="none")
         print(f"gate: no remote run ({note}); running on {HOST}'s gate instead.", file=sys.stderr)
         args.remote = None
+        os.environ["GATE_RUN_ID"] = run_id
         return run(args)
-    run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
     spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
     spec_data = json.dumps(spec).encode()
@@ -1247,24 +1330,29 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     stop = []
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: stop.append(number))
+    mark = time.monotonic()
     upload = remote_side(machine, run_id, "prepare")
     prepared = upload.returncode == 0
     for at in range(0, len(payload), UPLOAD_CHUNK):
         if upload.returncode or stop:
             break
         upload = remote_side(machine, run_id, "upload", str(at), data=payload[at:at + UPLOAD_CHUNK], timeout=300)
+    times["upload_s"], mark = round(time.monotonic() - mark, 1), time.monotonic()
     if stop:
+        remote_event(machine, exit=128 + stop[0], path_error="stopped")
         if prepared:
             remote_side(machine, run_id, "clean")
         return 128 + stop[0]
     started = upload.returncode == 0 and remote_side(machine, run_id, "start", data=spec_data, timeout=300)
+    times["start_s"], mark = round(time.monotonic() - mark, 1), time.monotonic()
     if not started or started.returncode != 0:
+        remote_event(machine, exit=1, path_error="start_failed")
         detail = (started or upload).stderr.decode(errors="replace").strip()
         print(f"gate: could not start the run on {machine}: {detail}", file=sys.stderr)
         if prepared:
             remote_side(machine, run_id, "clean")
         return 1
-    offset, failures, code, stopped_at, pause = 0, 0, None, None, 0.2
+    offset, failures, code, stopped_at, pause, held_at, path_error = 0, 0, None, None, 0.2, None, "none"
     try:
         while code is None:
             if stop and stopped_at is None:
@@ -1280,9 +1368,12 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
                 if failures >= 30:
                     print(f"gate: lost contact with {machine}: {polled.stderr.decode(errors='replace').strip()}", file=sys.stderr)
                     remote_side(machine, run_id, "stop")
+                    code, path_error = 1, "lost_contact"
                     return 1
                 time.sleep(1)
                 continue
+            if held_at is None and state.get("held"):  # older destinations do not say; then remote_wait_s is null
+                held_at = time.monotonic()
             data = base64.b64decode(state["data"])
             sys.stdout.buffer.write(data)
             sys.stdout.flush()
@@ -1295,8 +1386,17 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
                 pause = min(pause * 1.5, 1.0)
             elif data:
                 pause = 0.2
-        return 128 + stop[0] if stop else code
+        code = 128 + stop[0] if stop else code
+        if path_error == "none":
+            path_error = ("stopped" if stop else "refused" if code == REFUSED else "time_limit" if code == 124 else
+                          "sandbox" if code == REMOTE_OUTPUT_EXCEEDED else "none")
+        return code
     finally:
+        ended = time.monotonic()
+        remote_event(machine, remote_wait_s=round(held_at - mark, 1) if held_at else None,
+                     run_s=round(ended - (held_at or mark), 1), exit=code, path_error=path_error)
+        log_event("end", run_id=run_id, placement=f"remote:{machine}", exit=code,
+                  run_s=round(ended - (held_at or mark), 1), cpu_s=None, mem_peak_mb=None, oom=None)
         remote_side(machine, run_id, "clean")
 
 
@@ -1475,7 +1575,8 @@ def remote_exec(base: Path) -> int:
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
                     *installed_remote_command("hold", base.name)]
-            env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
+            env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"],
+                   "GATE_RUN_ID": base.name}
             env.pop(NESTED, None)
             holder = log.start(argv, env=env)
             code = supervise(holder, base, log, stopped, done=(base / "held").exists)
@@ -1492,6 +1593,7 @@ def remote_exec(base: Path) -> int:
                 code = 1
                 return code
             child = log.start(installed_remote_command("job", base.name))
+            job_started = time.time()
             code = supervise(child, base, log, stopped,
                              lost=lambda: f"{HOST}'s gate let go of the slot" if holder.poll() is not None else "")
             if code == 124:
@@ -1499,6 +1601,13 @@ def remote_exec(base: Path) -> int:
             if unit_oom_kills(base.name):
                 cap = memory_bytes(cfg["remote_memory_max"]) / (1 << 30)
                 log.write(f"\ngate: note: the command hit the {cap:g} GB memory cap on {HOST}.\n".encode())
+            try:
+                usage = cgroup_usage(remote_cgroup(base.name))
+            except (OSError, ValueError):
+                usage = {}
+            log_event("end", run_id=base.name, placement="local", source=spec["source"].split(":", 1)[0][:64],
+                      exit=code, run_s=round(time.time() - job_started, 1), cpu_s=usage.get("cpu_s"),
+                      mem_peak_mb=usage.get("mem_peak_mb"), oom=usage.get("oom"))
         return code
     finally:
         if log is not None:
@@ -1670,7 +1779,8 @@ def remote_poll(base: Path, offset: int) -> int:
         data = log.read(1 << 20)
     if data and code is not None and len(data) == 1 << 20:
         code = None  # more output to fetch first
-    print(json.dumps({"data": base64.b64encode(data).decode(), "next": offset + len(data), "code": code}))
+    print(json.dumps({"data": base64.b64encode(data).decode(), "next": offset + len(data), "code": code,
+                      "held": (base / "held").exists()}))
     return 0
 
 
@@ -1804,6 +1914,363 @@ def remote_side_main(args: argparse.Namespace) -> int:
         return 1
 
 
+# ---------------------------------------------------------------- metrics log
+
+# One JSON line per event in STATE/metrics-YYYY-MM.jsonl (UTC month), mode 0600, the newest METRICS_MONTHS kept.
+# Each line is one O_APPEND write under METRICS_LINE_MAX bytes, so concurrent writers leave whole lines. A line
+# holds no command, summary or environment: only `fp`, the summary's keyed fingerprint, to group repeats.
+METRICS_VERSION = 1
+METRICS_MONTHS = 3
+METRICS_LINE_MAX = 4096
+METRIC_ROLES = ("lead", "worker", "verifier")
+PROC_STAT = Path("/proc/stat")
+SAMPLE_CPU = STATE / "sample-cpu.last"  # not *.json: leases() reads every STATE/*.json as a lease, older gates too
+# Refusal text (overloads, queue_reasons, admit) to its code. Matched on the text's start.
+REASON_CODES = (("CPU pressure", "cpu_pressure"), ("load ", "cpu_pressure"), ("memory ", "memory"),
+                ("disk ", "disk"), ("all ", "slots_full"))
+
+
+def new_run_id() -> str:
+    return f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
+
+
+def reason_codes(reasons: list[str]) -> list[str]:
+    codes = [next((code for start, code in REASON_CODES if reason.startswith(start)), "queue_ahead"
+                  if "earlier request" in reason else "other") for reason in reasons]
+    return sorted(set(codes))
+
+
+def hc_json(*args: str) -> dict | None:
+    try:
+        done = subprocess.run([hc_command(), *args, "--json"], capture_output=True, text=True, timeout=5,
+                              stdin=subprocess.DEVNULL)
+        found = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return found if isinstance(found, dict) else None
+
+
+_CONTEXT: dict = {}
+
+
+def terminal_context() -> dict:
+    """term, desk, role and item of the calling Herdr terminal, from its labels; empty outside one."""
+    if not _CONTEXT:
+        term = os.environ.get("HC_TERMINAL_ID", "")
+        labels = (hc_json("get", term) or {}).get("labels") if re.fullmatch(r"t[0-9a-z]{1,8}", term) else None
+        labels = labels if isinstance(labels, dict) else {}
+        text = lambda key: str(labels.get(key) or "")[:64] or None
+        _CONTEXT.update(term=term or None, desk=os.path.basename((text("desk") or "").rstrip("/")) or None,
+                        role=text("role") if text("role") in METRIC_ROLES else "other", item=text("item"))
+    return _CONTEXT
+
+
+def agent_sessions(label: str | None = None) -> list[dict] | None:
+    """This host's live agent terminals, optionally only those with a label K=V; None when hc cannot say."""
+    found = hc_json("ls", *(["--label", label] if label else []))
+    terminals = found.get("terminals") if found else None
+    if not isinstance(terminals, list):
+        return None
+    return [t for t in terminals if isinstance(t, dict) and t.get("agent") and t.get("machine") in (None, HOST)]
+
+
+def metrics_files() -> list[Path]:
+    return sorted(STATE.glob("metrics-[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl"))
+
+
+def log_event(ev: str, **fields) -> None:
+    """Append one event. Never raises: the metrics log must not stop the work it measures."""
+    try:
+        now = time.time()
+        line = {"v": METRICS_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "host": HOST,
+                "ev": ev, **terminal_context(), **fields}
+        data = (json.dumps(line, separators=(",", ":")) + "\n").encode()
+        if len(data) >= METRICS_LINE_MAX:  # keep the numbers; drop lists and long strings
+            line = {k: v for k, v in line.items() if not isinstance(v, (list, dict)) and len(str(v)) <= 64}
+            data = (json.dumps({**line, "truncated": 1}, separators=(",", ":")) + "\n").encode()[:METRICS_LINE_MAX]
+        path = STATE / f"metrics-{time.strftime('%Y-%m', time.gmtime(now))}.jsonl"
+        STATE.mkdir(parents=True, exist_ok=True)
+        new = not path.exists()
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        if new:
+            for old in metrics_files()[:-METRICS_MONTHS]:
+                old.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"gate: could not write the metrics log: {exc}", file=sys.stderr)
+
+
+def host_fields(snap: dict | None = None) -> dict:
+    snap = snap or snapshot()
+    return {"psi_some_avg10": snap["cpu_pressure_pct"], "psi_some_avg60": snap["cpu_pressure_avg60_pct"],
+            "load1": snap["load1"], "mem_avail_pct": snap["mem_available_pct"]}
+
+
+def log_admit(pool: str, outcome: str, record: dict, reasons: list[str], cfg: dict, fp: str | None) -> None:
+    held = leases()
+    key = POOLS[pool]["slots"]
+    log_event("admit", pool=pool, outcome=outcome, wait_s=round(time.time() - record["started"], 1),
+              reasons=reason_codes(reasons), **host_fields(),
+              slots_used=len([l for l in held if l["pool"] == pool]), slots_total=int(cfg[key]) if key else None,
+              waiters=len([l for l in held if l["pool"] == f"wait:{pool}"]), run_id=record["run_id"], fp=fp)
+
+
+def cgroup_usage(group: Path) -> dict:
+    """cpu_s, mem_peak_mb and oom of a cgroup v2 directory; {} when unreadable."""
+    try:
+        stat = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+        events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+        return {"cpu_s": round(int(stat["usage_usec"]) / 1e6, 1),
+                "mem_peak_mb": round(int((group / "memory.peak").read_text()) / 2**20),
+                "oom": int(int(events.get("oom_kill", 0)) > 0)}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+class ScopeWatch:
+    """Reads, every second, the cgroup of a command `gate run` started in its own scope under gate.slice. The
+    scope is gone once the command ends, so the last reading stands for the whole run."""
+
+    def __init__(self, pid: int):
+        self.pid, self.usage, self.stopped = pid, {}, threading.Event()
+        self.thread = threading.Thread(target=self.poll, daemon=True)
+        self.thread.start()
+
+    def poll(self) -> None:
+        while True:
+            try:
+                group = next(line[3:] for line in Path(f"/proc/{self.pid}/cgroup").read_text().splitlines()
+                             if line.startswith("0::"))
+            except (OSError, StopIteration):
+                group = ""
+            if "/gate.slice/" in group and group.endswith(".scope"):
+                self.usage = cgroup_usage(Path("/sys/fs/cgroup") / group.lstrip("/")) or self.usage
+            if self.stopped.wait(1):
+                return
+
+    def result(self, rusage) -> dict:
+        """The scope's numbers, or the child's own rusage where they are missing or lower."""
+        self.stopped.set()
+        cpu = round(rusage.ru_utime + rusage.ru_stime, 1)
+        rss = round(rusage.ru_maxrss / (2**20 if sys.platform == "darwin" else 2**10))
+        return {"cpu_s": max(cpu, self.usage.get("cpu_s", 0)), "mem_peak_mb": max(rss, self.usage.get("mem_peak_mb", 0)),
+                "oom": self.usage.get("oom", 0)}
+
+
+ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+
+
+def spawn_attempt(attempt_of: str | None) -> tuple[int, float]:
+    """(attempt number, seconds since the first attempt) of a spawn retried under the same --attempt-of ID."""
+    if not attempt_of:
+        return 1, 0.0
+    folder = STATE / "spawn-attempts"
+    folder.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for old in folder.glob("*.json"):
+        try:
+            if now - old.stat().st_mtime > 7 * 86400:
+                old.unlink()
+        except OSError:
+            pass
+    path = folder / f"{hashlib.sha256(attempt_of.encode()).hexdigest()[:16]}.json"
+    with (folder / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            seen = json.loads(path.read_text())
+            first, attempt = float(seen["first"]), int(seen["attempts"]) + 1
+        except (OSError, ValueError, KeyError, TypeError):
+            first, attempt = now, 1
+        write_json(path, {"first": first, "attempts": attempt})
+    return attempt, round(now - first, 1)
+
+
+def log_spawn(outcome: str, attempt_of: str | None, snap: dict | None = None) -> None:
+    attempt, since = spawn_attempt(attempt_of)
+    live = agent_sessions()
+    by_role = {}
+    for role in METRIC_ROLES:
+        found = agent_sessions(f"role={role}")
+        by_role[role] = len(found) if found is not None else None
+    if live is not None and None not in by_role.values():
+        by_role["other"] = len(live) - sum(by_role.values())
+    snap = snap or snapshot()
+    log_event("spawn", outcome=outcome, attempt=attempt, since_first_s=since,
+              psi_some_avg10=snap["cpu_pressure_pct"], psi_some_avg60=snap["cpu_pressure_avg60_pct"],
+              live_sessions=len(live) if live is not None else None, live_by_role=by_role)
+
+
+def spawn_refusal_outcome(reasons: list[str]) -> str:
+    codes = reason_codes(reasons)
+    return "refused_cpu" if "cpu_pressure" in codes else f"refused_{codes[0]}"
+
+
+def cpu_times() -> list[int] | None:
+    try:
+        return [int(x) for x in PROC_STAT.read_text().splitlines()[0].split()[1:]]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def sample(args: argparse.Namespace) -> int:
+    """One `sample` event: run every 60 s by gate-sample.timer. CPU busy and steal are since the previous sample
+    (kept in SAMPLE_CPU); the first sample after a gap of over 5 minutes has them null."""
+    now, times = time.time(), cpu_times()
+    busy = steal = None
+    try:
+        last = json.loads((SAMPLE_CPU).read_text())
+        if times and now - last["at"] < 300 and len(last["times"]) == len(times):
+            delta = [a - b for a, b in zip(times, last["times"])]
+            total = sum(delta[:8])  # user nice system idle iowait irq softirq steal; guest is inside user
+            if total > 0:
+                busy = round(100 * (total - delta[3] - delta[4]) / total, 1)
+                steal = round(100 * delta[7] / total, 1) if len(delta) > 7 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if times:
+        write_json(SAMPLE_CPU, {"at": now, "times": times})
+    psi = {scope: read_psi(path) for scope, path in PSI_FILES.items()}
+    avg60 = lambda scope, kind="some": (psi[scope] or {}).get(kind, {}).get("avg60")
+    held, snap, live = leases(), snapshot(), agent_sessions()
+    log_event("sample", cpu_busy_pct=busy, steal_pct=steal, psi_some_avg60_app=avg60("agents"),
+              psi_some_avg60_gate=avg60("gate"), psi_some_avg60_host=avg60("host"),
+              psi_full_avg60=avg60("host", "full"), load1=snap["load1"], mem_avail_pct=snap["mem_available_pct"],
+              heavy_used=len([l for l in held if l["pool"] == "heavy"]), heavy_total=int(settings()["heavy_slots"]),
+              bg_used=len([l for l in held if l["pool"] == "job"]),
+              waiters=len([l for l in held if l["pool"].startswith("wait:")]),
+              sessions_working=len([t for t in live if t.get("status") == "working"]) if live is not None else None,
+              sessions_live=len(live) if live is not None else None)
+    return 0
+
+
+def since_seconds(text: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([mhd])", text.strip())
+    if not match:
+        raise argparse.ArgumentTypeError("give a span such as 90m, 24h or 7d")
+    return float(match.group(1)) * {"m": 60, "h": 3600, "d": 86400}[match.group(2)]
+
+
+def percentile(values: list[float], share: float) -> float | None:
+    values = sorted(v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool))
+    if not values:
+        return None
+    return values[min(len(values) - 1, int(share * len(values)))]
+
+
+def spread(values: list) -> dict:
+    found = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return {"n": len(found), "p50": percentile(found, 0.5), "p90": percentile(found, 0.9),
+            "max": max(found) if found else None}
+
+
+def tally(values) -> dict:
+    counts: dict = {}
+    for value in values:
+        counts[str(value)] = counts.get(str(value), 0) + 1
+    return dict(sorted(counts.items(), key=lambda item: -item[1]))
+
+
+def heavy_busy_by_hour(samples: list[dict]) -> dict:
+    """Mean heavy-slot use per UTC hour, in percent, from samples that carry heavy_total."""
+    hours: dict = {}
+    for e in samples:
+        used, total = e.get("heavy_used"), e.get("heavy_total")
+        if isinstance(used, int) and isinstance(total, int) and total > 0:
+            hours.setdefault(str(e.get("ts", ""))[:13], []).append(100 * min(used, total) / total)
+    return {hour: round(sum(v) / len(v), 1) for hour, v in sorted(hours.items())}
+
+
+def metrics_summary(events: list[dict], days: bool = True) -> dict:
+    """Aggregates of the events; with days, also `by_day`: the same aggregates per UTC day."""
+    by = lambda ev: [e for e in events if e.get("ev") == ev]
+    admits, ends, remotes, spawns, samples = by("admit"), by("end"), by("remote"), by("spawn"), by("sample")
+    pools = sorted({e.get("pool") for e in admits if e.get("pool")})
+    refused = [e for e in admits if e.get("outcome") != "admitted"]
+    return {
+        "events": len(events),
+        "admit": {pool: {"outcomes": tally(e.get("outcome") for e in admits if e.get("pool") == pool),
+                         "wait_s": spread([e.get("wait_s") for e in admits
+                                           if e.get("pool") == pool and e.get("outcome") == "admitted"]),
+                         # time spent refused: waits that ended admitted or gave up (an immediate refusal is 0)
+                         "refused_wait_s": {"sum": round(sum(e.get("wait_s") or 0 for e in admits
+                                                             if e.get("pool") == pool), 1),
+                                            "n": len([e for e in admits if e.get("pool") == pool
+                                                      and (e.get("wait_s") or 0) > 0])}}
+                  for pool in pools},
+        "refusal_reasons": tally(code for e in refused for code in e.get("reasons") or []),
+        "runs": {"placement": tally(e.get("placement") for e in ends),
+                 "failed": len([e for e in ends if e.get("exit") not in (0, None)]),
+                 "oom": len([e for e in ends if e.get("oom")]),
+                 "run_s": spread([e.get("run_s") for e in ends]), "cpu_s": spread([e.get("cpu_s") for e in ends])},
+        "remote": {"target": tally(e.get("target") for e in remotes), "pick": tally(e.get("pick") for e in remotes),
+                   "path_error": tally(e.get("path_error") for e in remotes),
+                   "upload_s": spread([e.get("upload_s") for e in remotes]),
+                   "remote_wait_s": spread([e.get("remote_wait_s") for e in remotes])},
+        "spawn": {"outcomes": tally(e.get("outcome") for e in spawns),
+                  "retried": len([e for e in spawns if (e.get("attempt") or 1) > 1]),
+                  "since_first_s_started": spread([e.get("since_first_s") for e in spawns
+                                                   if e.get("outcome") == "started"])},
+        "sample": {"n": len(samples), "cpu_busy_pct": spread([e.get("cpu_busy_pct") for e in samples]),
+                   "steal_pct": spread([e.get("steal_pct") for e in samples]),
+                   "psi_some_avg60_app": spread([e.get("psi_some_avg60_app") for e in samples]),
+                   "psi_some_avg60_host": spread([e.get("psi_some_avg60_host") for e in samples]),
+                   "sessions_working": spread([e.get("sessions_working") for e in samples]),
+                   "heavy_used": spread([e.get("heavy_used") for e in samples]),
+                   "heavy_busy_pct_hour_max": max(heavy_busy_by_hour(samples).values(), default=None)},
+        **({"by_day": {day: metrics_summary([e for e in events if str(e.get("ts", ""))[:10] == day], days=False)
+                       for day in sorted({str(e.get("ts", ""))[:10] for e in events})}} if days else {}),
+    }
+
+
+def read_events(since: float) -> list[dict]:
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - since))
+    events = []
+    for path in metrics_files():
+        if path.name[8:15] < cutoff[:7]:
+            continue
+        with path.open(errors="replace") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and str(event.get("ts", "")) >= cutoff:
+                    events.append(event)
+    return events
+
+
+def metrics(args: argparse.Namespace) -> int:
+    summary = {"host": HOST, "since": args.since, **metrics_summary(read_events(since_seconds(args.since)))}
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    show = lambda d: ", ".join(f"{k} {v}" for k, v in d.items()) or "none"
+    num = lambda s: f"p50 {s['p50']}, p90 {s['p90']}, max {s['max']} (n={s['n']})" if s["n"] else "none"
+    lines = [f"{HOST}: {summary['events']} events in the last {args.since} "
+             f"({', '.join(str(p) for p in metrics_files()) or 'no metrics log yet'})."]
+    for pool, info in summary["admit"].items():
+        lines.append(f"Admission, {pool}: {show(info['outcomes'])}; wait_s {num(info['wait_s'])}")
+    lines.append(f"Refusal reasons: {show(summary['refusal_reasons'])}")
+    runs = summary["runs"]
+    lines.append(f"Runs: {show(runs['placement'])}; failed {runs['failed']}, OOM {runs['oom']}; "
+                 f"run_s {num(runs['run_s'])}; cpu_s {num(runs['cpu_s'])}")
+    remote = summary["remote"]
+    lines.append(f"Remote: targets {show(remote['target'])}; picks {show(remote['pick'])}; "
+                 f"path errors {show(remote['path_error'])}; remote_wait_s {num(remote['remote_wait_s'])}")
+    spawn = summary["spawn"]
+    lines.append(f"Spawns: {show(spawn['outcomes'])}; retried {spawn['retried']}; "
+                 f"first try to start, s: {num(spawn['since_first_s_started'])}")
+    samp = summary["sample"]
+    lines.append(f"Samples: {samp['n']}; CPU busy % {num(samp['cpu_busy_pct'])}; steal % {num(samp['steal_pct'])}; "
+                 f"agents PSI avg60 % {num(samp['psi_some_avg60_app'])}; "
+                 f"sessions working {num(samp['sessions_working'])}")
+    print("\n".join(lines))
+    return 0
+
+
 # ---------------------------------------------------------------- install
 
 INSTALLED = HOME / ".local/share/herdr-tools/resource-gate.py"
@@ -1825,6 +2292,13 @@ gate uninstall
 ```
 
 On Linux it also wrote `~/.config/systemd/user/gate.slice` and `gate-background.slice`, which give gated work a low CPU weight. `gate uninstall` leaves them; they do nothing when unused.
+
+It also wrote and enabled `gate-sample.timer` and `gate-sample.service` there, which add one `sample` line a minute to
+the metrics log, `~/.local/state/resource-gate/metrics-YYYY-MM.jsonl`. `gate uninstall` disables the timer and keeps
+the files. To stop only the sampling: `systemctl --user disable --now gate-sample.timer`.
+
+New agent sessions are refused at CPU pressure `some avg60` of 60% or more. To go back to the earlier rule, `avg10`
+at 40%, put `"spawn_pressure_window": "avg10", "spawn_pressure_pct": 40` in `~/.config/resource-gate/config.json`.
 
 In each Codex home it also recorded Codex's approval of the gate's hook in `config.toml`
 (`[hooks.state."<home>/hooks.json:pre_tool_use:<n>:0"]`). `gate uninstall` removes those records again.
@@ -1983,6 +2457,34 @@ def edit_codex_trust(home: Path, add: bool) -> bool:
     return write_config(config, text, original)
 
 
+SAMPLE_TIMER = "gate-sample.timer"
+
+
+def install_sample_timer() -> list[str]:
+    """gate-sample.timer runs `gate sample` every 60 s, at low priority, outside the agents' slice."""
+    if not LINUX or not shutil.which("systemctl"):
+        return []
+    units = {
+        "gate-sample.service": "[Unit]\nDescription=gate: one sample event in the metrics log\n\n[Service]\n"
+                               f"Type=oneshot\nSlice=gate-background.slice\nNice=10\n"
+                               f"ExecStart={shlex.quote(sys.executable)} {shlex.quote(str(INSTALLED))} sample\n",
+        SAMPLE_TIMER: "[Unit]\nDescription=gate: a metrics sample every 60 s\n\n[Timer]\nOnBootSec=60\n"
+                      "OnUnitActiveSec=60\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n",
+    }
+    SLICE_DIR.mkdir(parents=True, exist_ok=True)
+    written = []
+    for name, text in units.items():
+        path = SLICE_DIR / name
+        if not path.is_file() or path.read_text() != text:
+            path.write_text(text)
+            written.append(str(path))
+    if written:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "--user", "enable", "--now", SAMPLE_TIMER], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return written
+
+
 def install(args: argparse.Namespace) -> int:
     INSTALLED.parent.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve()
@@ -1998,12 +2500,13 @@ def install(args: argparse.Namespace) -> int:
     HOOK.chmod(0o755)
     UNDO.write_text(UNDO_TEXT)
     slices = install_slices()
+    timer = install_sample_timer()
     claude, codex = config_dirs()
     changed = [str(d / "settings.json") for d in claude if d.is_dir() and edit_hooks(d / "settings.json", True)]
     for d in (d for d in codex if d.is_dir()):
         changed += [str(d / "hooks.json")] if edit_hooks(d / "hooks.json", True) else []
         changed += [str(d / "config.toml")] if edit_codex_trust(d, True) else []
-    print(json.dumps({"installed": str(INSTALLED), "command": str(LINK), "changed": changed, "slices": slices, "undo": str(UNDO)}))
+    print(json.dumps({"installed": str(INSTALLED), "command": str(LINK), "changed": changed, "slices": slices, "timer": timer, "undo": str(UNDO)}))
     return 0
 
 
@@ -2013,6 +2516,9 @@ def uninstall(args: argparse.Namespace) -> int:
     changed += [str(d / "hooks.json") for d in codex if (d / "hooks.json").is_file() and edit_hooks(d / "hooks.json", False)]
     changed += [str(d / "config.toml") for d in codex if (d / "config.toml").is_file() and edit_codex_trust(d, False)]
     LINK.unlink(missing_ok=True)
+    if LINUX and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "disable", "--now", SAMPLE_TIMER], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(json.dumps({"removed_hooks_from": changed, "kept": [str(INSTALLED), str(UNDO)]}))
     return 0
 
@@ -2040,11 +2546,14 @@ def main() -> int:
     p.add_argument("name")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=job)
+    attempt_help = "the same ID on every retry of one spawn, so the metrics log counts attempts"
     p = sub.add_parser("check")
     p.add_argument("what", choices=["spawn"])
     p.add_argument("--on")
+    p.add_argument("--attempt-of", metavar="ID", help=attempt_help)
     p.set_defaults(func=check_spawn)
     p = sub.add_parser("launch-spawn", help="check local host resources and serialize a terminal launch")
+    p.add_argument("--attempt-of", metavar="ID", help=attempt_help)
     p.add_argument("--name", required=True)
     p.add_argument("--cwd", required=True)
     p.add_argument("--outlive-parent", action="store_true")
@@ -2057,6 +2566,11 @@ def main() -> int:
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=status)
+    p = sub.add_parser("metrics", help="aggregates of this host's metrics log")
+    p.add_argument("--since", default="7d", type=lambda text: (since_seconds(text), text)[1])
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=metrics)
+    sub.add_parser("sample").set_defaults(func=sample)  # one sample event; gate-sample.timer runs it every 60 s
     for name in ("off", "on"):
         p = sub.add_parser(name)
         p.add_argument("reason", nargs="*")
