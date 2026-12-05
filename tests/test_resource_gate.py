@@ -16,6 +16,10 @@ GATE = Path(__file__).resolve().parents[1] / "deploy/resource-gate.py"
 SPEC = importlib.util.spec_from_file_location("resource_gate", GATE)
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
+CLEANUP_SCRIPT = Path(__file__).resolve().parents[1] / "scripts/redact-gate-memory.py"
+CLEANUP_SPEC = importlib.util.spec_from_file_location("redact_gate_memory", CLEANUP_SCRIPT)
+cleanup = importlib.util.module_from_spec(CLEANUP_SPEC)
+CLEANUP_SPEC.loader.exec_module(cleanup)
 
 RELAXED = {"cpu_pressure_pct": 101, "load_per_cpu": 10_000, "min_mem_available_pct": 0, "max_disk_used_pct": 101}
 OVERLOADED = {**RELAXED, "cpu_pressure_pct": -1, "load_per_cpu": -1}
@@ -74,6 +78,402 @@ class ClassifyTest(unittest.TestCase):
         for command, expected in self.CASES.items():
             with self.subTest(command=command):
                 self.assertEqual(gate.classify(command), expected)
+
+
+class RedactTest(unittest.TestCase):
+    # Invented secrets only.
+    CASES = {
+        "FOO_SECRET=hunter2-invented npm test": "FOO_SECRET=[redacted] npm test",
+        "export gh_token='a b c' && make": "export gh_token=[redacted] && make",
+        'DB_PASSWORD="x\\"y" API_KEY=zz9 SESSION_COOKIE=c1 AUTH_HEADER=h1 MY_CREDENTIALS=c2 DB_PASSWD=p2 pytest':
+            "DB_PASSWORD=[redacted] API_KEY=[redacted] SESSION_COOKIE=[redacted] AUTH_HEADER=[redacted] "
+            "MY_CREDENTIALS=[redacted] DB_PASSWD=[redacted] pytest",
+        "cli --token abc --password=qq --api-key k1 --secret s1 --client-secret s2 --token --verbose":
+            "cli --token [redacted] --password=[redacted] --api-key [redacted] --secret [redacted] "
+            "--client-secret [redacted] --token --verbose",
+        "mysql -u root -pInventedPw db": "mysql -u root -p[redacted] db",
+        "mysqldump -h db -pInventedPw x > out.sql": "mysqldump -h db -p[redacted] x > out.sql",
+        "git clone https://bob:inv3nted@example.com/x/y.git": "git clone https://bob:[redacted]@example.com/x/y.git",
+        "curl -H 'Authorization: Bearer abc.def' 'https://x.example/?token=abc&q=1'":
+            "curl -H 'Authorization: Bearer [redacted]' 'https://x.example/?token=[redacted]&q=1'",
+        'curl -H "Authorization: Basic dXNlcjpw" -H "X-Api-Key: k123" u':
+            'curl -H "Authorization: Basic [redacted]" -H "X-Api-Key: [redacted]" u',
+        "echo Bearer tok123": "echo Bearer [redacted]",
+        "use ghp_" + "A" * 36 + " github_pat_" + "1" * 30 + " sk-ant-" + "b" * 24 + " xoxb-1234-" + "c" * 12
+        + " AKIA" + "D" * 16: "use [redacted] [redacted] [redacted] [redacted] [redacted]",
+        # (a) the whole shell word: $'...', quotes glued to more text
+        "MY_SECRET=$'a b inv3nted' make": "MY_SECRET=[redacted] make",
+        "MY_SECRET=ab'c d'inv3nted make": "MY_SECRET=[redacted] make",
+        "bash -c 'X_TOKEN=\"a b\" make'": "bash -c 'X_TOKEN=[redacted] make'",
+        'bash -c "X_TOKEN=\\"a b\\" make"': 'bash -c "X_TOKEN=[redacted] make"',
+        # (b) a quote left open, as in a command cut at 200 characters, runs to the end
+        'npm test && MY_SECRET="abc inv3nted': "npm test && MY_SECRET=[redacted]",
+        "cli --token 'abc inv3nted": "cli --token [redacted]",
+        # (c) curl -u, sshpass, openssl, one-dash flags, underscore flags, --auth
+        "curl -u bob:inv3nted https://h": "curl -u bob:[redacted] https://h",
+        "curl --user 'bob:in v3nted' h": "curl --user 'bob:[redacted]' h",
+        "sshpass -p inv3nted ssh h && sshpass -pinv3nted ssh h":
+            "sshpass -p [redacted] ssh h && sshpass -p[redacted] ssh h",
+        "openssl enc -pass pass:inv3nted -passin pass:x2": "openssl enc -pass [redacted] -passin [redacted]",
+        "tool -p inv3nted -password inv3nted --api_key k1 --api_key=k2 --auth a1":
+            "tool -p [redacted] -password [redacted] --api_key [redacted] --api_key=[redacted] --auth [redacted]",
+        # (d) JSON secret keys, quoted, bare, and escaped inside a double-quoted argument
+        """curl -d '{"password":"inv3nted","api_key": "k1","apikey":k2,"auth":true,"name":"x"}' h""":
+            """curl -d '{"password":"[redacted]","api_key": "[redacted]","apikey":[redacted],"auth":[redacted],"""
+            """"name":"x"}' h""",
+        'curl -d "{\\"secret\\": \\"inv3nted\\"}" h': 'curl -d "{\\"secret\\": \\"[redacted]\\"}" h',
+        # (e) a URL password holding @ or /, and a token as the whole userinfo
+        "curl https://bob:ab@inv3nted@h/ https://bob:a/inv3nted@h/":
+            "curl https://bob:[redacted]@h/ https://bob:[redacted]@h/",
+        "git clone https://Inv3ntedT0ken@github.com/x/y": "git clone https://[redacted]@github.com/x/y",
+        # (f) names without the secret words
+        "PGPASS=x1 SESSIONID=x2 DB_PASS=x3 curl 'https://h/x?sig=x4&X-Amz-Signature=x5' -b connect.sid=x6":
+            "PGPASS=[redacted] SESSIONID=[redacted] DB_PASS=[redacted] curl "
+            "'https://h/x?sig=[redacted]&X-Amz-Signature=[redacted]' -b connect.sid=[redacted]",
+        # key: a name ending in KEY, or holding API_KEY, ACCESS_KEY, PRIVATE_KEY or SECRET_KEY
+        "KEY=k1 SSH_KEY=k2 tls-key=k3 OPENAI_APIKEY=k4 AWS_ACCESS_KEY_ID=k5 PRIVATE_KEY_PEM=k6 SECRET_KEY_BASE=k7 x":
+            "KEY=[redacted] SSH_KEY=[redacted] tls-key=[redacted] OPENAI_APIKEY=[redacted] AWS_ACCESS_KEY_ID=[redacted] "
+            "PRIVATE_KEY_PEM=[redacted] SECRET_KEY_BASE=[redacted] x",
+        # (g) more token shapes, and tokens glued after letters or digits
+        "echo ASIA" + "G" * 16 + " glpat-" + "h" * 20 + " eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln X=abcghp_" + "B" * 36
+        + " foosk-" + "c" * 30: "echo [redacted] [redacted] [redacted] X=abc[redacted] foo[redacted]",
+    }
+    UNCHANGED = ["mysql -u root -p db", "cp -pr a b", "mkdir -p x", "npx jest src/keyboard.test.ts",
+                 "pytest -k test_auth", "gate run --remote auto --wait 'npm test'", "cd ~/desk-something-long-name",
+                 "git push origin HEAD:refs/heads/x", "python3 -m unittest tests.test_resource_gate", "",
+                 "ssh -p 2222 h", "docker run -p 8080:80 -u 1000:1000 img", "git clone https://git@example.com/x",
+                 "curl http://localhost:8080/@scope/pkg", "mysql -u root -p db", "bash -c 'mkdir -p out'",
+                 "git add -p", "pytest -p no:cacheprovider", "echo design=a assign=b passthrough=c",
+                 "KEYBOARD=us MONKEY=1 CACHE_KEY_PREFIX=v1 keymap=dvorak make --sort-keys=name"]
+
+    def test_secret_values_are_redacted_and_the_rest_kept(self):
+        for command, redacted in self.CASES.items():
+            with self.subTest(command=command):
+                self.assertEqual(cleanup.redact(command), redacted)
+                self.assertEqual(cleanup.redact(redacted), redacted)
+
+    def test_commands_without_secrets_are_unchanged(self):
+        for command in [*self.UNCHANGED, *ClassifyTest.CASES]:
+            with self.subTest(command=command):
+                self.assertEqual(cleanup.redact(command), command)
+
+    def test_the_round_two_shapes_that_are_cheap_to_catch(self):
+        cases = {
+            "MY_SECRET=$(echo a b inv3nted) make": "MY_SECRET=[redacted] make",
+            "MY_SECRET=x$(printf inv3nted)y make": "MY_SECRET=[redacted] make",
+            "MY_SECRET=`echo a inv3nted` make": "MY_SECRET=[redacted] make",
+            "redis-cli -u redis://:inv3nted@h:6379": "redis-cli -u redis://:[redacted]@h:6379",
+            "echo npm_" + "q" * 36 + " hf_" + "q" * 34 + " AIza" + "q" * 35 + " sk_live_" + "q" * 24
+            + " xapp-1-" + "q" * 20 + " pypi-AgEI" + "q" * 50: "echo " + " ".join(["[redacted]"] * 6),
+        }
+        for command, redacted in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(cleanup.redact(command), redacted)
+
+    def test_redaction_is_idempotent_and_bounded_in_time(self):
+        # The -u forms are the round-two fuzz finds: a quote opened in the user part used to swallow more next time.
+        for command in ["-u 'pass:{\"password\":$'MY_SECRET= uMY_SECRET=Authorization: ",
+                        ":-u '=Authorization: $'-pX }", *SummaryTest.HARNESS_LONG.values()]:
+            with self.subTest(command=command[:40]):
+                started = time.monotonic()
+                once = cleanup.redact(command)
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertLessEqual(len(once), cleanup.MAX_FIELD)
+                self.assertEqual(cleanup.redact(once), once)
+
+    def test_the_memory_cleanup_script_rewrites_only_lines_with_secrets(self):
+        script = CLEANUP_SCRIPT
+        lines = [{"cwd": "/w", "command": "FOO_SECRET=invented-one npm test", "peak_mb": 10},
+                 {"cwd": "/w", "command": "FOO_SECRET=invented-two npm test", "peak_mb": 12},
+                 {"cwd": "/w", "command": "npm test", "peak_mb": 11}]
+        text = "".join(json.dumps(line) + "\n" for line in lines) + "not json --token invented-three\n"
+        for backup in (False, True):
+            with self.subTest(backup=backup), tempfile.TemporaryDirectory() as directory:
+                memory = Path(directory) / "memory.jsonl"
+                memory.write_text(text)
+                memory.chmod(0o644)
+                done = subprocess.run([sys.executable, str(script), str(memory), *(["--backup"] if backup else [])],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "3\n", ""))
+                self.assertNotIn("invented", memory.read_text())
+                self.assertEqual(memory.stat().st_mode & 0o777, 0o600)
+                rows = memory.read_text().splitlines()
+                self.assertEqual(json.loads(rows[0]), {**lines[0], "command": "FOO_SECRET=[redacted] npm test"})
+                self.assertEqual(json.loads(rows[0])["command"], json.loads(rows[1])["command"])
+                self.assertEqual(rows[2:], [json.dumps(lines[2]), "not json --token [redacted]"])
+                kept = sorted(Path(directory).glob("memory.jsonl.bak-*"))
+                self.assertEqual(len(kept), int(backup))
+                for path in kept:
+                    self.assertEqual((path.read_text(), path.stat().st_mode & 0o777), (text, 0o600))
+                again = subprocess.run([sys.executable, str(script), str(memory)], capture_output=True, text=True)
+                self.assertEqual(again.stdout, "0\n")
+
+
+class SummaryTest(unittest.TestCase):
+    """A lease, a wait marker and `gate status` hold the command's summary, never its text."""
+    EXAMPLES = {
+        "npm test": "npm test",
+        "cd app && pnpm --filter web run typecheck": "pnpm run typecheck",
+        "CI=1 FOO_SECRET=invented sudo -u bob env -u X nice -n 5 timeout 60 python3 -m pytest -q": "python3 -m pytest",
+        "git push origin main": "git push",
+        "bash -lc 'MY_SECRET=invented make'": "bash -c make",
+        "bash -lc 'cd x && make check'": "bash -c make check",
+        "sh -c 'cat x'": "sh -c cat",
+        "cargo test -p invented": "cargo test -p",
+        "echo invented | docker login --password-stdin": "echo",
+        "make -j8 all": "make",
+        "make -j4 test": "make test",
+        "gh secret set FOO --body invented": "gh",
+        "MY_SECRET=$(echo invented) make test": "make test",
+        "A=1;MY_SECRET=invented;make": "make",
+        "/usr/local/bin/tsc -b": "tsc",
+        "npm run test:unit": "npm run",
+        # not installed here, or not a plain lowercase name: the program is "?"
+        "invented run": "?",
+        "AKIAINVENTED0EXAMPLE list": "?",
+        "/opt/invented/bin/tool run": "?",
+        # a wrapper option the gate does not know: its value could be taken for the program
+        "env -P invented ls": "?",
+        "flock lock -c 'curl -u u:invented'": "?",
+        "sudo --chdir invented ls": "ls",
+        "": "",
+    }
+    INSTALLED = {"npm", "pnpm", "python3", "git", "bash", "sh", "cat", "make", "cargo", "echo", "docker", "gh", "ls",
+                 "/usr/local/bin/tsc", "curl", "bw", "mysqladmin", "redis-cli", "openssl", "ssh", "xargs", "psql"}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name) / "resource-gate"
+        for patch in (unittest.mock.patch.object(gate, "STATE", self.state),
+                      unittest.mock.patch.object(gate.shutil, "which",
+                                                 lambda name: name if name in self.INSTALLED else None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fingerprint(self, command: str) -> str:
+        key = (self.state / "summary.key").read_bytes()
+        return "fp:" + __import__("hmac").new(key, command.encode(), "sha256").hexdigest()[:10]
+
+    S = "Zq9fakeVAL7x"  # the verifier's invented secrets, from its two round-two harnesses
+    L = "q" * 20
+    HARNESS_ONE = {
+        "env upper": f"MY_SECRET={S} make test",
+        "env lower": f"my_secret={S} make",
+        "env mixed": f"Api_Token={S} npm test",
+        "export": f"export DB_PASSWORD={S}; npm test",
+        "env VAR=": f"env GITHUB_TOKEN={S} pytest",
+        "PASS (no word)": f"PGPASS={S} psql",
+        "PGPASSWORD": f"PGPASSWORD={S} psql",
+        "APIKEY": f"OPENAI_APIKEY={S} x",
+        "PRIVATE_KEY": f"PRIVATE_KEY={S} x",
+        "DSN": f"DATABASE_URL=postgres://u:{S}@h/db x",
+        "SESSION": f"SESSIONID={S} curl",
+        "dq spaces": f'MY_SECRET="a b {S}" make',
+        "sq spaces": f"MY_SECRET='a b {S}' make",
+        "dq escaped quote": f'MY_SECRET="a\\" {S}" make',
+        "ansi-c": f"MY_SECRET=$'a b {S}' make",
+        "concat quote": f"MY_SECRET=ab'c d'{S} make",
+        "flag=": f"tool --api-key={S}",
+        "flag sp": f"tool --api-key {S}",
+        "flag token sp": f"gh --token {S}",
+        "flag password sq": f"tool --password 'a b {S}'",
+        "flag -p short": f"tool -p {S}",
+        "flag single-dash": f"tool -password {S}",
+        "flag --pass": f"openssl --pass {S}",
+        "openssl pass:": f"openssl enc -pass pass:{S}",
+        "flag --secret-key": f"aws --secret-key {S}",
+        "flag --secret_access_key=": f"x --secret_access_key={S}",
+        "flag underscore sp": f"x --api_key {S}",
+        "flag --auth": f"x --auth {S}",
+        "curl -u": f"curl -u user:{S} https://h",
+        "curl -H auth": f"curl -H 'Authorization: token {S}' https://h",
+        "curl -H bearer": f'curl -H "Authorization: Bearer {S}" https://h',
+        "curl -H x-api-key": f"curl -H 'X-Api-Key: {S}' https://h",
+        "url user:pass": f"git clone https://bob:{S}@github.com/x/y",
+        "url token only": f"git clone https://{S}@github.com/x/y",
+        "url x-access-token": f"git push https://x-access-token:{S}@github.com/x/y",
+        "url pass with @": f"curl https://bob:ab@{S}@h/",
+        "url pass with /": f"curl https://bob:a/{S}@h/",
+        "url query token": f"curl 'https://h/x?access_token={S}&a=1'",
+        "url query sig": f"curl 'https://h/x?sig={S}'",
+        "ghp in string": f"echo prefix_ghp_{'A'*36}_suffix",
+        "ghp mid": f"X=abcghp_{'B'*36}",
+        "sk- in word": f"echo foosk-{'c'*30}",
+        "sk-proj": f"echo sk-proj-{'d'*40}",
+        "sk-ant": f"echo sk-ant-api03-{'e'*40}",
+        "AKIA": f"echo AKIA{'F'*16}",
+        "ASIA": f"echo ASIA{'G'*16}",
+        "glpat": f"echo glpat-{'h'*20}",
+        "xoxb": f"echo xoxb-{'1'*10}-{'j'*10}",
+        "jwt": "echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.Zq9fakeVAL7xsig",
+        "heredoc": f"cat <<EOF > .env\nMY_SECRET={S}\nEOF\nmake",
+        "heredoc bare": f"psql <<EOF\nALTER USER x PASSWORD '{S}';\nEOF",
+        "bash -c sq": f"bash -c 'MY_SECRET={S} make test'",
+        "bash -c dq": f'bash -c "export API_TOKEN={S}; make"',
+        "bash -c flag": f"bash -c 'tool --token {S}'",
+        "json arg": f"""curl -d '{{"password":"{S}"}}' https://h""",
+        "json spaced": f"""curl -d '{{"api_key": "{S}"}}' https://h""",
+        "yaml colon": f"echo 'password: {S}'",
+        "mysql -p": f"mysql -uroot -p{S} db",
+        "sshpass": f"sshpass -p {S} ssh h",
+        "docker -e": f"docker run -e API_TOKEN={S} img",
+        "kv sep": f"helm --set db.password={S}",
+        "gh secret set": f"gh secret set FOO --body {S}",
+        "echo pipe": f"echo {S} | docker login --password-stdin",
+        "no-space semicolon": f"A=1;MY_SECRET={S};make",
+    }
+    HARNESS_TWO = {
+        # shell words
+        "$(...) spaces": f"MY_SECRET=$(echo a b {S}) make",
+        "$(...) nospace": f"MY_SECRET=$(printf {S}) make",
+        "backtick spaces": f"MY_SECRET=`echo a {S}` make",
+        "backslash-space": f"MY_SECRET=a\\ b\\ {S} make",
+        "nested dq in sq": f"bash -c 'MY_SECRET=\"a b {S}\" make'",
+        "nested sq in dq": f"bash -c \"MY_SECRET='a b {S}' make\"",
+        "escaped dq in dq": f"sh -c \"MY_SECRET=\\\"a b {S}\\\" make\"",
+        "ansi-c esc quote": f"MY_SECRET=$'a\\' b {S}' make",
+        "sq-close trick": f"bash -c 'MY_SECRET='\"'\"'a b {S}'\"'\"' make'",
+        "${VAR:-default}": f"MY_SECRET=${{X:-{S}}} make",
+        "brace ${..} space": f"MY_SECRET=\"${{X:-a b}} {S}\" make",
+        # narrowed key rule (should redact)
+        "PASSPHRASE env": f"GPG_PASSPHRASE={S} gpg",
+        "--passphrase flag": f"gpg --passphrase {S} -d f",
+        "KEY_ mid name": f"SIGNING_KEY_PEM={S} x",
+        "APP_KEY_BASE64": f"APP_KEY_BASE64={S} x",
+        "PASS_ mid": f"DB_PASS_PLAIN={S} x",
+        "camel dbPassword=": f"x dbPassword={S}",
+        "SSH_KEY tail": f"SSH_KEY={S} x",
+        # JSON
+        "json nested obj": f"""curl -d '{{"auth":{{"token":"{S}"}}}}' h""",
+        "json array": f"""curl -d '{{"credentials":["a","{S}"]}}' h""",
+        "json passphrase": f"""curl -d '{{"passphrase":"{S}"}}' h""",
+        "json esc in dq arg": f'curl -d "{{\\"password\\":\\"a\\\\\\"b {S}\\"}}" h',
+        "json sq inside": f"""curl -d '{{"password":"it'\\''s {S}"}}' h""",
+        "json unicode key": f"""curl -d '{{"pass\\u0077ord":"{S}"}}' h""",
+        "json clientSecret": f"""curl -d '{{"clientSecret":"{S}"}}' h""",
+        # URL userinfo
+        "redis empty user": f"redis-cli -u redis://:{S}@h:6379",
+        "url %40 in pass": f"curl https://bob:a%40{S}@h/",
+        "url lowercase token": f"git clone https://{S.lower()}@github.com/x/y",
+        "url user:pass:port": f"psql postgres://u:{S}@h:5432/db",
+        "url in json": f"""x '{{"url":"https://u:{S}@h"}}'""",
+        "url no scheme": f"git clone bob:{S}@github.com:x/y",
+        # token prefixes
+        "npm_": f"echo npm_{'q'*36}",
+        "hf_": f"echo hf_{'q'*34}",
+        "AIza": f"echo AIza{'q'*35}",
+        "sk_live_": f"echo sk_live_{'q'*24}",
+        "xapp-": f"echo xapp-1-{'q'*20}",
+        "pypi-": f"echo pypi-AgEI{'q'*50}",
+        "ghp_ word start": f"echo ghp_{'q'*36}",
+        "ghs_ in word": f"echo foo/ghs_{'q'*36}/bar",
+        "xoxp in word": f"echo abcxoxp-{'q'*20}",
+        "glpat glued": f"echo zglpat-{'q'*20}",
+        "Basic b64": f"curl -H 'Authorization: Basic {S}=' h",
+        "token: no space hdr": f"curl -H 'X-Auth-Token:{S}' h",
+        "-p long cmd name": f"sshpass -p{S} ssh h",
+        "--password=": f"x --password={S}",
+        "-P upper": f"x -P {S}",
+        # long
+        "long 10K prefix": "x "*5000 + f"MY_SECRET={S}",
+        "long value": f"MY_SECRET={S}" + "y"*10000,
+    }
+    HARNESS_LONG = {
+        "many NAME=": "X_TOKEN=a " * 1000, "many -p": "tool -p a " * 1100, "many --token": "--token a " * 1000,
+        "many sk-": "sk-" * 3400, "a-a- run": "a-" * 5000 + ":", "scheme run": "a+" * 5000 + "://x",
+        "url no @": "https://a:" + "b" * 10000, "dq unterminated": 'X="' + "\\a" * 5000, "json key run": '"' + "a." * 5000 + "token",
+        "quotes many": "'a' " * 2500 + "X_TOKEN=v", "nested $'": "$'" * 5000, "bearer run": "Bearer " * 1400,
+        "json many": '{"token":"a",' * 800, "url many": "https://u:p@h " * 800, "pass: many": "pass:a " * 1400,
+        "header many": "auth: x " * 1250, "-u many": "-u a:b " * 1400, "AKIA run": "AKIA" * 2500,
+    }
+
+    W = "hunterhorse"  # round three: a lowercase word that passed a shape check
+    HARNESS_THREE = {
+        "program=literal token": "ghp_INVENTED0123abcdXYZ --x",
+        "program=AKIA": "AKIAINVENTED0EXAMPLE list",
+        "abs path secret dir": "/opt/ghp_INVENTED0123abcd/bin/tool run",
+        "lowercase positional": f"bw unlock {W}",
+        "mysqladmin password": f"mysqladmin password {W}",
+        "redis auth": f"redis-cli auth {W}",
+        "openssl passwd": f"openssl passwd {W}",
+        "lowercase program": f"{W} run",
+        "xargs": f"xargs {W}",
+        "nohup": f"nohup {W} run",
+        "time": f"time {W}",
+        "stdbuf -oL": f"stdbuf -oL {W}",
+        "ssh host cmd": f"ssh prodhost {W}",
+        "sudo --chdir": f"sudo --chdir {W} ls",
+        "env -P": f"env -P {W} ls",
+        "flock -c": f"flock lock -c 'curl -u u:{W}'",
+        "git word": f"git {W}",
+        "bash -c word": f"bash -c '{W} run'",
+        "wrapped dir": f"/opt/{W}/bin/psql x",
+    }
+
+    # Runs of the harnesses' invented values; a 10-hex fingerprint holding one of these is a 1 in 10^10 chance.
+    MARKERS = [S, S.lower(), "Zq9", "INVENTED", W, *(char * 10 for char in "qABcdeFGhj")]
+
+    def test_the_summary_is_the_program_and_allowlisted_words_and_a_fingerprint(self):
+        for command, words in self.EXAMPLES.items():
+            with self.subTest(command=command):
+                summary = gate.command_summary(command)
+                self.assertEqual(summary, f"{words} {self.fingerprint(command)}".strip())
+
+    def test_runs_that_differ_only_in_a_secret_share_the_words_not_the_fingerprint(self):
+        one, two = (gate.command_summary(f"FOO_SECRET={value} npm test") for value in ("invented-1", "invented-2"))
+        self.assertEqual((one.split()[:2], two.split()[:2]), (["npm", "test"], ["npm", "test"]))
+        self.assertNotEqual(one, two)
+
+    def test_the_fingerprint_key_is_private_to_this_machine(self):
+        command = "MY_SECRET=invented npm test"
+        first = gate.command_summary(command)
+        key = self.state / "summary.key"
+        self.assertEqual((len(key.read_bytes()), key.stat().st_mode & 0o777), (32, 0o600))
+        self.assertEqual(gate.command_summary(command), first)
+        self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["summary.key"])
+        key.write_bytes(os.urandom(32))  # another machine's key: the same line has another fingerprint
+        self.assertNotEqual(gate.command_summary(command), first)
+        self.assertNotIn(__import__("hashlib").sha256(command.encode()).hexdigest()[:10], first)
+
+    def test_nested_substitutions_take_linear_time(self):
+        command = "X=" + "$(echo " * 20000 + ")" * 20000 + " npm test"
+        started = time.monotonic()
+        self.assertEqual(gate.command_summary(command).split()[:2], ["npm", "test"])
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_the_busiest_processes_show_their_summary_not_their_arguments(self):
+        ps = (f"  4242 99.0 sh -c GH_TOKEN=ghp_INVENTEDinvented0123; while :; do :; done\n"
+              f"  4343 75.0 /opt/{self.S}/bin/tool --token {self.S}\n")
+        with unittest.mock.patch.object(gate.subprocess, "check_output", return_value=ps):
+            lines = gate.busiest()
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"pid 4242 .* sh -c$")
+        self.assertRegex(lines[1], r"pid 4343 .* \?$")
+        for line in lines:
+            self.assertNotIn("INVENTED", line)
+            self.assertNotIn(self.S, line)
+
+    def test_no_invented_secret_from_the_harnesses_reaches_a_stored_record(self):
+        cases = {**self.HARNESS_ONE, **self.HARNESS_TWO, **self.HARNESS_LONG, **self.HARNESS_THREE}
+        self.assertEqual(len(cases), 64 + 48 + 18 + len(self.HARNESS_THREE))
+        with tempfile.TemporaryDirectory() as root:
+            for name, command in cases.items():
+                with self.subTest(case=name):
+                    stored = []
+                    for remote in (False, True):
+                        with unittest.mock.patch.dict(os.environ):
+                            os.environ.pop("GATE_REMOTE_COMMAND", None)
+                            if remote:  # the remote side's lease: the command arrives in the environment
+                                os.environ["GATE_REMOTE_COMMAND"] = command
+                            record = gate.lease_record("heavy", "n", "true" if remote else command, slot=1)
+                        self.assertEqual(record["command"], gate.command_summary(command))
+                        marker = Path(root) / "wait-1.json"
+                        gate.write_json(marker, {**record, "pool": "wait:heavy"})
+                        stored += [marker.read_text(), *gate.holder_lines([record], gate.DEFAULTS)]
+                    for text in stored:
+                        for secret in self.MARKERS:
+                            self.assertNotIn(secret, text)
 
 
 class WaitSettingsTest(unittest.TestCase):
@@ -162,6 +562,16 @@ class GateProcessTest(unittest.TestCase):
         hc.chmod(0o755)
         self.env["HOME"] = str(home)
         return ("launch-spawn", "--name", "child", "--cwd", str(home), "--", "claude")
+
+    def test_a_lease_records_the_commands_summary_not_its_text(self):
+        lease = 'cat "$XDG_STATE_HOME/resource-gate/heavy-1.json"'
+        command = f"FOO_SECRET=invented-one sh -c '{lease}'"
+        shown = self.gate("run", "--", command)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertNotIn("invented", shown.stdout)
+        with unittest.mock.patch.object(gate, "STATE", Path(self.env["XDG_STATE_HOME"]) / "resource-gate"):
+            self.assertEqual(json.loads(shown.stdout)["command"], gate.command_summary(command))
+        self.assertRegex(json.loads(shown.stdout)["command"], r"^sh -c cat fp:[0-9a-f]{10}$")
 
     def test_capacity_launch_ignores_heavy_slots_but_refuses_host_pressure(self):
         launch = self.capacity_launch()
