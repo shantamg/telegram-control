@@ -3706,3 +3706,53 @@ left, the timers unchanged. `RemoteRunTest` asserts the cgroup with a real
 user manager and a fake host whose gate scopes into `gate.slice`, as an
 installed one does; `SandboxTest` checks the rlimits and the cgroup inside a
 real bwrap.
+
+## Claude's auto-mode setup dialog: off in Herdr, reported as blocked (December 2026)
+
+Claude Code 2.1.337 opens "Teach auto mode about your environment?" in an idle
+`--permission-mode auto` session after a turn. It waits for a person, offers to
+scan shell history (on by default on its second screen), and leaves the status
+it reports to Herdr (OSC 7501) at `done`. `hc send` then types into the dialog
+and the message is lost (`started: false`). It blocked a worker on mmc-bot and
+three renewed leads on mmc-bot and lovely-bot.
+
+**The setting.** Read from the 2.1.337 bundle
+(`@anthropic-ai/claude-code/bin/claude.exe`), not from the docs, which do not
+mention this dialog. The dialog shows only when `zB()` is true, and `zB()` first
+requires `Ide()`:
+`CTt() && Ct().skillOverrides?.["auto-mode-setup"] !== "off"`, where `Ct()` is
+the merged settings from every source. Whether a session may show it at all is
+also computed from `zB()` when the session starts. So
+`{"skillOverrides": {"auto-mode-setup": "off"}}` in any settings source turns
+it off. It also turns off the `/auto-mode-setup` command. It does not change
+auto mode or any permission. The same code also skips the dialog when
+`autoMode.environment` has entries, and when `autoModeEnvSetup.dismissed` is set
+in `~/.claude.json`, which is what "Don't show again" writes. Checked: `claude
+-p --settings '<that json>' /auto-mode-setup` prints `Skill "auto-mode-setup"
+is disabled via skillOverrides`, so a `--settings` JSON reaches the same merged
+settings.
+
+**Where it is applied.** Every Herdr-launched Claude passes through this repo:
+`desk spawn`, `desk renew` and `herdr-spawn` start `hc` with the `claude`
+template, whose command `install` wraps as `herdr-account claude …`
+(`deploy/herdr-run.py`). `herdr-resume` starts `~/.local/bin/claude --resume`.
+Both now put `--settings '{"skillOverrides":{"auto-mode-setup":"off"}}'` right
+after the claude executable (`herdr_accounts.unattended_claude`). The owner's
+own `claude` in an ordinary terminal is unchanged. Machines pick this up when
+`herdr-run` self-updates after the merge. Sessions already running keep the
+dialog until they are restarted, unless the setting is also placed in a
+machine's settings.
+
+**Reporting it.** `herdr_screen.blocking_dialog` reads a screen: when the
+bottom of the screen is a modal box (a row of `▔` with no prompt box below it),
+it returns `setup dialog` for Claude Code's setup and onboarding titles and
+`dialog: <title>` for any other modal. `inspect_terminal` reads the screen
+(`hc read`) only when Herdr says `idle` or `done`. When a modal is open, the
+terminal's status becomes `blocked: setup dialog`. That status is not
+deliverable, so the Telegram inbox retries quietly instead of typing into the
+dialog. A peer's `inspect` relays the same status, and an older receiver also
+treats it as not deliverable. `hc` itself (herdr-core, from releases.herdr.dev)
+still reports `done`. `desk watch` lives in workflow-desks and needs the same
+check there. The test fixture `tests/fixtures/claude-auto-mode-setup-dialog.txt`
+is a screen captured read-only from a renewed lead (only the transcript above
+the dialog is replaced).

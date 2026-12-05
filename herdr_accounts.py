@@ -12,6 +12,23 @@ import ai_accounts
 # directory's binding has changed since.
 PINNED_HOME = "HERDR_AGENT_HOME"
 CODEX_ROLE_FLAGS = ("--herdr-review", "--herdr-writer")
+# Herdr sessions run unattended. Claude Code's "Teach auto mode about your
+# environment?" dialog (the bundled auto-mode-setup skill, 2.1.337) waits for a
+# person without telling Herdr, so hc send is lost in it, and it offers to scan
+# shell history. Its gate reads skillOverrides from the merged settings, which
+# --settings joins as one more source.
+CLAUDE_SETTINGS = '{"skillOverrides":{"auto-mode-setup":"off"}}'
+CLAUDE_EXECUTABLES = ("claude", "claude.exe")
+
+
+def unattended_claude(argv: list[str]) -> list[str]:
+    """argv with CLAUDE_SETTINGS right after the claude executable; unchanged when there is none."""
+    if CLAUDE_SETTINGS in argv:
+        return argv
+    for index, word in enumerate(argv):
+        if Path(word).name in CLAUDE_EXECUTABLES:
+            return [*argv[:index + 1], "--settings", CLAUDE_SETTINGS, *argv[index + 1:]]
+    return argv
 
 
 def bound_launch(provider: str, argv: list[str], environ: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:

@@ -21,6 +21,7 @@ import time
 import detached_worker
 import helper_paths
 import herdr_photos
+import herdr_screen
 import mac_bot
 import owner_alert
 import telegram_bridge as bridge
@@ -325,9 +326,21 @@ def inspect_terminal(address: str, *, from_agent: bool = False, same_user: bool 
     if not cwd or not Path(cwd).is_absolute():
         raise StoreError("The Herdr terminal's working directory is unavailable.")
     return Terminal(
-        address, f"{address}:{digest}", Path(cwd), status["state"], terminal_space(labels),
-        **desk_labels(row, labels),
+        address, f"{address}:{digest}", Path(cwd), screen_status(address, status["state"]),
+        terminal_space(labels), **desk_labels(row, labels),
     )
+
+
+def screen_status(address: str, state: str) -> str:
+    """The agent's own status, or "blocked: <what>" when a modal it did not report waits on screen.
+
+    Claude Code's auto-mode setup dialog leaves the status at done, and a
+    message typed into it is lost; see herdr_screen.
+    """
+    if state not in {"idle", "done"}:
+        return state
+    dialog = herdr_screen.blocking_dialog(str(hc("read", address).get("text") or ""))
+    return f"blocked: {dialog}" if dialog else state
 
 
 def relay_configuration() -> dict:
