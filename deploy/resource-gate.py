@@ -1108,7 +1108,7 @@ def remote_exec(base: Path) -> int:
             gate = HOME / ".local/bin/gate"
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
-                    "timeout", "-k", "10", str(spec["limit_s"]), *sandbox,
+                    sys.executable, str(base / "gate.py"), "remote-side", "limit", base.name, str(spec["limit_s"]), "--", *sandbox,
                     "/bin/sh", "-c", f"{SNAPSHOT}\nexec /bin/sh -c \"$2\"", "sh", str(work / "tree"), spec["command"]]
             env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
             env.pop(NESTED, None)
@@ -1144,6 +1144,24 @@ def remote_exec(base: Path) -> int:
         while not caller_gone(base):
             time.sleep(1)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def remote_limit(seconds: float, argv: list[str]) -> int:
+    """`timeout -k 10 SECONDS ARGV`, which macOS lacks: exit 124 when the time limit ends the command."""
+    child = subprocess.Popen(argv)
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda number, _frame: child.send_signal(number))
+    try:
+        code = child.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        return 124
+    return 128 - code if code < 0 else code
 
 
 def remote_start(base: Path, spec: dict) -> int:
@@ -1232,6 +1250,7 @@ def remote_side_main(args: argparse.Namespace) -> int:
         return 0
     return {"start": lambda: remote_start(base, json.loads(args.extra[0])),
             "exec": lambda: remote_exec(base),
+            "limit": lambda: remote_limit(float(args.extra[0]), args.extra[1:]),
             "poll": lambda: remote_poll(base, int(args.extra[0])),
             "stop": lambda: remote_stop(base)}[args.op]()
 
@@ -1464,7 +1483,7 @@ def main() -> int:
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("remote-side")  # internal: the other end of `gate run --remote`
-    p.add_argument("op", choices=["probe", "start", "exec", "poll", "stop", "clean"])
+    p.add_argument("op", choices=["probe", "start", "exec", "limit", "poll", "stop", "clean"])
     p.add_argument("run_id")
     p.add_argument("extra", nargs="*")
     p.set_defaults(func=remote_side_main)

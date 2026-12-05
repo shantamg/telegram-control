@@ -3592,6 +3592,8 @@ and runs CMD there, in that host's own gate:
   the caller polls (`remote-side poll <offset>`, 0.2–1 s) and prints the log as
   it grows. The exit code is the command's; 124 is the time limit (default 30
   minutes, `remote_time_limit_minutes`), 137 a runner that died without one.
+  The time limit is `remote-side limit`, this file's own `timeout -k 10`
+  (SIGTERM, SIGKILL 10 s later, exit 124), because macOS has no `timeout`.
 - **A caller that goes away:** every poll touches the run dir's `heartbeat`.
   The runner checks it every 2 s; when no poll came for 60 s (a caller killed
   with SIGKILL, a lost machine), it logs that, sends SIGTERM down the chain
