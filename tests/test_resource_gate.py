@@ -642,7 +642,7 @@ class RemoteRunTest(unittest.TestCase):
         self.assertFalse(state.exists())
         self.assertEqual(self.leftovers("bot-a"), [])
 
-    @unittest.skipUnless(gate.LINUX, "Linux launches every remote run in a systemd unit")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux launches every remote run in a systemd unit")
     def test_a_linux_host_whose_systemd_run_fails_refuses_the_run(self):
         fake = self.root / "fake-bin"
         fake.mkdir()
