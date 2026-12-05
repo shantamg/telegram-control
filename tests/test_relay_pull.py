@@ -354,7 +354,10 @@ class HubPollTests(PullRelayCase):
 
     def test_watch_peer_backs_off_from_an_older_peer(self):
         stop = threading.Event()
-        with patch.object(relay_poll, "log") as log:
+        # The old peer never says ready: wait 2 s for it, as the test above does, not the 20 s default.
+        session = relay_poll.watch_session
+        quick = lambda *args, **kwargs: session(*args, ready_timeout=2, **kwargs)
+        with patch.object(relay_poll, "log") as log, patch.object(relay_poll, "watch_session", quick):
             relay_poll.watch_peer(
                 "mmc-bot", "tc-mmc", stop=stop, connect=lambda alias: self.peer_process(old=True),
                 old_peer_backoff=0.01, sessions=1,

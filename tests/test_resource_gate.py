@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -18,6 +19,8 @@ SPEC.loader.exec_module(gate)
 
 RELAXED = {"cpu_pressure_pct": 101, "load_per_cpu": 10_000, "min_mem_available_pct": 0, "max_disk_used_pct": 101}
 OVERLOADED = {**RELAXED, "cpu_pressure_pct": -1, "load_per_cpu": -1}
+# A waiter looks again every 0.2 s here, not every 5 s, and loses its place after 3 s without looking.
+FAST_WAITS = {"wait_poll_s": 0.2, "stale_wait_s": 3}
 
 
 class ClassifyTest(unittest.TestCase):
@@ -73,6 +76,31 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(gate.classify(command), expected)
 
 
+class WaitSettingsTest(unittest.TestCase):
+    """wait_poll_s and stale_wait_s: positive numbers, the poll below the stale limit; else the defaults."""
+
+    def settings_from(self, values):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "config.json").write_text(json.dumps(values))
+            with unittest.mock.patch.object(gate, "CONFIG", Path(root)), \
+                    unittest.mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+                cfg = gate.settings()
+        return (cfg["wait_poll_s"], cfg["stale_wait_s"]), err.getvalue()
+
+    def test_good_values_are_kept_quietly(self):
+        self.assertEqual(self.settings_from({"wait_poll_s": 0.2, "stale_wait_s": 3}), ((0.2, 3), ""))
+
+    def test_bad_values_fall_back_to_the_defaults_with_a_warning(self):
+        defaults = (gate.DEFAULTS["wait_poll_s"], gate.DEFAULTS["stale_wait_s"])
+        for values in ({"wait_poll_s": 0}, {"stale_wait_s": -1}, {"wait_poll_s": "5"}, {"wait_poll_s": True},
+                       {"wait_poll_s": 60, "stale_wait_s": 30}, {"wait_poll_s": 10, "stale_wait_s": 10},
+                       {"stale_wait_s": float("nan")}, {"wait_poll_s": None}):
+            with self.subTest(values=values):
+                got, warning = self.settings_from(values)
+                self.assertEqual(got, defaults)
+                self.assertIn("gate: wait_poll_s", warning)
+
+
 class PrefilterTest(unittest.TestCase):
     def test_prefilter_lets_every_gated_command_reach_python(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -104,7 +132,7 @@ class GateProcessTest(unittest.TestCase):
         self.directory.cleanup()
 
     def limits(self, values, **extra):
-        (self.config / "config.json").write_text(json.dumps({**values, **extra}))
+        (self.config / "config.json").write_text(json.dumps({**FAST_WAITS, **values, **extra}))
 
     def gate(self, *args, stdin=None):
         return subprocess.run([sys.executable, str(GATE), *args], env=self.env, input=stdin,
@@ -166,6 +194,20 @@ class GateProcessTest(unittest.TestCase):
                                  "sh", "-c", f"echo {name} >> {log}"],
                                 env=env or self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
 
+    def read_until(self, process, text):
+        """The waiter's stderr up to and including the line that has `text`; the waiter is killed after 60 s."""
+        guard = threading.Timer(60, process.kill)
+        guard.start()
+        seen = ""
+        try:
+            while text not in seen:
+                line = process.stderr.readline()
+                self.assertTrue(line, f"{text!r} never came; stderr: {seen}")
+                seen += line
+        finally:
+            guard.cancel()
+        return seen
+
     def await_status(self, text):
         deadline = time.time() + 10
         while text not in self.gate("status").stdout:
@@ -189,6 +231,8 @@ class GateProcessTest(unittest.TestCase):
             holder.wait()
 
     def test_plain_run_is_refused_while_others_wait(self):
+        # The waiter must still be queued after the holder ends: it does not look again during this test.
+        self.limits(RELAXED, heavy_slots=1, wait_poll_s=60, stale_wait_s=120)
         holder = self.hold_slot()
         log = Path(self.directory.name) / "order"
         waiter = self.waiter("first", log)
@@ -206,12 +250,19 @@ class GateProcessTest(unittest.TestCase):
 
     def test_oldest_waiter_takes_the_freed_slot(self):
         log = Path(self.directory.name) / "order"
-        holder = self.hold_slot("7")
+        holder = self.hold_slot()
         older = self.waiter("older", log)
-        time.sleep(3)
+        self.await_status("older")
         newer = self.waiter("newer", log)
+        self.await_status("newer")
+        # Hold both waiters still while the slot frees, so they are still queued when the plain run asks.
+        for process in (older, newer):
+            os.kill(process.pid, signal.SIGSTOP)
+        holder.terminate()
         holder.wait()
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
+        for process in (older, newer):
+            os.kill(process.pid, signal.SIGCONT)
         for process in (older, newer):
             process.communicate(timeout=60)
             self.assertEqual(process.returncode, 0)
@@ -226,7 +277,7 @@ class GateProcessTest(unittest.TestCase):
         newer = self.waiter("newer", log)
         try:
             holder.wait()
-            newer.communicate(timeout=gate.STALE_WAIT_S + 30)
+            newer.communicate(timeout=FAST_WAITS["stale_wait_s"] + 30)
             self.assertEqual((newer.returncode, log.read_text().split()), (0, ["newer"]))
         finally:
             os.kill(stopped.pid, signal.SIGCONT)
@@ -240,18 +291,20 @@ class GateProcessTest(unittest.TestCase):
         installed.write_text(GATE.read_text())
         env = {**self.env, "HOME": str(home)}
         log = Path(self.directory.name) / "order"
-        holder = subprocess.Popen([sys.executable, str(installed), "run", "--name", "holder", "--", "sleep", "11"],
+        holder = subprocess.Popen([sys.executable, str(installed), "run", "--name", "holder", "--", "sleep", "60"],
                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.await_status("holder")
         older = self.waiter("older", log, env, installed)
-        time.sleep(2)
+        self.await_status("older")
         newer = self.waiter("newer", log, env, installed)
-        time.sleep(4)
+        self.await_status("newer")
         installed.write_text(GATE.read_text() + "\n# updated\n")
+        seen = {process: self.read_until(process, "updated while waiting") for process in (older, newer)}
+        holder.terminate()  # only now: each waiter has moved to the new version
         for process in (older, newer):
             _, err = process.communicate(timeout=60)
-            self.assertEqual(process.returncode, 0, err)
-            self.assertIn("updated while waiting", err)
+            self.assertEqual(process.returncode, 0, seen[process] + err)
+            self.assertIn("updated while waiting", seen[process] + err)
         holder.wait()
         self.assertEqual(log.read_text().split(), ["older", "newer"])
 
@@ -290,14 +343,17 @@ class GateProcessTest(unittest.TestCase):
         installed.parent.mkdir(parents=True)
         installed.write_text(GATE.read_text())
         env = {**self.env, "HOME": str(home)}
-        holder = subprocess.Popen([sys.executable, str(installed), "run", "--name", "holder", "--", "sleep", "8"],
+        holder = subprocess.Popen([sys.executable, str(installed), "run", "--name", "holder", "--", "sleep", "60"],
                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(1)
+        self.await_status("holder")
         waiter = subprocess.Popen([sys.executable, str(installed), "run", "--wait", "--", "echo", "ran"],
                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        time.sleep(2)
+        self.await_status("wait:heavy")
         installed.write_text(GATE.read_text() + "\n# updated\n")
+        seen = self.read_until(waiter, "updated while waiting")
+        holder.terminate()  # only now: the waiter has moved to the new version
         out, err = waiter.communicate(timeout=60)
+        err = seen + err
         holder.wait()
         self.assertEqual((waiter.returncode, out.strip()), (0, "ran"), err)
         self.assertIn("updated while waiting", err)
