@@ -57,6 +57,32 @@ class HerdrSpawnTest(unittest.TestCase):
             self.assertIn("hc not found in", result.stderr)
             self.assertFalse((folder / "herdr-show.json").exists())
 
+    def test_strict_launch_fails_closed_and_uses_gate_to_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            hc = folder / "home/.local/bin/hc"
+            hc.parent.mkdir(parents=True)
+            hc.write_text(self.STUB)
+            hc.chmod(0o755)
+            result = self.run_spawn(folder, "", "--require-capacity")
+            self.assertEqual(result.returncode, 127)
+            self.assertIn("capacity check unavailable", result.stderr)
+            self.assertFalse((folder / "hc.json").exists())
+
+            gate = hc.with_name("gate")
+            gate.write_text("#!/bin/sh\n[ \"$1\" = launch-spawn ] || exit 2\nexit 75\n")
+            gate.chmod(0o755)
+            result = self.run_spawn(folder, "", "--require-capacity")
+            self.assertEqual(result.returncode, 75)
+            self.assertFalse((folder / "hc.json").exists())
+
+            gate.write_text("#!/bin/sh\n[ \"$1\" = launch-spawn ] && [ \"$2\" = --name ] && "
+                            "[ \"$6\" = -- ] && [ \"$7\" = codex ] && [ \"$8\" = 'Do work' ] || exit 2\n"
+                            'exec "$HOME/.local/bin/hc" run\n')
+            result = self.run_spawn(folder, "", "--require-capacity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["terminal"], "t1p")
+
     def test_child_and_grandchild_report_to_immediate_parent(self):
         for parent in ("t1n", "t1p"):
             with self.subTest(parent=parent):

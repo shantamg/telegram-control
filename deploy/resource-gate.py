@@ -794,6 +794,42 @@ def check_spawn(args: argparse.Namespace) -> int:
     return 0
 
 
+def launch_spawn(args: argparse.Namespace) -> int:
+    """Serialize local capacity checks through the end of terminal startup."""
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", args.name) or args.name.startswith("-"):
+        sys.exit("gate launch-spawn: give a terminal name with letters, numbers, hyphens or underscores")
+    if not Path(args.cwd).is_absolute():
+        sys.exit("gate launch-spawn: give an absolute working directory")
+    if args.task.startswith("-"):
+        sys.exit("gate launch-spawn: the task must not begin with an option")
+    argv = [hc_command(), "run", "--bg", "--json", "--name", args.name, "--cwd", args.cwd,
+            "--label", f"spawned-by={os.environ.get('HC_TERMINAL_ID') or 'cli'}",
+            "--outlive-parent" if args.outlive_parent else "--no-parent", args.agent, args.task]
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "spawn.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"gate: another terminal is starting on {HOST}; retry after it starts.", file=sys.stderr)
+            return REFUSED
+        if OFF.exists():
+            print(f"gate: resource admission is off on {HOST}; restore it before starting a worker.",
+                  file=sys.stderr)
+            return REFUSED
+        cfg = settings()
+        reasons = overloads(snapshot(), cfg, "spawn")
+        if reasons:
+            print(refusal("spawn", reasons, "", cfg), file=sys.stderr)
+            return REFUSED
+        try:
+            code = subprocess.run(argv, timeout=150).returncode
+        except subprocess.TimeoutExpired:
+            print(f"gate: launch timed out on {HOST}; check Herdr for the terminal before retrying.",
+                  file=sys.stderr)
+            return 124
+        return 128 - code if code < 0 else code
+
+
 def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
@@ -1601,6 +1637,13 @@ def main() -> int:
     p.add_argument("what", choices=["spawn"])
     p.add_argument("--on")
     p.set_defaults(func=check_spawn)
+    p = sub.add_parser("launch-spawn", help="check local host resources and serialize a terminal launch")
+    p.add_argument("--name", required=True)
+    p.add_argument("--cwd", required=True)
+    p.add_argument("--outlive-parent", action="store_true")
+    p.add_argument("agent", choices=["claude", "codex"])
+    p.add_argument("task")
+    p.set_defaults(func=launch_spawn)
     p = sub.add_parser("wait")
     p.add_argument("what", choices=["spawn"])
     p.set_defaults(func=wait_spawn)

@@ -3768,3 +3768,18 @@ Codex terminal's screen, its transcript cut and the `▔` row restored;
 `ScreenStatusTest` checks that it is never read, that a failed read (StoreError
 or HerdrBusy) leaves `done`, and that a Claude setup dialog still reads
 `blocked: setup dialog`.
+
+### Host-capacity worker starts
+
+A desk can opt in to `workers: capacity` after upgrading both `desk` and
+`herdr-spawn`. That worker launcher requires `gate launch-spawn` on the
+destination host. Gate holds a host-local startup lock while it checks CPU,
+memory and disk and while Herdr starts the terminal. A busy or disabled gate,
+another in-flight start, or a failed check stops the launch. The lock is
+released after launch and uses neither a heavy slot nor a session-count limit.
+Legacy launches retain their existing behavior.
+
+This does not change isolation or stop behavior for jobs. A remote heavy run
+still has a destination-host heavy slot, time and process limits, and the
+systemd memory cap where supported. The remote runner streams an end reason
+back to the invoking tool without ending the Herdr session.

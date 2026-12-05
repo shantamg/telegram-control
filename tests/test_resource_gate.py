@@ -152,6 +152,63 @@ class GateProcessTest(unittest.TestCase):
             time.sleep(0.1)
         return holder
 
+    def capacity_launch(self):
+        # No arbitrary executable can be passed to launch-spawn. Stand in for the
+        # installed Herdr client, which announces that a launch is in flight.
+        home = Path(self.directory.name) / "home"
+        hc = home / ".local/bin/hc"
+        hc.parent.mkdir(parents=True)
+        hc.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\ncase "$*" in *hold-start*) read -r x;; esac\n')
+        hc.chmod(0o755)
+        self.env["HOME"] = str(home)
+        return ("launch-spawn", "--name", "child", "--cwd", str(home), "--", "claude")
+
+    def test_capacity_launch_ignores_heavy_slots_but_refuses_host_pressure(self):
+        launch = self.capacity_launch()
+        holder = self.hold_slot()
+        try:
+            allowed = self.gate(*launch, "Do work")
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertEqual(allowed.stdout.splitlines(),
+                             ["run", "--bg", "--json", "--name", "child", "--cwd", self.env["HOME"],
+                              "--label", "spawned-by=t9z", "--no-parent", "claude", "Do work"])
+            for limits, reason in (({"min_mem_available_pct": 101}, "memory"),
+                                   ({"max_disk_used_pct": -1}, "disk"), (OVERLOADED, "spawn")):
+                self.limits({**RELAXED, **limits})
+                refused = self.gate(*launch, "Do work")
+                self.assertEqual((refused.returncode, refused.stdout), (gate.REFUSED, ""))
+                self.assertIn(reason, refused.stderr)
+            self.assertIn("holder", self.gate("status").stdout)
+        finally:
+            holder.terminate()
+            holder.communicate(timeout=10)
+
+    def test_capacity_launch_refuses_concurrent_launch_then_releases_lock(self):
+        launch = self.capacity_launch()
+        with subprocess.Popen([sys.executable, str(GATE), *launch, "hold-start"], env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as starting:
+            try:
+                self.assertEqual(starting.stdout.readline(), "run\n")
+                refused = self.gate(*launch, "Do other work")
+                self.assertEqual((refused.returncode, refused.stdout), (gate.REFUSED, ""))
+                self.assertIn("another terminal is starting", refused.stderr)
+            finally:
+                starting.stdin.close()
+                starting.wait(timeout=10)
+        allowed = self.gate(*launch, "Retry")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_capacity_launch_rejects_other_commands_and_fails_when_off(self):
+        launch = self.capacity_launch()
+        for invalid in ((*launch[:-1], "sh", "Run this"), (*launch, "--on=mmc-bot")):
+            refused = self.gate(*invalid)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, "")
+        self.assertEqual(self.gate("off", "test").returncode, 0)
+        refused = self.gate(*launch, "Do work")
+        self.assertEqual((refused.returncode, refused.stdout), (gate.REFUSED, ""))
+        self.assertIn("resource admission is off", refused.stderr)
+
     def test_light_commands_pass_silently(self):
         self.limits(OVERLOADED)
         for command in ("git status", "cat x | grep y", "sed -i s/a/b/ f"):

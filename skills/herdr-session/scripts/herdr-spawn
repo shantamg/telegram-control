@@ -4,9 +4,9 @@
 # Telegram topic. Prints the terminal address.
 #
 # herdr-spawn --name NAME [--agent codex|claude] [--cwd DIR] [--on MACHINE]
-#             [--telegram "Topic name"] [--no-report] [--space NAME] [--tab NAME] -- "task text"
+#             [--telegram "Topic name"] [--no-report] [--require-capacity] [--space NAME] [--tab NAME] -- "task text"
 set -eu
-agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab=""
+agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab="" require_capacity=0
 parent=${HC_TERMINAL_ID:-}
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -16,6 +16,7 @@ while [ $# -gt 0 ]; do
     --on) on=$2; shift 2;;
     --telegram) topic=$2; shift 2;;
     --no-report) report=0; shift;;
+    --require-capacity) require_capacity=1; shift;;
     --space) space=$2; shift 2;;
     --tab) tab=$2; shift 2;;
     --) shift; break;;
@@ -49,13 +50,24 @@ if [ -n "$on" ]; then
         set -- "$@" --label "spawned-by-created-ms=$created"
     fi
 fi
-if [ -x "$HOME/.local/bin/gate" ]; then
-  # Only a refusal (75) stops the spawn; a broken gate must not.
-  gate_rc=0
-  "$HOME/.local/bin/gate" check spawn ${on:+--on "$on"} >&2 || gate_rc=$?
-  [ "$gate_rc" -ne 75 ] || exit 75
+gate="$HOME/.local/bin/gate"
+if [ "$require_capacity" = 1 ]; then
+  [ -z "$on" ] || { echo "herdr-spawn: capacity-checked launches must start on the destination host" >&2; exit 2; }
+  [ -x "$gate" ] || { echo "herdr-spawn: capacity check unavailable; install the resource gate and retry" >&2; exit 127; }
+  launch_parent=
+  if [ "$report" = 1 ] && [ -n "$parent" ]; then
+    launch_parent=--outlive-parent
+  fi
+  out=$("$gate" launch-spawn --name "$name" --cwd "$cwd" ${launch_parent:+"$launch_parent"} -- "$agent" "$task")
+else
+  if [ -x "$gate" ]; then
+    # Only a refusal (75) stops the legacy spawn; a broken gate must not.
+    gate_rc=0
+    "$gate" check spawn ${on:+--on "$on"} >&2 || gate_rc=$?
+    [ "$gate_rc" -ne 75 ] || exit 75
+  fi
+  out=$("$hc" "$@" "$agent" "$task")
 fi
-out=$("$hc" "$@" "$agent" "$task")
 addr=$(printf '%s' "$out" | /usr/bin/python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["address"])')
 sent=$(printf '%s' "$out" | /usr/bin/python3 -c 'import json,sys;d=json.load(sys.stdin);print(str(d.get("first_message",{}).get("sent")).lower())')
 show="$(dirname "$0")/herdr-show"
