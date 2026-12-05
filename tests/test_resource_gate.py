@@ -76,6 +76,85 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(gate.classify(command), expected)
 
 
+class RedactTest(unittest.TestCase):
+    # Invented secrets only.
+    CASES = {
+        "FOO_SECRET=hunter2-invented npm test": "FOO_SECRET=[redacted] npm test",
+        "export gh_token='a b c' && make": "export gh_token=[redacted] && make",
+        'DB_PASSWORD="x\\"y" API_KEY=zz9 SESSION_COOKIE=c1 AUTH_HEADER=h1 MY_CREDENTIALS=c2 DB_PASSWD=p2 pytest':
+            "DB_PASSWORD=[redacted] API_KEY=[redacted] SESSION_COOKIE=[redacted] AUTH_HEADER=[redacted] "
+            "MY_CREDENTIALS=[redacted] DB_PASSWD=[redacted] pytest",
+        "cli --token abc --password=qq --api-key k1 --secret s1 --client-secret s2 --token --verbose":
+            "cli --token [redacted] --password=[redacted] --api-key [redacted] --secret [redacted] "
+            "--client-secret [redacted] --token --verbose",
+        "mysql -u root -pInventedPw db": "mysql -u root -p[redacted] db",
+        "mysqldump -h db -pInventedPw x > out.sql": "mysqldump -h db -p[redacted] x > out.sql",
+        "git clone https://bob:inv3nted@example.com/x/y.git": "git clone https://bob:[redacted]@example.com/x/y.git",
+        "curl -H 'Authorization: Bearer abc.def' 'https://x.example/?token=abc&q=1'":
+            "curl -H 'Authorization: Bearer [redacted]' 'https://x.example/?token=[redacted]&q=1'",
+        'curl -H "Authorization: Basic dXNlcjpw" -H "X-Api-Key: k123" u':
+            'curl -H "Authorization: Basic [redacted]" -H "X-Api-Key: [redacted]" u',
+        "echo Bearer tok123": "echo Bearer [redacted]",
+        "use ghp_" + "A" * 36 + " github_pat_" + "1" * 30 + " sk-ant-" + "b" * 24 + " xoxb-1234-" + "c" * 12
+        + " AKIA" + "D" * 16: "use [redacted] [redacted] [redacted] [redacted] [redacted]",
+    }
+    UNCHANGED = ["mysql -u root -p db", "cp -pr a b", "mkdir -p x", "npx jest src/keyboard.test.ts",
+                 "pytest -k test_auth", "gate run --remote auto --wait 'npm test'", "cd ~/desk-something-long-name",
+                 "git push origin HEAD:refs/heads/x", "python3 -m unittest tests.test_resource_gate", ""]
+
+    def test_secret_values_are_redacted_and_the_rest_kept(self):
+        for command, redacted in self.CASES.items():
+            with self.subTest(command=command):
+                self.assertEqual(gate.redact(command), redacted)
+                self.assertEqual(gate.redact(redacted), redacted)
+
+    def test_commands_without_secrets_are_unchanged(self):
+        for command in [*self.UNCHANGED, *ClassifyTest.CASES]:
+            with self.subTest(command=command):
+                self.assertEqual(gate.redact(command), command)
+
+    def test_runs_that_differ_only_in_a_secret_record_the_same_command(self):
+        for template in ("FOO_SECRET={} npm test", "cli --token {} build", "mysql -p{} db",
+                         "git fetch https://u:{}@example.com/r", "curl -H 'Authorization: Bearer {}' x"):
+            with self.subTest(template=template):
+                one, two = (gate.lease_record("heavy", "n", template.format(value))
+                            for value in ("invented-one", "invented-two"))
+                self.assertEqual(one["command"], two["command"])
+                self.assertNotIn("invented", one["command"])
+
+    def test_a_secret_past_the_cut_is_redacted_before_the_command_is_cut(self):
+        command = "x" * 190 + " ghp_" + "Z" * 36
+        self.assertNotIn("ghp_", gate.lease_record("heavy", "n", command)["command"])
+        self.assertEqual(len(gate.lease_record("heavy", "n", command)["command"]), 200)
+
+    def test_the_memory_cleanup_script_rewrites_only_lines_with_secrets(self):
+        script = Path(__file__).resolve().parents[1] / "scripts/redact-gate-memory.py"
+        lines = [{"cwd": "/w", "command": "FOO_SECRET=invented-one npm test", "peak_mb": 10},
+                 {"cwd": "/w", "command": "FOO_SECRET=invented-two npm test", "peak_mb": 12},
+                 {"cwd": "/w", "command": "npm test", "peak_mb": 11}]
+        text = "".join(json.dumps(line) + "\n" for line in lines) + "not json --token invented-three\n"
+        for backup in (False, True):
+            with self.subTest(backup=backup), tempfile.TemporaryDirectory() as directory:
+                memory = Path(directory) / "memory.jsonl"
+                memory.write_text(text)
+                memory.chmod(0o644)
+                done = subprocess.run([sys.executable, str(script), str(memory), *(["--backup"] if backup else [])],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "3\n", ""))
+                self.assertNotIn("invented", memory.read_text())
+                self.assertEqual(memory.stat().st_mode & 0o777, 0o600)
+                rows = memory.read_text().splitlines()
+                self.assertEqual(json.loads(rows[0]), {**lines[0], "command": "FOO_SECRET=[redacted] npm test"})
+                self.assertEqual(json.loads(rows[0])["command"], json.loads(rows[1])["command"])
+                self.assertEqual(rows[2:], [json.dumps(lines[2]), "not json --token [redacted]"])
+                kept = sorted(Path(directory).glob("memory.jsonl.bak-*"))
+                self.assertEqual(len(kept), int(backup))
+                for path in kept:
+                    self.assertEqual((path.read_text(), path.stat().st_mode & 0o777), (text, 0o600))
+                again = subprocess.run([sys.executable, str(script), str(memory)], capture_output=True, text=True)
+                self.assertEqual(again.stdout, "0\n")
+
+
 class WaitSettingsTest(unittest.TestCase):
     """wait_poll_s and stale_wait_s: positive numbers, the poll below the stale limit; else the defaults."""
 
@@ -162,6 +241,17 @@ class GateProcessTest(unittest.TestCase):
         hc.chmod(0o755)
         self.env["HOME"] = str(home)
         return ("launch-spawn", "--name", "child", "--cwd", str(home), "--", "claude")
+
+    def test_a_lease_records_the_command_with_its_secrets_redacted(self):
+        commands = []
+        for value in ("invented-one", "invented-two"):
+            lease = 'cat "$XDG_STATE_HOME/resource-gate/heavy-1.json"'
+            shown = self.gate("run", "--", f"FOO_SECRET={value} sh -c '{lease}'")
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            self.assertNotIn("invented", shown.stdout)
+            commands.append(json.loads(shown.stdout)["command"])
+        self.assertEqual(commands[0], commands[1])
+        self.assertTrue(commands[0].startswith("FOO_SECRET=[redacted] sh -c "), commands[0])
 
     def test_capacity_launch_ignores_heavy_slots_but_refuses_host_pressure(self):
         launch = self.capacity_launch()

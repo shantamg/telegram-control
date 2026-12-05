@@ -2616,6 +2616,27 @@ has not polled for 30 s (`stale_wait_s`, a suspended or hung one) loses its
 place in the queue. Both must be positive numbers with the poll below the stale
 limit; otherwise the gate warns on stderr and uses 5 and 30.
 
+The command a lease or wait marker records, and so every `gate status` and
+refusal that shows it, passes through `redact` first: values of assignments
+whose name holds secret, token, password, passwd, key, auth, credential or
+cookie (`FOO_SECRET=…`, `--api-key=…`, `?token=…`, `X-Api-Key: …`); the value
+after `--token`, `--password`, `--secret`, `--api-key` and other secret-named
+flags; mysql's `-p<password>`; a URL's password (`https://user:…@host`);
+`Bearer …`; and the token shapes `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
+`github_pat_`, `sk-`, `xox[abpr]-` and `AKIA…`. Each becomes `[redacted]` and
+the rest of the line stays, so runs that differ only in a secret record the
+same command. It redacts before the 200-character cut, so a cut never leaves
+part of a token, and it is idempotent. `gate job` names its systemd unit
+`gate job <name>`, because systemd-run's default description, the full command
+line, goes to the journal. A remote run's `spec.json` must hold the real
+command to run it; it is written mode 0600 (the remote side runs under umask
+077) and removed with the run directory. `scripts/redact-gate-memory.py <file>`
+applies the same redaction once to a `memory.jsonl` written by an earlier gate:
+in place, atomically, mode 0600, printing only how many lines changed; a backup
+only with `--backup`, since it keeps the secrets. Verified with
+`tests/test_resource_gate.py` (`RedactTest` and a real `gate run` reading its
+own lease), on lovely-bot through `gate run --remote`.
+
 The hook denies an unwrapped heavy command with the exact `gate run '<cmd>'`
 to run instead; when the host is full it returns the refusal: host numbers,
 slot holders, busiest processes with their terminals, and the options (wait,

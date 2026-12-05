@@ -209,10 +209,45 @@ def write_json(path: Path, data: dict) -> None:
     os.replace(staged, path)
 
 
+REDACTED = "[redacted]"
+_VALUE = r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|'"()<>]+)"""
+_SECRET_WORD = r"(?:secret|token|password|passwd|key|auth|credential|cookie)"
+_SECRET_FLAG = (r"(?:token|password|passwd|pass|secret|api-?key|access-?token|auth-?token|client-?secret|cookie"
+                r"|credentials?|[\w-]+-(?:token|password|secret|key))")
+_REDACTIONS = [
+    # scheme://user:password@host keeps the user
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@'\"]+:)[^\s@/'\"]+(@)", re.I), rf"\g<1>{REDACTED}\g<2>"),
+    # NAME=value, --api-key=value, ?token=value: a name holding one of the secret words
+    (re.compile(rf"(\b[\w.-]*{_SECRET_WORD}[\w.-]*=){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
+    # --token value (not --token --next-flag)
+    (re.compile(rf"((?<![\w-])--{_SECRET_FLAG}\s+)(?!-){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
+    # Header-style `X-Api-Key: value`, `Authorization: Basic value`
+    (re.compile(rf"(\b[\w-]*{_SECRET_WORD}[\w-]*:\s*(?:(?:Bearer|Basic|Token)\s+)?)(?!//)"
+                rf"(?!{re.escape(REDACTED)})(?!(?:Bearer|Basic|Token)\s){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
+    (re.compile(rf"(\bBearer\s+)(?!{re.escape(REDACTED)})[^\s'\"]+", re.I), rf"\g<1>{REDACTED}"),
+    (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}"
+                r"|xox[abpr]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16})"), REDACTED),
+]
+_MYSQL = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb[\w-]*)\b")
+_MYSQL_PASSWORD = re.compile(rf"((?<![\w-])-p)(?!{re.escape(REDACTED)})[^\s;&|]+")
+
+
+def redact(command: str) -> str:
+    """The command with secret values replaced by [redacted]: assignments and flags named for a secret, a URL's
+    password, Bearer tokens, known token shapes, and mysql's -p<password>. Names, flags and the rest of the line
+    stay, so two runs that differ only in a secret record the same command. Idempotent."""
+    for pattern, replacement in _REDACTIONS:
+        command = pattern.sub(replacement, command)
+    if _MYSQL.search(command):
+        command = _MYSQL_PASSWORD.sub(rf"\g<1>{REDACTED}", command)
+    return command
+
+
 def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:
+    """A lease or wait marker. Its command is redacted before it is cut, so a cut never leaves part of a secret."""
     return {
         "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
-        "name": name, "command": os.environ.get("GATE_REMOTE_COMMAND", command)[:200], "cwd": os.getcwd(),
+        "name": name, "command": redact(os.environ.get("GATE_REMOTE_COMMAND", command))[:200], "cwd": os.getcwd(),
         "started": time.time(), "source": os.environ.get("GATE_SOURCE", ""),  # "host:worktree" of a --remote caller
     }
 
@@ -842,6 +877,7 @@ def job(args: argparse.Namespace) -> int:
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
+                        f"--description=gate job {args.name}",  # the default, the command line, goes to the journal
                         "--slice=gate-background.slice",
                         "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
                         "--", *inner], check=True)
