@@ -968,6 +968,7 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     if args.net:  # bwrap --share-net would share the host's network, EC2 metadata service and role credentials included
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
+    top, repo, payload = worktree_payload()
     machine, note = pick_machine(args.remote)
     if machine is None and args.remote != "auto":
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
@@ -976,7 +977,6 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         print(f"gate: no remote run ({note}); running on {HOST}'s gate instead.", file=sys.stderr)
         args.remote = None
         return run(args)
-    top, repo, payload = worktree_payload()
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
     spec = {"command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
@@ -1063,7 +1063,7 @@ def sandbox_problem() -> str:
         if argv is None:
             return "no bwrap"
         try:
-            done = subprocess.run([*argv, "/bin/true"], capture_output=True, timeout=20)
+            done = subprocess.run([*argv, "true"], capture_output=True, timeout=20)  # macOS has no /bin/true
         except (OSError, subprocess.SubprocessError) as exc:
             return f"sandbox: {exc}"
         why = done.stderr.decode(errors="replace").strip().splitlines()
