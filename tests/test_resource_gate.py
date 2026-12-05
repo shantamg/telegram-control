@@ -949,9 +949,10 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(binds, ["/usr", *(f"/etc/{name}" for name in gate.SANDBOX_ETC), str(work / "tree")])
         self.assertNotIn("--bind", argv)
         mount = argv.index("--size")
-        self.assertEqual(argv[mount:mount + 4], ["--size", str(gate.REMOTE_WORKSPACE_BYTES), "--tmpfs", "/work"])
+        self.assertEqual(argv[mount:mount + 4], ["--size", str(gate.REMOTE_WORKSPACE_BYTES), "--tmpfs", "/tmp"])
         self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == "--remount-ro"], ["/", "/dev", "/proc"])
-        self.assertEqual(argv[argv.index("/tmp") - 2:argv.index("/tmp") + 1], ["--symlink", "/work/tmp", "/tmp"])
+        self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == "--tmpfs"], ["/tmp"])
+        self.assertEqual(argv[argv.index(str(work / "tree")) + 1], "/tmp/.gate/input")
         self.assertIn("--disable-userns", argv)
         for flag in ("--unshare-user", "--unshare-net", "--unshare-pid", "--clearenv", "--die-with-parent"):
             self.assertIn(flag, argv)
@@ -959,7 +960,8 @@ class SandboxTest(unittest.TestCase):
         self.assertNotIn("--share-net", argv)
         self.assertEqual(argv[:3], ["env", "-i", "/usr/bin/bwrap"])  # bwrap is PID 1 inside; its environ is visible
         env = {argv[i + 1]: argv[i + 2] for i, arg in enumerate(argv) if arg == "--setenv"}
-        self.assertEqual(env["HOME"], "/work/home")
+        self.assertEqual(env["HOME"], "/tmp/.gate/home")
+        self.assertEqual(env["TMPDIR"], "/tmp")
         with unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"), \
                 unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
             limited = gate.sandbox_argv(work, (gate.memory_bytes("2G"), 512))
@@ -1010,8 +1012,11 @@ class SandboxTest(unittest.TestCase):
             (work / "tree/old").write_text("test")
             with unittest.mock.patch.object(gate, "REMOTE_WORKSPACE_BYTES", 1 << 20):
                 argv = gate.sandbox_argv(work)
-            script = ("mkdir -p /work/tree /work/home /work/tmp; "
-                      "dd if=/dev/zero of=/work/tree/a bs=1024 count=700 status=none; "
+            script = ("mkdir -p /tmp/.gate/tree /tmp/.gate/home; "
+                      "test \"$(realpath \"$TMPDIR\")\" = /tmp; "
+                      "test -f /tmp/.gate/input/old; "
+                      "if touch /tmp/.gate/input/new; then exit 1; fi; "
+                      "dd if=/dev/zero of=/tmp/.gate/tree/a bs=1024 count=700 status=none; "
                       "dd if=/dev/zero of=$HOME/b bs=1024 count=200 status=none; "
                       "! dd if=/dev/zero of=/tmp/c bs=1024 count=200 status=none")
             out = subprocess.run([*argv, "sh", "-ec", script], capture_output=True, text=True, timeout=20)

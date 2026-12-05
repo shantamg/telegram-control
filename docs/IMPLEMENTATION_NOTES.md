@@ -3652,7 +3652,7 @@ The bots host production desks and credentials, so the command runs in
 environment, with new user, PID, IPC, UTS and network namespaces (no
 network; `--unshare-all` less the cgroup namespace, so `/proc/self/cgroup`
 inside shows the run's unit), `--clearenv` with
-only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=/work/home`,
+only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=/tmp/.gate/home`,
 `TMPDIR=/tmp` and `LANG`, `/usr` read-only, `/proc` and `/dev` read-only,
 a size-capped workspace and only these `/etc` entries: passwd, group,
 hosts, resolv.conf, nsswitch.conf, localtime, ssl, ca-certificates,
@@ -3663,10 +3663,11 @@ parent of its `bin`) is bound read-only, never the rest of `/opt`; on mmc-bot
 it holds node, npm, corepack, pnpm, agent-browser and Claude Code, owned by
 `ubuntu`, and no credentials (npm's own `.npmrc` is empty). lovely-bot's node
 is `/usr/bin/node`. Nothing else of `/home`, `/etc`, `/run` or `/var` exists
-inside. The staged tree is a read-only mount at `/work/input`. The sandbox
-copies it to `/work/tree` before initializing Git and running the command.
-The worktree, Git data, HOME, and `/tmp` (linked to `/work/tmp`) share one
-768 MiB tmpfs. The namespace root is read-only and nested user namespaces
+inside. The staged tree is a read-only mount at `/tmp/.gate/input`. The sandbox
+copies it to `/tmp/.gate/tree` before initializing Git and running the command.
+The worktree, Git data, HOME, and temporary files share one
+768 MiB tmpfs mounted at `/tmp`. Temporary paths resolve directly under
+`/tmp`, as they do outside the sandbox. The namespace root is read-only and nested user namespaces
 are disabled. This replaces writable host scratch space with bounded memory
 that counts toward the job's cgroup cap. Large tests may run out of workspace
 or reach that combined memory cap sooner. Without a working `bwrap` with
