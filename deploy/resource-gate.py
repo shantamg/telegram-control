@@ -877,30 +877,33 @@ def machines() -> list[str]:
     return [m["name"] for m in listed if m.get("state") == "connected" and m.get("name") != HOST]
 
 
-def probe(machine: str) -> dict | None:
-    """The machine's free heavy slots and CPUs, or None when it cannot take a sandboxed run."""
+def probe(machine: str) -> tuple[dict | None, str]:
+    """(free heavy slots and CPUs, "") or (None, why the machine cannot take a sandboxed run)."""
     done = hc_exec(machine, ["python3", "-", "remote-side", "probe", "-"], Path(__file__).read_bytes(), timeout=30)
+    why = done.stderr.decode(errors="replace").strip().splitlines()
     try:
         found = json.loads(done.stdout.decode().strip().splitlines()[-1])
     except (ValueError, IndexError):
-        return None
-    return found if done.returncode == 0 and found.get("sandbox") else None
+        return None, f"exit {done.returncode}: {why[-1] if why else 'no answer'}"
+    if done.returncode != 0 or not found.get("sandbox"):
+        return None, f"no working sandbox (bwrap) and gate{': ' + why[-1] if why else ''}"
+    return found, ""
 
 
 def pick_machine(wanted: str) -> tuple[str | None, str]:
-    """(machine, note). None means run on the local gate.
+    """(machine, note). None means no remote run, and the note says why.
 
-    With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot, else the local
-    gate; without it, the machine with the most free heavy slots."""
+    With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
+    machine with the most free heavy slots."""
     order = [m for m in settings()["remote_order"] if m != HOST] if wanted == "auto" else []
     candidates = order or (machines() if wanted == "auto" else [wanted])
     if not candidates:
         return None, "no other machine is connected"
     with ThreadPoolExecutor(len(candidates)) as pool:
         found = dict(zip(candidates, pool.map(probe, candidates)))
-    usable = {m: info for m, info in found.items() if info}
+    usable = {m: info for m, (info, _why) in found.items() if info}
     if not usable:
-        return None, f"{', '.join(candidates)}: unreachable or without a working sandbox (bwrap) and gate"
+        return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items())
     if order:
         best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
         if best is None:
