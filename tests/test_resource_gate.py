@@ -559,6 +559,7 @@ class RemoteRunTest(unittest.TestCase):
         done = self.gate("--remote", "auto", f"cat vendor/lib/inner.txt committed.txt new.txt; ls; git status --short | wc -l | tr -d ' '; cat {state}; exit 3")
         self.assertEqual(done.returncode, 3, done.stderr)
         self.assertIn("running on bot-b: 3 free heavy slot(s) of 3", done.stderr)
+        self.assertIn("note: bot-b has no systemd, so the run has no memory or task cap", done.stderr)
         self.assertIn("inner\nchanged\nnew\n", done.stdout)
         listed = done.stdout.split("new\n", 1)[1]
         self.assertNotIn("ignored.log", listed)
@@ -641,6 +642,21 @@ class RemoteRunTest(unittest.TestCase):
         self.assertFalse(state.exists())
         self.assertEqual(self.leftovers("bot-a"), [])
 
+    @unittest.skipUnless(gate.LINUX, "Linux launches every remote run in a systemd unit")
+    def test_a_linux_host_whose_systemd_run_fails_refuses_the_run(self):
+        fake = self.root / "fake-bin"
+        fake.mkdir()
+        (fake / "systemd-run").write_text("#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n")
+        (fake / "systemd-run").chmod(0o755)
+        env = {key: value for key, value in self.env.items() if key != "GATE_REMOTE_LAUNCH"}
+        env["PATH"] = f"{fake}:{env['PATH']}"
+        done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo ran"],
+                              cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertIn("could not start the run on bot-a: systemd-run failed on", done.stderr)
+        self.assertIn("(Failed to connect to bus); refusing to run without the unit's MemoryMax and TasksMax", done.stderr)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
     def test_only_tooling_repos_may_run_remotely(self):
         subprocess.run(["git", "-C", str(self.repo), "remote", "set-url", "origin", "git@github.com:x/private-app.git"], check=True)
         done = self.gate("--remote", "bot-a", "true")
@@ -711,6 +727,21 @@ class SandboxTest(unittest.TestCase):
                 unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
             limited = gate.sandbox_argv(work, work / "tree", (gate.memory_bytes("2G"), 512))
         self.assertEqual(limited[len(argv):], ["--", "prlimit", f"--as={2 << 30}", "--nproc=512", "--"])
+
+    def test_a_node_linked_from_outside_usr_shows_only_its_own_install(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, root)
+        (root / "opt/node-v1/bin").mkdir(parents=True)
+        (root / "opt/node-v1/bin/node").touch()
+        (root / "opt/other").mkdir()
+        (root / "node").symlink_to(root / "opt/node-v1/bin/node")
+        which = lambda name, path=None: str(root / "node") if name == "node" else "/usr/bin/bwrap"
+        with unittest.mock.patch.object(gate.shutil, "which", side_effect=which), \
+                unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
+            argv = gate.sandbox_argv(Path("/scratch/run"), Path("/scratch/run/tree"))
+        self.assertIn(["--ro-bind", str(root / "opt/node-v1"), str(root / "opt/node-v1")],
+                      [argv[i:i + 3] for i in range(len(argv))])
+        self.assertNotIn(str(root / "opt"), argv)
 
     def test_memory_sizes_read_like_systemds(self):
         self.assertEqual([gate.memory_bytes(v) for v in ("2G", "512M", "1.5G", "4096", 1024)],

@@ -1000,6 +1000,8 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         print(f"gate: could not start the run on {machine}: {detail}", file=sys.stderr)
         remote_side(machine, run_id, "clean")
         return 1
+    if b'"launch": "direct"' in started.stdout:
+        print(f"gate: note: {machine} has no systemd, so the run has no memory or task cap of its own unit.", file=sys.stderr)
     offset, failures, code, stopped_at, pause = 0, 0, None, None, 0.2
     try:
         while code is None:
@@ -1055,6 +1057,12 @@ def sandbox_argv(work: Path, cwd: Path, limits: tuple[int, int] | None = None) -
             "--tmpfs", "/tmp", "--dir", "/etc"]
     for name in SANDBOX_ETC:
         argv += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
+    node = shutil.which("node", path=REMOTE_PATH)
+    if node:  # /usr/local/bin/node may link to a tarball install such as /opt/node-vX/bin/node: show that install only
+        real = Path(node).resolve()
+        root = real.parent.parent if real.parent.name == "bin" else real.parent
+        if not real.is_relative_to("/usr"):
+            argv += ["--ro-bind", str(root), str(root)]
     # --unshare-all less the cgroup namespace, so the command can see which unit holds it; the user namespace is
     # required (not -try), since RLIMIT_NPROC would otherwise count every process of the user on the host.
     argv += ["--bind", str(work), str(work), "--chdir", str(cwd), "--unshare-user", "--unshare-ipc", "--unshare-pid",
@@ -1165,6 +1173,9 @@ def remote_exec(base: Path) -> int:
                              lost=lambda: f"{HOST}'s gate let go of the slot" if holder.poll() is not None else "")
             if code == 124:
                 log.write(f"\ngate: the time limit of {spec['limit_s']}s on {HOST} ended the run.\n".encode())
+            if unit_oom_kills(base.name):
+                cap = memory_bytes(cfg["remote_memory_max"]) / (1 << 30)
+                log.write(f"\ngate: note: the command hit the {cap:g} GB memory cap on {HOST}.\n".encode())
         return code
     finally:
         try:
@@ -1186,6 +1197,18 @@ def remote_exec(base: Path) -> int:
         while not caller_gone(base):
             time.sleep(1)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def unit_oom_kills(run_id: str) -> int:
+    """OOM kills in this process's cgroup when it is the run's own unit gate-remote-RUN_ID.service; else 0."""
+    try:
+        group = Path("/proc/self/cgroup").read_text().strip().splitlines()[-1].split("::", 1)[1]
+        if Path(group).name != f"gate-remote-{run_id}.service":
+            return 0
+        events = Path(f"/sys/fs/cgroup{group}/memory.events").read_text()
+    except (OSError, IndexError):
+        return 0
+    return next((int(line.split()[1]) for line in events.splitlines() if line.startswith("oom_kill ")), 0)
 
 
 def remote_hold(base: Path) -> int:
@@ -1249,8 +1272,16 @@ def remote_start(base: Path, spec: dict) -> int:
             "-p", f"ExecStopPost=/bin/rm -rf {base}", f"--setenv=HOME={HOME}",
             *(f"--setenv={key}={os.environ[key]}" for key in ("GATE_REMOTE_SANDBOX", "GATE_REMOTE_HEARTBEAT_S")
               if key in os.environ), "--", *runner]
-    if (LINUX and os.environ.get("GATE_REMOTE_LAUNCH") != "direct" and shutil.which("systemd-run")
-            and subprocess.run(unit, stdin=subprocess.DEVNULL, capture_output=True).returncode == 0):
+    if LINUX and os.environ.get("GATE_REMOTE_LAUNCH") != "direct":  # direct: tests standing in for macOS
+        try:
+            done = subprocess.run(unit, stdin=subprocess.DEVNULL, capture_output=True)
+            why = done.stderr.decode(errors="replace").strip().splitlines()[-1:] if done.returncode else []
+        except OSError as exc:
+            done, why = None, [str(exc)]
+        if done is None or done.returncode:
+            print(f"systemd-run failed on {HOST} ({why[0] if why else 'no reason given'}); refusing to run without "
+                  f"the unit's MemoryMax and TasksMax", file=sys.stderr)
+            return 1
         print(json.dumps({"launch": "systemd"}))
         return 0
     subprocess.Popen(runner, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

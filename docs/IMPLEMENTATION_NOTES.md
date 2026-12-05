@@ -3584,7 +3584,16 @@ and runs CMD there, in that host's own gate:
   host's `remote_memory_max` and `remote_tasks_max`), `OOMPolicy=continue`, and
   `ExecStopPost=rm -rf <run dir>`. Swap would otherwise page a hog out instead
   of ending it (both bots have 8 GB), and the default `OOMPolicy=stop` would end
-  the whole run, so the command could not report the kill.
+  the whole run, so the command could not report the kill. On Linux there is
+  no fallback: if `systemd-run` fails (or is missing), `start` refuses the run
+  ("systemd-run failed on <host> (<its last stderr line>); refusing to run
+  without the unit's MemoryMax and TasksMax"), and the caller exits 1 with that
+  reason. Only a host without systemd (macOS, and tests through
+  `GATE_REMOTE_LAUNCH=direct`) starts the runner directly, and the caller then
+  prints "note: <machine> has no systemd, so the run has no memory or task cap
+  of its own unit". When the unit's `memory.events` counts an OOM kill, the run
+  ends with one line: "gate: note: the command hit the 2 GB memory cap on
+  <host>."
 - **The command runs in that unit, not in the host's gate.** An installed gate
   runs what it admits as `systemd-run --user --scope --slice=gate.slice`, which
   moves it out of the caller's cgroup; a command run through it escaped the
@@ -3603,8 +3612,10 @@ and runs CMD there, in that host's own gate:
   host runs this version; older hosts show the name and the `hold` command.
 - **Limits inside the sandbox too:** the command starts under `prlimit
   --as=<remote_memory_max> --nproc=<remote_tasks_max>`, so `RLIMIT_AS` and
-  `RLIMIT_NPROC` hold even without the unit (the `direct` launch, a host where
-  `systemd-run --user` fails). `RLIMIT_NPROC` counts processes per user
+  `RLIMIT_NPROC` hold even without the unit (the `direct` launch on a host
+  without systemd). A single 2.6 GB allocation therefore fails with
+  `MemoryError` before the cgroup sees it; two 1.3 GB processes reach the
+  unit's `MemoryMax` and get the OOM note. `RLIMIT_NPROC` counts processes per user
   namespace, so the sandbox requires its own (`--unshare-user`, not `-try`);
   otherwise it would count every process of the user on the host: on
   mmc-bot, `prlimit --nproc=512 node -e ...` outside a sandbox aborts on its
@@ -3640,8 +3651,14 @@ only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<run>/work/home`,
 `TMPDIR=/tmp` and `LANG`, `/usr` read-only, a private `/tmp`, `/proc` and
 `/dev`, the run's work dir, and only these `/etc` entries: passwd, group,
 hosts, resolv.conf, nsswitch.conf, localtime, ssl, ca-certificates,
-alternatives, ld.so.*, os-release, mime.types. Nothing else of `/home`, `/etc`,
-`/run` or `/var` exists inside. Without a working `bwrap` a host refuses remote
+alternatives, ld.so.*, os-release, mime.types. When `node` on that PATH
+resolves outside `/usr` (mmc-bot: `/usr/local/bin/node` links to
+`/opt/node-v24.22.3-linux-x64/bin/node`), only that install's directory (the
+parent of its `bin`) is bound read-only, never the rest of `/opt`; on mmc-bot
+it holds node, npm, corepack, pnpm, agent-browser and Claude Code, owned by
+`ubuntu`, and no credentials (npm's own `.npmrc` is empty). lovely-bot's node
+is `/usr/bin/node`. Nothing else of `/home`, `/etc`, `/run` or `/var` exists
+inside. Without a working `bwrap` a host refuses remote
 runs (`GATE_REMOTE_SANDBOX=env`, a clean environment only, exists for tests).
 `gate run --remote --net` is refused ("remote runs have no network; run
 locally if a test needs it"): `--share-net` would share the host's network
