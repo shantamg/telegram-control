@@ -19,10 +19,12 @@ from __future__ import annotations
 import argparse
 import base64
 import fcntl
+import functools
 import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import selectors
@@ -76,6 +78,9 @@ DEFAULTS = {
     # "spawn_pressure_pct": 40 in config.json.
     "spawn_pressure_window": "avg60",
     "spawn_pressure_pct": 60.0,
+    # ...and PSI `some avg10` at or above this refuses too, so a sharp rise is refused within seconds, before
+    # avg60 catches up (from idle to every task stalled: avg10 reaches 85% in about 20 s, avg60 60% in 56 s).
+    "spawn_pressure_spike_pct": 85.0,
     "load_per_cpu": 1.5,
     "min_mem_available_pct": 10.0,
     "max_disk_used_pct": 90.0,
@@ -110,6 +115,11 @@ def settings() -> dict:
               f"numbers with wait_poll_s below stale_wait_s; using {DEFAULTS['wait_poll_s']} and "
               f"{DEFAULTS['stale_wait_s']}.", file=sys.stderr)
         cfg["wait_poll_s"], cfg["stale_wait_s"] = DEFAULTS["wait_poll_s"], DEFAULTS["stale_wait_s"]
+    for key in ("cpu_pressure_pct", "spawn_pressure_pct", "spawn_pressure_spike_pct"):
+        if not (isinstance(cfg[key], (int, float)) and not isinstance(cfg[key], bool) and math.isfinite(cfg[key])):
+            print(f"gate: {key} {cfg[key]!r} in {CONFIG / 'config.json'} must be a number; using {DEFAULTS[key]}.",
+                  file=sys.stderr)
+            cfg[key] = DEFAULTS[key]
     if cfg["spawn_pressure_window"] not in ("avg10", "avg60"):
         print(f"gate: spawn_pressure_window {cfg['spawn_pressure_window']!r} in {CONFIG / 'config.json'} must be "
               f"avg10 or avg60; using {DEFAULTS['spawn_pressure_window']}.", file=sys.stderr)
@@ -183,6 +193,9 @@ def overloads(snap: dict, cfg: dict, pool: str) -> list[str]:
             if pressure >= limit:
                 over = "" if window == "avg10" else f" over {window[3:]} s"
                 reasons.append(f"CPU pressure {pressure:.0f}%{over} (limit {limit:.0f}%)")
+            elif pool == "spawn" and (snap["cpu_pressure_pct"] or 0) >= cfg["spawn_pressure_spike_pct"]:
+                reasons.append(f"CPU pressure {snap['cpu_pressure_pct']:.0f}% "
+                               f"(spike limit {cfg['spawn_pressure_spike_pct']:.0f}%)")
         elif snap["load1"] >= cfg["load_per_cpu"] * CPUS:
             reasons.append(f"load {snap['load1']} on {CPUS} CPUs (limit {cfg['load_per_cpu'] * CPUS:.0f})")
     if snap["mem_available_pct"] < cfg["min_mem_available_pct"]:
@@ -858,8 +871,7 @@ def run(args: argparse.Namespace) -> int:
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     fp = command_fingerprint(os.environ.get("GATE_REMOTE_COMMAND", text))
     if OFF.exists():
-        log_event("admit", pool=pool, outcome="admitted", wait_s=0, reasons=["off"], **host_fields(), run_id=run_id,
-                  fp=fp)
+        log_admit_off(pool, run_id, fp)
         os.execvp(argv[0], argv)
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
@@ -1957,11 +1969,14 @@ def terminal_context() -> dict:
     """term, desk, role and item of the calling Herdr terminal, from its labels; empty outside one."""
     if not _CONTEXT:
         term = os.environ.get("HC_TERMINAL_ID", "")
-        labels = (hc_json("get", term) or {}).get("labels") if re.fullmatch(r"t[0-9a-z]{1,8}", term) else None
+        term = term if re.fullmatch(r"t[0-9a-z]{1,8}", term) else None
+        labels = (hc_json("get", term) or {}).get("labels") if term else None
         labels = labels if isinstance(labels, dict) else {}
-        text = lambda key: str(labels.get(key) or "")[:64] or None
-        _CONTEXT.update(term=term or None, desk=os.path.basename((text("desk") or "").rstrip("/")) or None,
-                        role=text("role") if text("role") in METRIC_ROLES else "other", item=text("item"))
+        text = lambda key: str(labels.get(key) or "")
+        shaped = lambda value, pattern: value if re.fullmatch(pattern, value) else None
+        _CONTEXT.update(term=term, desk=shaped(os.path.basename(text("desk").rstrip("/")), r"[a-z0-9_-]{1,32}"),
+                        role=text("role") if text("role") in METRIC_ROLES else "other",
+                        item=shaped(text("item").removeprefix("^"), r"[a-z0-9]{1,64}"))
     return _CONTEXT
 
 
@@ -1976,6 +1991,17 @@ def agent_sessions(label: str | None = None) -> list[dict] | None:
 
 def metrics_files() -> list[Path]:
     return sorted(STATE.glob("metrics-[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl"))
+
+
+def quiet(log):
+    """A metrics writer that never raises: the metrics log must not change what the gate does or returns."""
+    @functools.wraps(log)
+    def logged(*args, **kwargs) -> None:
+        try:
+            log(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            print(f"gate: could not write the metrics log: {exc}", file=sys.stderr)
+    return logged
 
 
 def log_event(ev: str, **fields) -> None:
@@ -1993,7 +2019,8 @@ def log_event(ev: str, **fields) -> None:
         new = not path.exists()
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, data)
+            if os.write(fd, data) < len(data):  # a short write: end the broken line so the next one starts whole
+                os.write(fd, b"\n")
         finally:
             os.close(fd)
         if new:
@@ -2009,6 +2036,12 @@ def host_fields(snap: dict | None = None) -> dict:
             "load1": snap["load1"], "mem_avail_pct": snap["mem_available_pct"]}
 
 
+@quiet
+def log_admit_off(pool: str, run_id: str, fp: str | None) -> None:
+    log_event("admit", pool=pool, outcome="admitted", wait_s=0, reasons=["off"], **host_fields(), run_id=run_id, fp=fp)
+
+
+@quiet
 def log_admit(pool: str, outcome: str, record: dict, reasons: list[str], cfg: dict, fp: str | None) -> None:
     held = leases()
     key = POOLS[pool]["slots"]
@@ -2088,6 +2121,7 @@ def spawn_attempt(attempt_of: str | None) -> tuple[int, float]:
     return attempt, round(now - first, 1)
 
 
+@quiet
 def log_spawn(outcome: str, attempt_of: str | None, snap: dict | None = None) -> None:
     attempt, since = spawn_attempt(attempt_of)
     live = agent_sessions()
@@ -2297,8 +2331,9 @@ It also wrote and enabled `gate-sample.timer` and `gate-sample.service` there, w
 the metrics log, `~/.local/state/resource-gate/metrics-YYYY-MM.jsonl`. `gate uninstall` disables the timer and keeps
 the files. To stop only the sampling: `systemctl --user disable --now gate-sample.timer`.
 
-New agent sessions are refused at CPU pressure `some avg60` of 60% or more. To go back to the earlier rule, `avg10`
-at 40%, put `"spawn_pressure_window": "avg10", "spawn_pressure_pct": 40` in `~/.config/resource-gate/config.json`.
+New agent sessions are refused at CPU pressure `some avg60` of 60% or more, or `some avg10` of 85% or more. To go
+back to the earlier rule, `avg10` at 40%, put `"spawn_pressure_window": "avg10", "spawn_pressure_pct": 40` in
+`~/.config/resource-gate/config.json`.
 
 In each Codex home it also recorded Codex's approval of the gate's hook in `config.toml`
 (`[hooks.state."<home>/hooks.json:pre_tool_use:<n>:0"]`). `gate uninstall` removes those records again.

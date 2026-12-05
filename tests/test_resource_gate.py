@@ -23,8 +23,8 @@ CLEANUP_SPEC = importlib.util.spec_from_file_location("redact_gate_memory", CLEA
 cleanup = importlib.util.module_from_spec(CLEANUP_SPEC)
 CLEANUP_SPEC.loader.exec_module(cleanup)
 
-RELAXED = {"cpu_pressure_pct": 101, "spawn_pressure_pct": 101, "load_per_cpu": 10_000, "min_mem_available_pct": 0,
-           "max_disk_used_pct": 101}
+RELAXED = {"cpu_pressure_pct": 101, "spawn_pressure_pct": 101, "spawn_pressure_spike_pct": 101, "load_per_cpu": 10_000,
+           "min_mem_available_pct": 0, "max_disk_used_pct": 101}
 OVERLOADED = {**RELAXED, "cpu_pressure_pct": -1, "spawn_pressure_pct": -1, "load_per_cpu": -1}
 # A waiter looks again every 0.2 s here, not every 5 s, and loses its place after 3 s without looking.
 FAST_WAITS = {"wait_poll_s": 0.2, "stale_wait_s": 3}
@@ -504,6 +504,36 @@ class WaitSettingsTest(unittest.TestCase):
                 self.assertIn("gate: wait_poll_s", warning)
 
 
+class PressureSettingsTest(unittest.TestCase):
+    """cpu_pressure_pct, spawn_pressure_pct and spawn_pressure_spike_pct: a finite number, else the default."""
+
+    def test_a_bad_type_falls_back_to_the_default_with_a_warning(self):
+        snap = {"cpu_pressure_pct": 50.0, "cpu_pressure_avg60_pct": 50.0, "load1": 0.0, "mem_available_pct": 50.0,
+                "disk_used_pct": 10.0}
+        for key in ("cpu_pressure_pct", "spawn_pressure_pct", "spawn_pressure_spike_pct"):
+            for value in ("60", None, True, [60], float("nan"), float("inf")):
+                with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as root:
+                    (Path(root) / "config.json").write_text(json.dumps({key: value}))
+                    with unittest.mock.patch.object(gate, "CONFIG", Path(root)), \
+                            unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        cfg = gate.settings()
+                        gate.overloads(snap, cfg, "spawn")
+                        gate.overloads(snap, cfg, "heavy")
+                    self.assertEqual(cfg[key], gate.DEFAULTS[key])
+                    self.assertIn(f"gate: {key} {value!r}", err.getvalue())
+
+    def test_numbers_are_kept_quietly(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "config.json").write_text(json.dumps({"cpu_pressure_pct": -1, "spawn_pressure_pct": 101,
+                                                                "spawn_pressure_spike_pct": 90.5}))
+            with unittest.mock.patch.object(gate, "CONFIG", Path(root)), \
+                    unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                cfg = gate.settings()
+        self.assertEqual((cfg["cpu_pressure_pct"], cfg["spawn_pressure_pct"], cfg["spawn_pressure_spike_pct"]),
+                         (-1, 101, 90.5))
+        self.assertEqual(err.getvalue(), "")
+
+
 class PrefilterTest(unittest.TestCase):
     def test_prefilter_lets_every_gated_command_reach_python(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -689,6 +719,30 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(spawns[3]["since_first_s"], 0)
         for event in spawns:
             self.assertTrue({"psi_some_avg10", "psi_some_avg60", "live_sessions", "live_by_role"} <= set(event))
+
+    def test_a_metrics_failure_never_changes_a_spawn_exit_code(self):
+        launch = self.capacity_launch()
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        (state / "spawn-attempts").write_text("in the way")  # the attempt counter cannot be written
+        self.limits(OVERLOADED)
+        refused = self.gate("check", "spawn", "--attempt-of", "w3")
+        self.assertEqual(refused.returncode, gate.REFUSED, refused.stderr)
+        self.assertIn("gate: could not write the metrics log", refused.stderr)
+        self.limits(RELAXED)
+        self.assertEqual(self.gate("check", "spawn", "--attempt-of", "w3").returncode, 0)
+        started = self.gate("launch-spawn", "--attempt-of", "w3", *launch[1:], "Do work")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertIn("gate: could not write the metrics log", started.stderr)
+        if os.geteuid() != 0:  # root writes through the mode
+            (state / "spawn-attempts").unlink()
+            self.limits(OVERLOADED)
+            state.chmod(0o500)
+            try:
+                refused = self.gate("check", "spawn", "--attempt-of", "w4")
+            finally:
+                state.chmod(0o700)
+            self.assertEqual(refused.returncode, gate.REFUSED, refused.stderr)
 
     def test_a_concurrent_launch_logs_the_start_lock(self):
         launch = self.capacity_launch()
@@ -1017,9 +1071,17 @@ class SpawnPressureTest(unittest.TestCase):
         return gate.overloads(gate.snapshot(), cfg, pool)
 
     def test_a_short_spike_refuses_heavy_work_but_not_a_new_session(self):
-        self.files["agents"].write_text(psi_text(avg10=85, avg60=48))
-        self.assertEqual(self.reasons("heavy"), ["CPU pressure 85% (limit 40%)"])
+        self.files["agents"].write_text(psi_text(avg10=84, avg60=48))
+        self.assertEqual(self.reasons("heavy"), ["CPU pressure 84% (limit 40%)"])
         self.assertEqual(self.reasons("spawn"), [])
+
+    def test_a_sharp_spike_refuses_a_new_session_before_avg60_rises(self):
+        self.files["agents"].write_text(psi_text(avg10=85, avg60=30))
+        self.assertEqual(self.reasons("spawn"), ["CPU pressure 85% (spike limit 85%)"])
+        self.assertEqual(gate.reason_codes(self.reasons("spawn")), ["cpu_pressure"])
+        self.assertEqual(self.reasons("spawn", spawn_pressure_spike_pct=90), [])
+        self.files["agents"].write_text(psi_text(avg10=90, avg60=70))
+        self.assertEqual(self.reasons("spawn"), ["CPU pressure 70% over 60 s (limit 60%)"])
 
     def test_sustained_pressure_refuses_a_new_session(self):
         self.files["agents"].write_text(psi_text(avg10=30, avg60=60))
@@ -1093,6 +1155,34 @@ class MetricsLogTest(unittest.TestCase):
         asked.assert_called_once_with("get", "t13n")  # once per process
         self.assertEqual({k: self.events()[0][k] for k in ("term", "desk", "role", "item")},
                          {"term": "t13n", "desk": "tooling", "role": "worker", "item": "tlxo"})
+
+    def test_only_well_formed_labels_reach_the_log(self):
+        cases = [("t13n", {"desk": "/home/someone/desks/tooling", "item": "^tlxo"},
+                  {"term": "t13n", "desk": "tooling", "item": "tlxo"}),
+                 ("t13n", {"desk": "/d/Bad Desk", "item": "tl xo"}, {"term": "t13n", "desk": None, "item": None}),
+                 ("t13n", {"desk": "d" * 33, "item": "TLXO"}, {"term": "t13n", "desk": None, "item": None}),
+                 ("t13n", {"desk": "my_desk-2", "item": "^^x"}, {"term": "t13n", "desk": "my_desk-2", "item": None}),
+                 ("t13n;x", {"desk": "tooling", "item": "a"}, {"term": None, "desk": None, "item": None}),
+                 ("T13N", {}, {"term": None, "desk": None, "item": None})]
+        for term, labels, expected in cases:
+            with self.subTest(term=term, labels=labels):
+                gate._CONTEXT.clear()
+                with unittest.mock.patch.dict(os.environ, {"HC_TERMINAL_ID": term}), \
+                        unittest.mock.patch.object(gate, "hc_json", return_value={"labels": labels}):
+                    context = gate.terminal_context()
+                self.assertEqual({k: context[k] for k in expected}, expected)
+
+    def test_a_short_write_never_leaves_a_line_without_its_newline(self):
+        real, calls = os.write, []
+        def short(fd, data):
+            calls.append(data)
+            return real(fd, data[:20] if len(calls) == 1 else data)
+        with unittest.mock.patch.object(gate.os, "write", short):
+            gate.log_event("sample", n=1)
+        gate.log_event("sample", n=2)
+        text = (self.state / time.strftime("metrics-%Y-%m.jsonl", time.gmtime())).read_text()
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(json.loads(text.splitlines()[-1])["n"], 2)
 
     def test_a_line_stays_under_4_kb_and_whole(self):
         gate.log_event("spawn", outcome="started", live_by_role={f"r{i}": i for i in range(2000)}, attempt=3)

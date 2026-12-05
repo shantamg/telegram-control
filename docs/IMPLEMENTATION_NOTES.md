@@ -3892,12 +3892,18 @@ interleave lines. A line that would be longer keeps its scalar fields and gets
 newest three are deleted. A line holds no command, summary or environment.
 The only trace of the command is `fp`, the same keyed fingerprint the lease
 summary carries, which groups repeats of one command line. A failure to write
-prints a warning and never stops the work.
+prints a warning and never stops the work: every metrics writer (`log_event`,
+`log_admit`, `log_spawn` with its attempt counter) catches its own errors, so
+an unwritable state folder leaves every exit code as it was. A short write
+is followed by a newline, so a broken line never runs into the next one.
+Samples come to about 1,440 lines and 550 KB a day per host.
 
 Every line has `v` (1), `ts`, `host`, `ev`, and the calling terminal's `term`,
 `desk` (the slug of its `desk` label), `role` (`lead`, `worker`, `verifier` or
-`other`) and `item` (its `item` label). The gate reads these labels once per
-process with `hc get`.
+`other`) and `item` (its `item` label, a leading `^` dropped). The gate reads
+these labels once per process with `hc get`. A value of the wrong shape is
+logged as null: `term` must match `t[0-9a-z]{1,8}`, `desk` `[a-z0-9_-]{1,32}`
+and `item` `[a-z0-9]+`.
 
 - `admit` comes from `gate run` with outcome `admitted`, `refused` or `gave_up`
   (a `--max-wait` that ran out), and from a run let through by `gate off`
@@ -3961,7 +3967,27 @@ A new agent session is now refused at PSI `some avg60` of 60% or more
 `"spawn_pressure_window": "avg10", "spawn_pressure_pct": 40` in
 `~/.config/resource-gate/config.json`. The undo note that `gate install`
 writes says the same. A window other than `avg10` or `avg60` is refused with
-a warning and `avg60` is used.
+a warning and `avg60` is used. `cpu_pressure_pct`, `spawn_pressure_pct` and
+`spawn_pressure_spike_pct` that are not finite numbers fall back to their
+defaults with a warning.
+
+A session is also refused at `some avg10` of 85% or more
+(`spawn_pressure_spike_pct`), so a sharp rise is refused within seconds
+instead of after avg60 catches up. From idle to every task stalled, the
+kernel's averages reach avg10 85% after 20 s and avg60 60% after 56 s. On the
+day's data the spike limit changes little, which is the intent: it guards the
+rise from quiet, not the sustained peak. `projects/capacity/replay-spike.py`
+on the desk gives:
+
+- the lead's 59 refusals of 2026-12-05: of the 48 with a rebuilt avg60, the
+  avg60 rule refused 31 and the spike limit adds none (no reading had avg10
+  at 85% with avg60 under 60%). Of the 11 with avg60 unknown, the one at
+  avg10 85% is now refused whatever avg60 was.
+- the live 2 s series on hq-bot (733 samples over 25 min): avg10 >= 40
+  refuses 581, avg60 >= 60 refuses 308, and adding avg10 >= 85 refuses 311.
+  avg10 rose to 85% or more 14 times. In 11 avg60 was already at 60%; in the
+  other 3 the avg60 rule alone would have admitted for 2, 2 and 10 s, one
+  sample each, which the spike limit refuses at once.
 
 Replay of 2026-12-05 (REPORT-2 section 2): the lead's spawn helpers logged
 59 CPU refusals from 18:57Z to 21:05Z. The gate printed only avg10 then, so
@@ -3987,16 +4013,24 @@ directly.
 Verified with `tests/test_resource_gate.py`, using fake PSI files, a fake
 `/proc/stat`, a fake `systemctl` and the fake-machine `hc`:
 
-- `SpawnPressureTest`: a spike refuses heavy work but not a session, sustained
+- `SpawnPressureTest`: a spike under 85% refuses heavy work but not a
+  session, avg10 at 85% refuses a session before avg60 rises, sustained
   pressure refuses a session, the old rule is one setting away, the host file
   is read when app.slice has none, and a bad window falls back.
-- `MetricsLogTest`: the common fields, a 0600 monthly file, labels read once,
+- `PressureSettingsTest`: a string, null, boolean, list, NaN or infinity for
+  any of the three pressure limits falls back to the default with a warning
+  and no TypeError; numbers, -1 and 101 included, are kept quietly.
+- `MetricsLogTest`: the common fields, a 0600 monthly file, labels read once
+  and nulled when malformed, a short write ended with a newline,
   the 4 KB cap, 4 processes writing 800 lines of 3 KB with every line whole,
   three months kept, the sample's CPU delta and slices, the aggregates and
   their window, and the reason codes.
 - `GateProcessTest`: admitted, refused and gave_up runs with an end, carrying
   `fp` and no secret. Spawn attempts are counted across retries, and the
-  start lock is logged. Install enables the timer and uninstall disables it.
+  start lock is logged. With the attempt counter unwritable (and, not as
+  root, the whole state folder read-only), `check spawn --attempt-of` still
+  exits 75 when overloaded and 0 when not, and `launch-spawn` exits 0 after
+  its start, each with the warning on stderr. Install enables the timer and uninstall disables it.
 - `RemoteRunTest`: `remote` and `end` on the caller and `admit` and `end` on
   the destination share one run id, and the fallback and unreachable picks
   are logged.
