@@ -2617,16 +2617,35 @@ place in the queue. Both must be positive numbers with the poll below the stale
 limit; otherwise the gate warns on stderr and uses 5 and 30.
 
 The command a lease or wait marker records, and so every `gate status` and
-refusal that shows it, passes through `redact` first: values of assignments
-whose name holds secret, token, password, passwd, key, auth, credential or
-cookie (`FOO_SECRET=…`, `--api-key=…`, `?token=…`, `X-Api-Key: …`); the value
-after `--token`, `--password`, `--secret`, `--api-key` and other secret-named
-flags; mysql's `-p<password>`; a URL's password (`https://user:…@host`);
-`Bearer …`; and the token shapes `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
-`github_pat_`, `sk-`, `xox[abpr]-` and `AKIA…`. Each becomes `[redacted]` and
+refusal that shows it, passes through `redact` first. It replaces the whole
+shell word (quotes, `$'...'`, escapes and glued pieces included; a quote never
+closed, as in a command cut at 200 characters, runs to the end) after an
+assignment whose name holds secret, token, password, passwd, pgpass, api_key,
+access_key, private_key, auth, credential, cookie or sessionid, or ends in key,
+pass, pwd, sig, signature, sid or session (`FOO_SECRET=…`, `SSH_KEY=…`,
+`--api_key=…`, `?sig=…`, `connect.sid=…`; not `KEYBOARD=` or
+`CACHE_KEY_PREFIX=`); after
+`--token`, `-password`, `--api_key`, `--auth`, `-pass`, `-passin` and other
+secret-named flags, one dash or two; openssl's `pass:…`; `-p <word>` unless the
+command is mkdir, ssh, git, docker, mysql and the like or the word is a number
+or port. It also redacts curl's `-u user:…`, the value of a JSON key named for a
+secret (`"password":"…"`, bare or `\"escaped\"`), a URL's password even when it
+holds `@` or `/`, a whole URL userinfo that is not a plain lowercase user name
+(`https://TOKEN@host`), `X-Api-Key: …` and `Bearer …`, `-p<password>` for mysql
+and sshpass, and the token shapes `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
+`github_pat_`, `glpat-`, `sk-`, `xox[abpr]-`, `AKIA…`/`ASIA…` and JWTs
+(`eyJ….eyJ….…`), also when glued after letters or digits. Each becomes
+`[redacted]` and
 the rest of the line stays, so runs that differ only in a secret record the
 same command. It redacts before the 200-character cut, so a cut never leaves
-part of a token, and it is idempotent. `gate job` names its systemd unit
+part of a token, and it is idempotent. Known limit: a secret that is only a
+positional argument or input is not recognized: SQL in a heredoc
+(`PASSWORD '…'`), `gh secret set --body …`, `echo … | docker login
+--password-stdin`. The rules lean to over-redaction: on mmc-bot, cleaning the
+old `memory.jsonl` (2296 lines, owner-approved, 2026-12-05) changed 142 lines:
+8 secret-named assignments, 131 `…key…=` values and 3 `-p` words. That run
+used an earlier rule matching any name containing "key"; the rule is now
+narrowed as above. `gate job` names its systemd unit
 `gate job <name>`, because systemd-run's default description, the full command
 line, goes to the journal. A remote run's `spec.json` must hold the real
 command to run it; it is written mode 0600 (the remote side runs under umask

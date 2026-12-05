@@ -97,10 +97,50 @@ class RedactTest(unittest.TestCase):
         "echo Bearer tok123": "echo Bearer [redacted]",
         "use ghp_" + "A" * 36 + " github_pat_" + "1" * 30 + " sk-ant-" + "b" * 24 + " xoxb-1234-" + "c" * 12
         + " AKIA" + "D" * 16: "use [redacted] [redacted] [redacted] [redacted] [redacted]",
+        # (a) the whole shell word: $'...', quotes glued to more text
+        "MY_SECRET=$'a b inv3nted' make": "MY_SECRET=[redacted] make",
+        "MY_SECRET=ab'c d'inv3nted make": "MY_SECRET=[redacted] make",
+        "bash -c 'X_TOKEN=\"a b\" make'": "bash -c 'X_TOKEN=[redacted] make'",
+        'bash -c "X_TOKEN=\\"a b\\" make"': 'bash -c "X_TOKEN=[redacted] make"',
+        # (b) a quote left open, as in a command cut at 200 characters, runs to the end
+        'npm test && MY_SECRET="abc inv3nted': "npm test && MY_SECRET=[redacted]",
+        "cli --token 'abc inv3nted": "cli --token [redacted]",
+        # (c) curl -u, sshpass, openssl, one-dash flags, underscore flags, --auth
+        "curl -u bob:inv3nted https://h": "curl -u bob:[redacted] https://h",
+        "curl --user 'bob:in v3nted' h": "curl --user 'bob:[redacted]' h",
+        "sshpass -p inv3nted ssh h && sshpass -pinv3nted ssh h":
+            "sshpass -p [redacted] ssh h && sshpass -p[redacted] ssh h",
+        "openssl enc -pass pass:inv3nted -passin pass:x2": "openssl enc -pass [redacted] -passin [redacted]",
+        "tool -p inv3nted -password inv3nted --api_key k1 --api_key=k2 --auth a1":
+            "tool -p [redacted] -password [redacted] --api_key [redacted] --api_key=[redacted] --auth [redacted]",
+        # (d) JSON secret keys, quoted, bare, and escaped inside a double-quoted argument
+        """curl -d '{"password":"inv3nted","api_key": "k1","apikey":k2,"auth":true,"name":"x"}' h""":
+            """curl -d '{"password":"[redacted]","api_key": "[redacted]","apikey":[redacted],"auth":[redacted],"""
+            """"name":"x"}' h""",
+        'curl -d "{\\"secret\\": \\"inv3nted\\"}" h': 'curl -d "{\\"secret\\": \\"[redacted]\\"}" h',
+        # (e) a URL password holding @ or /, and a token as the whole userinfo
+        "curl https://bob:ab@inv3nted@h/ https://bob:a/inv3nted@h/":
+            "curl https://bob:[redacted]@h/ https://bob:[redacted]@h/",
+        "git clone https://Inv3ntedT0ken@github.com/x/y": "git clone https://[redacted]@github.com/x/y",
+        # (f) names without the secret words
+        "PGPASS=x1 SESSIONID=x2 DB_PASS=x3 curl 'https://h/x?sig=x4&X-Amz-Signature=x5' -b connect.sid=x6":
+            "PGPASS=[redacted] SESSIONID=[redacted] DB_PASS=[redacted] curl "
+            "'https://h/x?sig=[redacted]&X-Amz-Signature=[redacted]' -b connect.sid=[redacted]",
+        # key: a name ending in KEY, or holding API_KEY, ACCESS_KEY, PRIVATE_KEY or SECRET_KEY
+        "KEY=k1 SSH_KEY=k2 tls-key=k3 OPENAI_APIKEY=k4 AWS_ACCESS_KEY_ID=k5 PRIVATE_KEY_PEM=k6 SECRET_KEY_BASE=k7 x":
+            "KEY=[redacted] SSH_KEY=[redacted] tls-key=[redacted] OPENAI_APIKEY=[redacted] AWS_ACCESS_KEY_ID=[redacted] "
+            "PRIVATE_KEY_PEM=[redacted] SECRET_KEY_BASE=[redacted] x",
+        # (g) more token shapes, and tokens glued after letters or digits
+        "echo ASIA" + "G" * 16 + " glpat-" + "h" * 20 + " eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln X=abcghp_" + "B" * 36
+        + " foosk-" + "c" * 30: "echo [redacted] [redacted] [redacted] X=abc[redacted] foo[redacted]",
     }
     UNCHANGED = ["mysql -u root -p db", "cp -pr a b", "mkdir -p x", "npx jest src/keyboard.test.ts",
                  "pytest -k test_auth", "gate run --remote auto --wait 'npm test'", "cd ~/desk-something-long-name",
-                 "git push origin HEAD:refs/heads/x", "python3 -m unittest tests.test_resource_gate", ""]
+                 "git push origin HEAD:refs/heads/x", "python3 -m unittest tests.test_resource_gate", "",
+                 "ssh -p 2222 h", "docker run -p 8080:80 -u 1000:1000 img", "git clone https://git@example.com/x",
+                 "curl http://localhost:8080/@scope/pkg", "mysql -u root -p db", "bash -c 'mkdir -p out'",
+                 "git add -p", "pytest -p no:cacheprovider", "echo design=a assign=b passthrough=c",
+                 "KEYBOARD=us MONKEY=1 CACHE_KEY_PREFIX=v1 keymap=dvorak make --sort-keys=name"]
 
     def test_secret_values_are_redacted_and_the_rest_kept(self):
         for command, redacted in self.CASES.items():

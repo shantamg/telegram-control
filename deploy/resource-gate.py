@@ -210,36 +210,182 @@ def write_json(path: Path, data: dict) -> None:
 
 
 REDACTED = "[redacted]"
-_VALUE = r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|'"()<>]+)"""
-_SECRET_WORD = r"(?:secret|token|password|passwd|key|auth|credential|cookie)"
-_SECRET_FLAG = (r"(?:token|password|passwd|pass|secret|api-?key|access-?token|auth-?token|client-?secret|cookie"
-                r"|credentials?|[\w-]+-(?:token|password|secret|key))")
+_R = re.escape(REDACTED)
+_VALUE = r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|'"()<>]+)"""  # a header value: it sits inside quotes
+_SECRET_WORD = (r"(?:secret|token|passw(?:or)?d|pgpass|api[_-]?key|access[_-]?key|private[_-]?key|auth|credential"
+                r"|cookie|sess(?:ion)?[_-]?id)")
+# Words that name a secret only as a whole name or its last part: DB_PASS, ?sig=, X-Amz-Signature, connect.sid,
+# SSH_KEY (but not KEYBOARD, MONKEY or CACHE_KEY_PREFIX)
+_SECRET_TAIL = r"(?:pass|pwd|sig|signature|sid|session|key)"
+_SECRET_NAME = rf"(?:[\w.-]*{_SECRET_WORD}[\w.-]*|(?:[\w.-]*[_.-])?{_SECRET_TAIL})"
+_SECRET_FLAG = (r"(?:token|password|passwd|pass|passin|passout|secret|auth|api[-_]?key|access[-_]?token"
+                r"|auth[-_]?token|client[-_]?secret|cookie|credentials?|[\w-]+[-_](?:token|password|secret|key))")
+# Commands whose `-p <word>` is a path, port, pid or prompt, not a password
+_P_NOT_PASSWORD = re.compile(r"(?:mkdir|cp|mv|scp|ssh|sftp|rsync|ps|pgrep|pkill|git|pytest|docker|podman|kubectl"
+                             r"|nc|install|psql|pg_\w+|mysql\w*|mariadb[\w-]*)")
+_COMMAND_PREFIXES = {"sudo", "env", "nice", "time", "command", "exec", "nohup"}
+_OPENERS = {"'": "'", '"': '"', "$'": "'"}
+
+
+def _quote_at(text: str, end: int) -> str | None:
+    """The quote open at `end`: None, "'", '"' or "$'"."""
+    state, i = None, 0
+    while i < end:
+        c = text[i]
+        if state in (None, '"', "$'") and c == "\\":
+            i += 2
+            continue
+        if state is None:
+            if text.startswith("$'", i):
+                state, i = "$'", i + 2
+                continue
+            if c in "'\"":
+                state = c
+        elif c == _OPENERS[state]:
+            state = None
+        i += 1
+    return state
+
+
+def _closing(text: str, i: int, close: str, escapes: bool) -> int:
+    """The index just past the quote closing at or after `i`; the end of the text when it is never closed."""
+    while i < len(text):
+        if escapes and text[i] == "\\":
+            i += 2
+        elif text[i] == close:
+            return i + 1
+        else:
+            i += 1
+    return len(text)
+
+
+def _word_end(text: str, start: int) -> int:
+    """The end of the shell word starting at `start`: quotes, $'...', escapes and concatenations included. Inside a
+    quoted string (`bash -c '... X=v'`) that string's own closing quote ends the word. A quote never closed runs
+    to the end of the text, as in a command cut at 200 characters."""
+    outer = _quote_at(text, start)
+    close = _OPENERS[outer] if outer else None
+    i = start
+    while i < len(text):
+        c = text[i]
+        if c.isspace() or c in ";&|()<>" or c == close:
+            break
+        if close == '"' and text.startswith('\\"', i):  # an escaped quote inside "...": the inner shell's quote
+            end = text.find('\\"', i + 2)
+            i = len(text) if end < 0 else end + 2
+        elif c == "\\":
+            i += 2
+        elif text.startswith("$'", i):
+            i = _closing(text, i + 2, "'", True)
+        elif c in "'\"":
+            i = _closing(text, i + 1, c, c == '"')
+        else:
+            i += 1
+    return min(i, len(text))
+
+
+def _command_name(text: str, at: int) -> str:
+    start = max(text.rfind(c, 0, at) for c in ";&|(\n'\"`") + 1
+    for word in text[start:at].split():
+        if "=" not in word and word not in _COMMAND_PREFIXES:
+            return word.rsplit("/", 1)[-1]
+    return ""
+
+
+def _whole(word: str, match: re.Match, text: str) -> str:
+    return REDACTED
+
+
+def _after_colon(word: str, match: re.Match, text: str) -> str | None:
+    """curl -u user:password keeps the user; -u root and -u 1000:1000 stay."""
+    quote = word[0] if word[:1] in ("'", '"') and len(word) > 1 and word[-1] == word[0] else ""
+    inner = word[1:-1] if quote else word
+    user, colon, password = inner.partition(":")
+    if not colon or not password or password.isdigit():
+        return None
+    return f"{quote}{user}:{REDACTED}{quote}"
+
+
+def _p_value(word: str, match: re.Match, text: str) -> str | None:
+    """-p <password> (sshpass, many tools), except a number or port and the -p of mkdir, ssh, mysql, ..."""
+    if re.fullmatch(r"[\d.:]+", word) or _P_NOT_PASSWORD.fullmatch(_command_name(text, match.start())):
+        return None
+    return REDACTED
+
+
+def _url_user(match: re.Match) -> str:
+    """https://TOKEN@host: userinfo that is not a plain lowercase user name is a token."""
+    if re.fullmatch(r"[a-z_][a-z0-9_.-]{0,31}", match[2]):
+        return match[0]
+    return f"{match[1]}{REDACTED}@"
+
+
+def _json_value(match: re.Match) -> str:
+    value = match[2]
+    for quote in ('\\"', '"'):
+        if value.startswith(quote):
+            return f"{match[1]}{quote}{REDACTED}{quote}"
+    return f"{match[1]}{REDACTED}"
+
+
+# A match ends where a secret shell word starts; the word, found by _word_end, goes to the function
+_WORD_REDACTIONS = [
+    # NAME=value, --api-key=value, ?token=value: a name holding a secret word
+    (re.compile(rf"(?<![\w.-]){_SECRET_NAME}=", re.I), _whole),
+    # --token value, -password value (not --token --next-flag)
+    (re.compile(rf"(?<![\w-])--?{_SECRET_FLAG}\s+(?!-)", re.I), _whole),
+    # openssl's pass:value
+    (re.compile(r"(?<![\w-])pass:", re.I), _whole),
+    (re.compile(r"(?<![\w-])(?:-u\s*|--user(?:\s+|=))(?!-)"), _after_colon),
+    (re.compile(r"(?<![\w-])-p\s+(?!-)"), _p_value),
+]
 _REDACTIONS = [
-    # scheme://user:password@host keeps the user
-    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@'\"]+:)[^\s@/'\"]+(@)", re.I), rf"\g<1>{REDACTED}\g<2>"),
-    # NAME=value, --api-key=value, ?token=value: a name holding one of the secret words
-    (re.compile(rf"(\b[\w.-]*{_SECRET_WORD}[\w.-]*=){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
-    # --token value (not --token --next-flag)
-    (re.compile(rf"((?<![\w-])--{_SECRET_FLAG}\s+)(?!-){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
+    # scheme://user:password@host keeps the user; the password may hold @ or /, but host:port/path is no password
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@'\"]+:)(?:[^\s'\"/]*|(?!\d+/)[^\s'\"]*)@", re.I),
+     rf"\g<1>{REDACTED}@"),
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://)([^\s:/@'\"]+)@", re.I), _url_user),
+    # JSON "password": "value", bare values and \"escaped\" JSON inside a double-quoted argument too
+    (re.compile(rf'("{_SECRET_NAME}"\s*:\s*)({_R}|"(?:[^"\\]|\\.)*"?|[^\s,}}\]\'"]+)', re.I), _json_value),
+    (re.compile(rf'(\\"{_SECRET_NAME}\\"\s*:\s*)({_R}|\\"(?:(?!\\")[^"])*(?:\\")?|[^\s,}}\]\\\'"]+)', re.I), _json_value),
     # Header-style `X-Api-Key: value`, `Authorization: Basic value`
     (re.compile(rf"(\b[\w-]*{_SECRET_WORD}[\w-]*:\s*(?:(?:Bearer|Basic|Token)\s+)?)(?!//)"
-                rf"(?!{re.escape(REDACTED)})(?!(?:Bearer|Basic|Token)\s){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
-    (re.compile(rf"(\bBearer\s+)(?!{re.escape(REDACTED)})[^\s'\"]+", re.I), rf"\g<1>{REDACTED}"),
-    (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}"
-                r"|xox[abpr]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16})"), REDACTED),
+                rf"(?!{_R})(?!(?:Bearer|Basic|Token)\s){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
+    (re.compile(rf"(\bBearer\s+)(?!{_R})[^\s'\"]+", re.I), rf"\g<1>{REDACTED}"),
+    # Token shapes, also glued to what comes before (X=abcghp_...)
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{20,}"
+                r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]*?[A-Za-z0-9]{20}[A-Za-z0-9_-]*"
+                r"|xox[abpr]-[A-Za-z0-9-]{8,}|A(?:KI|SI)A[0-9A-Z]{16}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]*"), REDACTED),
 ]
-_MYSQL = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb[\w-]*)\b")
-_MYSQL_PASSWORD = re.compile(rf"((?<![\w-])-p)(?!{re.escape(REDACTED)})[^\s;&|]+")
+_GLUED_P = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb[\w-]*|sshpass)\b")
+_GLUED_PASSWORD = re.compile(rf"((?<![\w-])-p)(?!{_R})[^\s;&|]+")
+
+
+def _redact_words(pattern: re.Pattern, replace, text: str) -> str:
+    out, pos = [], 0
+    for match in pattern.finditer(text):
+        if match.start() < pos:
+            continue
+        end = _word_end(text, match.end())
+        word = text[match.end():end]
+        new = replace(word, match, text) if word else None
+        if new is not None:
+            out.append(text[pos:match.end()] + new)
+            pos = end
+    return "".join(out) + text[pos:]
 
 
 def redact(command: str) -> str:
-    """The command with secret values replaced by [redacted]: assignments and flags named for a secret, a URL's
-    password, Bearer tokens, known token shapes, and mysql's -p<password>. Names, flags and the rest of the line
-    stay, so two runs that differ only in a secret record the same command. Idempotent."""
+    """The command with secret values replaced by [redacted]: the whole shell word after a secret-named assignment
+    or flag, curl -u's and a URL's password, a token in a URL, JSON secret keys' values, Bearer tokens, known token
+    shapes, and -p<password> for mysql and sshpass. Names, flags and the rest of the line stay, so two runs that
+    differ only in a secret record the same command. Idempotent. Not caught: a secret that is only a positional
+    argument or input (SQL in a heredoc, `gh secret set --body v`, `echo v | docker login --password-stdin`)."""
     for pattern, replacement in _REDACTIONS:
         command = pattern.sub(replacement, command)
-    if _MYSQL.search(command):
-        command = _MYSQL_PASSWORD.sub(rf"\g<1>{REDACTED}", command)
+    for pattern, replace in _WORD_REDACTIONS:
+        command = _redact_words(pattern, replace, command)
+    if _GLUED_P.search(command):
+        command = _GLUED_PASSWORD.sub(rf"\g<1>{REDACTED}", command)
     return command
 
 
