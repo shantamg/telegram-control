@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -912,9 +913,23 @@ REMOTE_TREE_FILES = 50_000
 REMOTE_MAX_STAGED = 16
 REMOTE_SPEC_BYTES = 16 << 10
 REMOTE_MAX_RUN_S = 4 * 3600
+REMOTE_WORKSPACE_BYTES = 768 << 20
+REMOTE_JOB_ROOT = Path("/work")
+REMOTE_LOG_BYTES = 8 << 20
+REMOTE_OUTPUT_EXCEEDED = 125
 # Tests that ask git about their checkout get a one-commit repo of the shipped tree (its HEAD is not the caller's).
-SNAPSHOT = ('(cd "$1" && git init -q && git add -A && git -c user.name=gate -c user.email=gate@localhost '
-            'commit -q --no-verify -m "gate run --remote snapshot") >/dev/null 2>&1')
+SNAPSHOT = """
+set -eu
+mkdir -p "$1/home" "$1/tmp" "$1/tree"
+if ! (cp -RP "$1/input/." "$1/tree" && cd "$1/tree" && git init -q && git add -A &&
+      git -c user.name=gate -c user.email=gate@localhost commit -q --allow-empty --no-verify -m "gate run --remote snapshot"); then
+    echo 'gate: could not initialize the size-limited remote workspace' >&2
+    exit 1
+fi
+cd "$1/tree/$2"
+exec /bin/sh -c "$3"
+"""
+
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}-[0-9a-f]{8}")
 # Only these /etc entries are visible in the sandbox; /etc also holds service credentials.
 SANDBOX_ETC = ["passwd", "group", "hosts", "resolv.conf", "nsswitch.conf", "localtime", "ssl", "ca-certificates",
@@ -1127,18 +1142,18 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
 
 # The destination runs `remote-v2 OP RUN_ID ...` using its own installation.
 
-def sandbox_argv(work: Path, cwd: Path, limits: tuple[int, int] | None = None) -> list[str] | None:
+def sandbox_argv(work: Path, limits: tuple[int, int] | None = None) -> list[str] | None:
     """bwrap, started with an empty environment, with only /usr, a few /etc files and the scratch dir, and no
     network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible.
     limits (address-space bytes, processes) become the command's RLIMIT_AS and RLIMIT_NPROC: RLIMIT_NPROC counts
     the sandbox's own user namespace, so it is per run."""
-    env = {"PATH": REMOTE_PATH, "HOME": str(work / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+    env = {"PATH": REMOTE_PATH, "HOME": str(REMOTE_JOB_ROOT / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return None
     argv = ["env", "-i", bwrap, "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
-            "--tmpfs", "/tmp", "--dir", "/etc"]
+            "--dir", "/etc"]
     for name in SANDBOX_ETC:
         argv += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
     node = shutil.which("node", path=REMOTE_PATH)
@@ -1149,7 +1164,11 @@ def sandbox_argv(work: Path, cwd: Path, limits: tuple[int, int] | None = None) -
             argv += ["--ro-bind", str(root), str(root)]
     # --unshare-all less the cgroup namespace, so the command can see which unit holds it; the user namespace is
     # required (not -try), since RLIMIT_NPROC would otherwise count every process of the user on the host.
-    argv += ["--bind", str(work), str(work), "--chdir", str(cwd), "--unshare-user", "--unshare-ipc", "--unshare-pid",
+    root = REMOTE_JOB_ROOT
+    argv += ["--size", str(REMOTE_WORKSPACE_BYTES), "--tmpfs", str(root),
+             "--ro-bind", str(work / "tree"), str(root / "input"), "--symlink", str(root / "tmp"), "/tmp",
+             "--remount-ro", "/", "--remount-ro", "/dev", "--remount-ro", "/proc", "--chdir", str(root),
+             "--unshare-user", "--disable-userns", "--unshare-ipc", "--unshare-pid",
              "--unshare-net", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv"]
     for key, value in env.items():
         argv += ["--setenv", key, value]
@@ -1161,11 +1180,14 @@ def sandbox_argv(work: Path, cwd: Path, limits: tuple[int, int] | None = None) -
 def sandbox_problem() -> str:
     """Why the sandbox cannot run a command here; "" when it can."""
     with tempfile.TemporaryDirectory() as directory:
-        argv = sandbox_argv(Path(directory), Path(directory), (1 << 30, 64))  # prlimit included
+        work = Path(directory)
+        (work / "tree").mkdir()
+        argv = sandbox_argv(work, (1 << 30, 64))  # prlimit included
         if argv is None:
             return "no bwrap"
         try:
-            done = subprocess.run([*argv, "true"], capture_output=True, timeout=20)  # macOS has no /bin/true
+            done = subprocess.run([*argv, "/bin/sh", "-c", SNAPSHOT, "sh", str(REMOTE_JOB_ROOT), ".", "true"],
+                                  capture_output=True, timeout=20)
         except (OSError, subprocess.SubprocessError) as exc:
             return f"sandbox: {exc}"
         why = done.stderr.decode(errors="replace").strip().splitlines()
@@ -1196,29 +1218,75 @@ def caller_gone(base: Path) -> bool:
         return True  # the caller has cleaned the run dir
 
 
-def supervise(proc: subprocess.Popen, base: Path, log, stopped: list[int], done=lambda: False,
+class RemoteLog:
+    """Drain job output through the supervisor, with one byte budget for both pipes and diagnostics."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.pipes = selectors.DefaultSelector()
+        self.notice = f"\ngate: remote output exceeded the {REMOTE_LOG_BYTES}-byte log limit.\n".encode()
+        self.remaining = REMOTE_LOG_BYTES - len(self.notice)
+        self.exceeded = False
+
+    def start(self, argv, **kwargs):
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, **kwargs)
+        self.pipes.register(proc.stdout, selectors.EVENT_READ)
+        return proc
+
+    def pump(self, timeout=0):
+        events = self.pipes.select(timeout)
+        for key, _ in events:
+            chunk = os.read(key.fd, 64 << 10)
+            if chunk:
+                self.write(chunk)
+            else:
+                self.pipes.unregister(key.fileobj)
+                key.fileobj.close()
+        return bool(events)
+
+    def write(self, data):
+        if self.exceeded:
+            return
+        accepted = data[:self.remaining]
+        self.stream.write(accepted)
+        self.remaining -= len(accepted)
+        if len(accepted) < len(data):
+            self.stream.write(self.notice)
+            self.exceeded = True
+        self.stream.flush()
+
+    def close(self):
+        for key in self.pipes.get_map().values():
+            key.fileobj.close()
+        self.pipes.close()
+
+
+def supervise(proc: subprocess.Popen, base: Path, log: RemoteLog, stopped: list[int], done=lambda: False,
               lost=lambda: "") -> int | None:
-    """Wait for proc and return its exit code, or None as soon as done() is true. A signal to the runner, a caller
-    that stopped polling or a lost() reason ends proc: SIGTERM, then SIGKILL 20 s later."""
+    """Report and end only the run if its caller, admission or output budget is lost."""
     stopped_at = None
     while True:
-        try:
-            code = proc.wait(timeout=1)
+        log.pump(0.2)
+        code = proc.poll()
+        if code is not None:
+            while not log.exceeded and log.pump():
+                pass  # deliver any output queued before the command exited
+            if log.exceeded:
+                return REMOTE_OUTPUT_EXCEEDED
             return 128 - code if code < 0 else code
-        except subprocess.TimeoutExpired:
-            pass
-        if stopped_at is None and done():
-            return None
         why = "" if stopped_at is not None else (
+            "the remote output budget was exhausted" if log.exceeded else
             "the runner was signalled" if stopped else
             f"the caller stopped polling for {HEARTBEAT_S:.0f}s" if caller_gone(base) else lost())
         if why:
             log.write(f"\ngate: {why}; ending the run.\n".encode())
-            log.flush()
             proc.terminate()
-            stopped_at = time.time()
-        elif stopped_at is not None and time.time() - stopped_at > 20:
+            stopped_at = time.monotonic()
+        elif stopped_at is not None and time.monotonic() - stopped_at > 20:
             proc.kill()
+        elif stopped_at is None and done():
+            return None
 
 
 def remote_exec(base: Path) -> int:
@@ -1235,20 +1303,21 @@ def remote_exec(base: Path) -> int:
     (base / "pid").write_text(str(os.getpid()))
     spec = json.loads((base / "spec.json").read_text())
     work = base / "work"
-    code, holder = 1, None
+    code, holder, log = 1, None, None
     stopped: list[int] = []
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: stopped.append(number))
     cfg = settings()
     try:
-        with (base / "log").open("ab") as log:
+        with (base / "log").open("ab") as stream:
+            log = RemoteLog(stream)
             gate = HOME / ".local/bin/gate"
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
                     *installed_remote_command("hold", base.name)]
             env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
             env.pop(NESTED, None)
-            holder = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
+            holder = log.start(argv, env=env)
             code = supervise(holder, base, log, stopped, done=(base / "held").exists)
             if code is not None:  # refused (75, relayed), or ended before the slot was taken
                 return code
@@ -1262,8 +1331,7 @@ def remote_exec(base: Path) -> int:
                 log.write(b"gate: stopped before starting the remote command.\n")
                 code = 1
                 return code
-            child = subprocess.Popen(installed_remote_command("job", base.name),
-                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            child = log.start(installed_remote_command("job", base.name))
             code = supervise(child, base, log, stopped,
                              lost=lambda: f"{HOST}'s gate let go of the slot" if holder.poll() is not None else "")
             if code == 124:
@@ -1273,6 +1341,8 @@ def remote_exec(base: Path) -> int:
                 log.write(f"\ngate: note: the command hit the {cap:g} GB memory cap on {HOST}.\n".encode())
         return code
     finally:
+        if log is not None:
+            log.close()
         try:
             (base / "release").touch()
         except OSError:
@@ -1307,12 +1377,10 @@ def remote_job(base: Path) -> int:
     holder = int((base / "held").read_text())
     if OFF.exists() or not alive(holder) or (base / "release").exists():
         raise ValueError("remote job has no active resource admission")
-    sandbox = sandbox_argv(work, work / "tree" / spec["cwd"],
-                           (memory_bytes(cfg["remote_memory_max"]), int(cfg["remote_tasks_max"])))
+    sandbox = sandbox_argv(work, (memory_bytes(cfg["remote_memory_max"]), int(cfg["remote_tasks_max"])))
     if sandbox is None:
         raise ValueError("no bwrap on this host")
-    argv = [*sandbox, "/bin/sh", "-c", f"{SNAPSHOT}\nexec /bin/sh -c \"$2\"", "sh",
-            str(work / "tree"), spec["command"]]
+    argv = [*sandbox, "/bin/sh", "-c", SNAPSHOT, "sh", str(REMOTE_JOB_ROOT), spec["cwd"], spec["command"]]
     return remote_limit(spec["limit_s"], argv)
 
 
@@ -1484,7 +1552,7 @@ def unpack_remote_tree(base: Path) -> None:
     check_remote_disk(base, REMOTE_EXPANDED_BYTES)
     work = base / "work"
     expanded = 0
-    (work / "home").mkdir(parents=True)
+    (work / "tree").mkdir(parents=True)
     with tarfile.open(base / "tree.tgz", mode="r|gz") as tar:
         seen = set()
         for member in tar:

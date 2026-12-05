@@ -3623,8 +3623,12 @@ and runs CMD there, in that host's own gate:
   (WebAssembly included) runs under 2 GB there.
 - **Output and exit code:** `hc exec` buffers output and stops at 600 s, so
   the caller polls (`remote-v2 poll <offset>`, 0.2–1 s) and prints the log as
-  it grows. The exit code is the command's; 124 is the time limit (default 30
-  minutes, `remote_time_limit_minutes`), 137 a runner that died without one.
+  it grows. The supervisor captures stdout and stderr through pipes and
+  limits the combined log to 8 MiB including its final limit message. When
+  output exceeds the budget, it stops the job and returns 125 with that
+  message. Otherwise the exit code is the command's; 124 is the time limit
+  (default 30 minutes, `remote_time_limit_minutes`), 137 a runner that died
+  without one.
   The installed runner sends SIGTERM at the job time limit and SIGKILL ten
   seconds later if necessary, returning 124.
 - **A caller that goes away:** every poll touches the run dir's `heartbeat`.
@@ -3647,9 +3651,9 @@ The bots host production desks and credentials, so the command runs in
 environment, with new user, PID, IPC, UTS and network namespaces (no
 network; `--unshare-all` less the cgroup namespace, so `/proc/self/cgroup`
 inside shows the run's unit), `--clearenv` with
-only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<run>/work/home`,
-`TMPDIR=/tmp` and `LANG`, `/usr` read-only, a private `/tmp`, `/proc` and
-`/dev`, the run's work dir, and only these `/etc` entries: passwd, group,
+only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=/work/home`,
+`TMPDIR=/tmp` and `LANG`, `/usr` read-only, `/proc` and `/dev` read-only,
+a size-capped workspace and only these `/etc` entries: passwd, group,
 hosts, resolv.conf, nsswitch.conf, localtime, ssl, ca-certificates,
 alternatives, ld.so.*, os-release, mime.types. When `node` on that PATH
 resolves outside `/usr` (mmc-bot: `/usr/local/bin/node` links to
@@ -3658,8 +3662,15 @@ parent of its `bin`) is bound read-only, never the rest of `/opt`; on mmc-bot
 it holds node, npm, corepack, pnpm, agent-browser and Claude Code, owned by
 `ubuntu`, and no credentials (npm's own `.npmrc` is empty). lovely-bot's node
 is `/usr/bin/node`. Nothing else of `/home`, `/etc`, `/run` or `/var` exists
-inside. Without a working `bwrap` a host refuses remote
-runs. Tests supply a separate fake installed runner.
+inside. The staged tree is a read-only mount at `/work/input`. The sandbox
+copies it to `/work/tree` before initializing Git and running the command.
+The worktree, Git data, HOME, and `/tmp` (linked to `/work/tmp`) share one
+768 MiB tmpfs. The namespace root is read-only and nested user namespaces
+are disabled. This replaces writable host scratch space with bounded memory
+that counts toward the job's cgroup cap. Large tests may run out of workspace
+or reach that combined memory cap sooner. Without a working `bwrap` with
+size-limited tmpfs support a host refuses remote runs. Tests supply a separate
+fake installed runner.
 `gate run --remote --net` is refused ("remote runs have no network; run
 locally if a test needs it"): `--share-net` would share the host's network
 namespace, and with it the EC2 metadata service and the instance role's
