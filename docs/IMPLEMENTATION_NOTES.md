@@ -2616,45 +2616,54 @@ has not polled for 30 s (`stale_wait_s`, a suspended or hung one) loses its
 place in the queue. Both must be positive numbers with the poll below the stale
 limit; otherwise the gate warns on stderr and uses 5 and 30.
 
-The command a lease or wait marker records, and so every `gate status` and
-refusal that shows it, passes through `redact` first. It replaces the whole
-shell word (quotes, `$'...'`, escapes and glued pieces included; a quote never
-closed, as in a command cut at 200 characters, runs to the end) after an
-assignment whose name holds secret, token, password, passwd, pgpass, api_key,
-access_key, private_key, auth, credential, cookie or sessionid, or ends in key,
-pass, pwd, sig, signature, sid or session (`FOO_SECRET=…`, `SSH_KEY=…`,
-`--api_key=…`, `?sig=…`, `connect.sid=…`; not `KEYBOARD=` or
-`CACHE_KEY_PREFIX=`); after
-`--token`, `-password`, `--api_key`, `--auth`, `-pass`, `-passin` and other
-secret-named flags, one dash or two; openssl's `pass:…`; `-p <word>` unless the
-command is mkdir, ssh, git, docker, mysql and the like or the word is a number
-or port. It also redacts curl's `-u user:…`, the value of a JSON key named for a
-secret (`"password":"…"`, bare or `\"escaped\"`), a URL's password even when it
-holds `@` or `/`, a whole URL userinfo that is not a plain lowercase user name
-(`https://TOKEN@host`), `X-Api-Key: …` and `Bearer …`, `-p<password>` for mysql
-and sshpass, and the token shapes `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
-`github_pat_`, `glpat-`, `sk-`, `xox[abpr]-`, `AKIA…`/`ASIA…` and JWTs
-(`eyJ….eyJ….…`), also when glued after letters or digits. Each becomes
-`[redacted]` and
-the rest of the line stays, so runs that differ only in a secret record the
-same command. It redacts before the 200-character cut, so a cut never leaves
-part of a token, and it is idempotent. Known limit: a secret that is only a
-positional argument or input is not recognized: SQL in a heredoc
-(`PASSWORD '…'`), `gh secret set --body …`, `echo … | docker login
---password-stdin`. The rules lean to over-redaction: on mmc-bot, cleaning the
-old `memory.jsonl` (2296 lines, owner-approved, 2026-12-05) changed 142 lines:
-8 secret-named assignments, 131 `…key…=` values and 3 `-p` words. That run
-used an earlier rule matching any name containing "key"; the rule is now
-narrowed as above. `gate job` names its systemd unit
+A lease or wait marker, and so every `gate status` line and refusal that shows
+another run, stores no command text, only `command_summary`: the program's
+basename, up to two more words, and `sha:` with the first 10 hex digits of the
+SHA-256 of the whole command line, for example `npm run test sha:…`,
+`python3 -m sha:…`, `bash -c sha:…`, `git push origin sha:…`. It skips leading
+`NAME=value` words, the wrappers env, sudo, nice, `timeout N`, flock, nohup and
+the others classification knows, and `cd` commands; `$(…)` and backticks are
+dropped first. A following word is kept only if it matches
+`[a-z][a-z._-]{0,30}` (no digits, `=` or `:`); a one-letter flag (`-m`, `-p`)
+is kept and ends the summary, so a flag's value never follows; `sh`/`bash -c`
+keeps only `-c`; echo and printf keep no word. Runs that differ only in a
+secret show the same words and different hashes; the hash matches a run
+against a command line its author still has.
+
+Why not redact: the earlier version replaced secret-shaped values with
+`[redacted]`. Two adversarial rounds found 21 of 50 new shapes leaking
+(`PASSPHRASE`, JSON arrays, `$(…)`, token prefixes, …) and inputs that took
+16 s, so on 2026-12-05 the gate stopped storing the text. Classification and the refusal's suggested `gate run` line still
+use the raw command, in memory and on the caller's own stderr. What still holds
+the raw command while a run lives: the process's own argv; for `gate job`, its
+transient systemd unit under `/run/user` (mode 0700, removed with the unit);
+for a remote run, its `spec.json` (mode 0600, removed with the run directory)
+and the holder's `GATE_REMOTE_COMMAND` environment. `gate job` names its unit
 `gate job <name>`, because systemd-run's default description, the full command
-line, goes to the journal. A remote run's `spec.json` must hold the real
-command to run it; it is written mode 0600 (the remote side runs under umask
-077) and removed with the run directory. `scripts/redact-gate-memory.py <file>`
-applies the same redaction once to a `memory.jsonl` written by an earlier gate:
-in place, atomically, mode 0600, printing only how many lines changed; a backup
-only with `--backup`, since it keeps the secrets. Verified with
-`tests/test_resource_gate.py` (`RedactTest` and a real `gate run` reading its
-own lease), on lovely-bot through `gate run --remote`.
+line, goes to the journal.
+
+`scripts/redact-gate-memory.py <file>` is the one-time cleanup of a
+`memory.jsonl` written by an earlier gate (run on mmc-bot, owner-approved,
+2026-12-05: 142 of 2296 lines changed). It holds the old `redact`, now only
+there: in place, atomically, mode 0600, printing only how many lines changed;
+a backup only with `--backup`. Each field is cut to 4 KB before and after
+redacting, the quote scan continues from the previous match instead of
+restarting, and the header pattern anchors at a word start, so the worst
+adversarial 4 KB field takes about 0.4 s (it took 16 s). It repeats a pass
+until nothing changes, which makes it idempotent (0 of 20 000 fuzzed inputs
+change on a second run). Round two added `$(…)` and backticks running to the
+end of the word, an empty URL user (`redis://:…@`), and `npm_`, `hf_`,
+`AIza`, `sk_live_`/`rk_test_`, `xapp-`, `pypi-`, `xoxe-`/`xoxs-`. Documented
+limits, not fixed: unknown names (`PASSPHRASE`, `SIGNING_KEY_PEM`,
+`DB_PASS_PLAIN`, `-P`), JSON arrays, nested escapes and `\u`-escaped keys,
+userinfo without a scheme, the `'"'"'` trick inside `bash -c`, positional
+secrets and heredocs; and over-redaction of `cargo test -p crate`,
+`TOKENIZERS_PARALLELISM=false` and `name:value` words whose name holds auth or
+token. Verified with `tests/test_resource_gate.py`: `SummaryTest` runs the
+verifier's two harnesses (130 commands, invented secrets) through
+`lease_record`, with and without `GATE_REMOTE_COMMAND`, a written wait marker
+and the `gate status` line, and finds none of their secrets; a real `gate run`
+reads its own lease and sees only `sh -c sha:…`.
 
 The hook denies an unwrapped heavy command with the exact `gate run '<cmd>'`
 to run instead; when the host is full it returns the refusal: host numbers,

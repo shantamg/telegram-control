@@ -209,191 +209,11 @@ def write_json(path: Path, data: dict) -> None:
     os.replace(staged, path)
 
 
-REDACTED = "[redacted]"
-_R = re.escape(REDACTED)
-_VALUE = r"""(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s;&|'"()<>]+)"""  # a header value: it sits inside quotes
-_SECRET_WORD = (r"(?:secret|token|passw(?:or)?d|pgpass|api[_-]?key|access[_-]?key|private[_-]?key|auth|credential"
-                r"|cookie|sess(?:ion)?[_-]?id)")
-# Words that name a secret only as a whole name or its last part: DB_PASS, ?sig=, X-Amz-Signature, connect.sid,
-# SSH_KEY (but not KEYBOARD, MONKEY or CACHE_KEY_PREFIX)
-_SECRET_TAIL = r"(?:pass|pwd|sig|signature|sid|session|key)"
-_SECRET_NAME = rf"(?:[\w.-]*{_SECRET_WORD}[\w.-]*|(?:[\w.-]*[_.-])?{_SECRET_TAIL})"
-_SECRET_FLAG = (r"(?:token|password|passwd|pass|passin|passout|secret|auth|api[-_]?key|access[-_]?token"
-                r"|auth[-_]?token|client[-_]?secret|cookie|credentials?|[\w-]+[-_](?:token|password|secret|key))")
-# Commands whose `-p <word>` is a path, port, pid or prompt, not a password
-_P_NOT_PASSWORD = re.compile(r"(?:mkdir|cp|mv|scp|ssh|sftp|rsync|ps|pgrep|pkill|git|pytest|docker|podman|kubectl"
-                             r"|nc|install|psql|pg_\w+|mysql\w*|mariadb[\w-]*)")
-_COMMAND_PREFIXES = {"sudo", "env", "nice", "time", "command", "exec", "nohup"}
-_OPENERS = {"'": "'", '"': '"', "$'": "'"}
-
-
-def _quote_at(text: str, end: int) -> str | None:
-    """The quote open at `end`: None, "'", '"' or "$'"."""
-    state, i = None, 0
-    while i < end:
-        c = text[i]
-        if state in (None, '"', "$'") and c == "\\":
-            i += 2
-            continue
-        if state is None:
-            if text.startswith("$'", i):
-                state, i = "$'", i + 2
-                continue
-            if c in "'\"":
-                state = c
-        elif c == _OPENERS[state]:
-            state = None
-        i += 1
-    return state
-
-
-def _closing(text: str, i: int, close: str, escapes: bool) -> int:
-    """The index just past the quote closing at or after `i`; the end of the text when it is never closed."""
-    while i < len(text):
-        if escapes and text[i] == "\\":
-            i += 2
-        elif text[i] == close:
-            return i + 1
-        else:
-            i += 1
-    return len(text)
-
-
-def _word_end(text: str, start: int) -> int:
-    """The end of the shell word starting at `start`: quotes, $'...', escapes and concatenations included. Inside a
-    quoted string (`bash -c '... X=v'`) that string's own closing quote ends the word. A quote never closed runs
-    to the end of the text, as in a command cut at 200 characters."""
-    outer = _quote_at(text, start)
-    close = _OPENERS[outer] if outer else None
-    i = start
-    while i < len(text):
-        c = text[i]
-        if c.isspace() or c in ";&|()<>" or c == close:
-            break
-        if close == '"' and text.startswith('\\"', i):  # an escaped quote inside "...": the inner shell's quote
-            end = text.find('\\"', i + 2)
-            i = len(text) if end < 0 else end + 2
-        elif c == "\\":
-            i += 2
-        elif text.startswith("$'", i):
-            i = _closing(text, i + 2, "'", True)
-        elif c in "'\"":
-            i = _closing(text, i + 1, c, c == '"')
-        else:
-            i += 1
-    return min(i, len(text))
-
-
-def _command_name(text: str, at: int) -> str:
-    start = max(text.rfind(c, 0, at) for c in ";&|(\n'\"`") + 1
-    for word in text[start:at].split():
-        if "=" not in word and word not in _COMMAND_PREFIXES:
-            return word.rsplit("/", 1)[-1]
-    return ""
-
-
-def _whole(word: str, match: re.Match, text: str) -> str:
-    return REDACTED
-
-
-def _after_colon(word: str, match: re.Match, text: str) -> str | None:
-    """curl -u user:password keeps the user; -u root and -u 1000:1000 stay."""
-    quote = word[0] if word[:1] in ("'", '"') and len(word) > 1 and word[-1] == word[0] else ""
-    inner = word[1:-1] if quote else word
-    user, colon, password = inner.partition(":")
-    if not colon or not password or password.isdigit():
-        return None
-    return f"{quote}{user}:{REDACTED}{quote}"
-
-
-def _p_value(word: str, match: re.Match, text: str) -> str | None:
-    """-p <password> (sshpass, many tools), except a number or port and the -p of mkdir, ssh, mysql, ..."""
-    if re.fullmatch(r"[\d.:]+", word) or _P_NOT_PASSWORD.fullmatch(_command_name(text, match.start())):
-        return None
-    return REDACTED
-
-
-def _url_user(match: re.Match) -> str:
-    """https://TOKEN@host: userinfo that is not a plain lowercase user name is a token."""
-    if re.fullmatch(r"[a-z_][a-z0-9_.-]{0,31}", match[2]):
-        return match[0]
-    return f"{match[1]}{REDACTED}@"
-
-
-def _json_value(match: re.Match) -> str:
-    value = match[2]
-    for quote in ('\\"', '"'):
-        if value.startswith(quote):
-            return f"{match[1]}{quote}{REDACTED}{quote}"
-    return f"{match[1]}{REDACTED}"
-
-
-# A match ends where a secret shell word starts; the word, found by _word_end, goes to the function
-_WORD_REDACTIONS = [
-    # NAME=value, --api-key=value, ?token=value: a name holding a secret word
-    (re.compile(rf"(?<![\w.-]){_SECRET_NAME}=", re.I), _whole),
-    # --token value, -password value (not --token --next-flag)
-    (re.compile(rf"(?<![\w-])--?{_SECRET_FLAG}\s+(?!-)", re.I), _whole),
-    # openssl's pass:value
-    (re.compile(r"(?<![\w-])pass:", re.I), _whole),
-    (re.compile(r"(?<![\w-])(?:-u\s*|--user(?:\s+|=))(?!-)"), _after_colon),
-    (re.compile(r"(?<![\w-])-p\s+(?!-)"), _p_value),
-]
-_REDACTIONS = [
-    # scheme://user:password@host keeps the user; the password may hold @ or /, but host:port/path is no password
-    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^\s:/@'\"]+:)(?:[^\s'\"/]*|(?!\d+/)[^\s'\"]*)@", re.I),
-     rf"\g<1>{REDACTED}@"),
-    (re.compile(r"(\b[a-z][a-z0-9+.-]*://)([^\s:/@'\"]+)@", re.I), _url_user),
-    # JSON "password": "value", bare values and \"escaped\" JSON inside a double-quoted argument too
-    (re.compile(rf'("{_SECRET_NAME}"\s*:\s*)({_R}|"(?:[^"\\]|\\.)*"?|[^\s,}}\]\'"]+)', re.I), _json_value),
-    (re.compile(rf'(\\"{_SECRET_NAME}\\"\s*:\s*)({_R}|\\"(?:(?!\\")[^"])*(?:\\")?|[^\s,}}\]\\\'"]+)', re.I), _json_value),
-    # Header-style `X-Api-Key: value`, `Authorization: Basic value`
-    (re.compile(rf"(\b[\w-]*{_SECRET_WORD}[\w-]*:\s*(?:(?:Bearer|Basic|Token)\s+)?)(?!//)"
-                rf"(?!{_R})(?!(?:Bearer|Basic|Token)\s){_VALUE}", re.I), rf"\g<1>{REDACTED}"),
-    (re.compile(rf"(\bBearer\s+)(?!{_R})[^\s'\"]+", re.I), rf"\g<1>{REDACTED}"),
-    # Token shapes, also glued to what comes before (X=abcghp_...)
-    (re.compile(r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{20,}"
-                r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]*?[A-Za-z0-9]{20}[A-Za-z0-9_-]*"
-                r"|xox[abpr]-[A-Za-z0-9-]{8,}|A(?:KI|SI)A[0-9A-Z]{16}|eyJ[\w-]+\.eyJ[\w-]+\.[\w-]*"), REDACTED),
-]
-_GLUED_P = re.compile(r"(?<![\w-])(?:mysql\w*|mariadb[\w-]*|sshpass)\b")
-_GLUED_PASSWORD = re.compile(rf"((?<![\w-])-p)(?!{_R})[^\s;&|]+")
-
-
-def _redact_words(pattern: re.Pattern, replace, text: str) -> str:
-    out, pos = [], 0
-    for match in pattern.finditer(text):
-        if match.start() < pos:
-            continue
-        end = _word_end(text, match.end())
-        word = text[match.end():end]
-        new = replace(word, match, text) if word else None
-        if new is not None:
-            out.append(text[pos:match.end()] + new)
-            pos = end
-    return "".join(out) + text[pos:]
-
-
-def redact(command: str) -> str:
-    """The command with secret values replaced by [redacted]: the whole shell word after a secret-named assignment
-    or flag, curl -u's and a URL's password, a token in a URL, JSON secret keys' values, Bearer tokens, known token
-    shapes, and -p<password> for mysql and sshpass. Names, flags and the rest of the line stay, so two runs that
-    differ only in a secret record the same command. Idempotent. Not caught: a secret that is only a positional
-    argument or input (SQL in a heredoc, `gh secret set --body v`, `echo v | docker login --password-stdin`)."""
-    for pattern, replacement in _REDACTIONS:
-        command = pattern.sub(replacement, command)
-    for pattern, replace in _WORD_REDACTIONS:
-        command = _redact_words(pattern, replace, command)
-    if _GLUED_P.search(command):
-        command = _GLUED_PASSWORD.sub(rf"\g<1>{REDACTED}", command)
-    return command
-
-
 def lease_record(pool: str, name: str, command: str, slot: int | None = None) -> dict:
-    """A lease or wait marker. Its command is redacted before it is cut, so a cut never leaves part of a secret."""
+    """A lease or wait marker. It holds the command's summary, never its text: see command_summary."""
     return {
         "pool": pool, "slot": slot, "pid": os.getpid(), "terminal": os.environ.get("HC_TERMINAL_ID", ""),
-        "name": name, "command": redact(os.environ.get("GATE_REMOTE_COMMAND", command))[:200], "cwd": os.getcwd(),
+        "name": name, "command": command_summary(os.environ.get("GATE_REMOTE_COMMAND", command)), "cwd": os.getcwd(),
         "started": time.time(), "source": os.environ.get("GATE_SOURCE", ""),  # "host:worktree" of a --remote caller
     }
 
@@ -741,6 +561,53 @@ def classify(command: str) -> str | None:
     return worst
 
 
+# ---------------------------------------------------------------- what a lease records of a command
+
+# A secret can sit anywhere in a command line, so the gate stores no command text: only what names the work.
+WRAPPERS = {**PREFIXES, "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "--user", "--group"}}
+SUMMARY_PROGRAM = re.compile(r"[A-Za-z0-9][\w.+-]{0,30}")
+# A subcommand-like word (test, push, run); no digits, so no token or version-like value passes
+SUMMARY_WORD = re.compile(r"[a-z][a-z._-]{0,30}")
+
+
+def command_summary(command: str) -> str:
+    """The program, up to two subcommand-like words after it, and a hash of the whole line: `npm run test
+    sha:0123456789`, `python3 -m sha:…`, `bash -c sha:…`. Leading NAME=value words, wrappers (env, sudo, nice,
+    timeout N, ...) and `cd` commands are skipped. A word stops the summary unless it matches SUMMARY_WORD; a
+    one-letter flag is kept and ends it, so a flag's value never follows. echo and printf keep no words."""
+    digest = "sha:" + hashlib.sha256(command.encode("utf-8", "surrogateescape")).hexdigest()[:10]
+    text = command
+    while SUBSTITUTION.search(text):
+        text = SUBSTITUTION.sub("_", text)
+    for argv in segments(text):
+        while argv and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]) or os.path.basename(argv[0]) in WRAPPERS):
+            if "=" in argv[0]:
+                argv = argv[1:]
+                continue
+            head = os.path.basename(argv[0])
+            argv = skip_flags(argv[1:], WRAPPERS[head])
+            if head in ("timeout", "gtimeout", "flock"):
+                argv = argv[1:]
+        program = os.path.basename(argv[0]) if argv else ""
+        if not program or program in ("cd", "pushd"):
+            continue
+        if not SUMMARY_PROGRAM.fullmatch(program):
+            return f"? {digest}"
+        kept = [program]
+        if program in ("sh", "bash", "zsh", "dash") and any(re.fullmatch(r"-[a-z]*c[a-z]*", a) for a in argv[1:]):
+            kept.append("-c")
+        elif program not in ("echo", "printf"):
+            for word in argv[1:3]:
+                if re.fullmatch(r"-[a-z]", word):
+                    kept.append(word)
+                    break
+                if not SUMMARY_WORD.fullmatch(word):
+                    break
+                kept.append(word)
+        return " ".join([*kept, digest])
+    return digest
+
+
 def target_host(command: str) -> str | None:
     argv = words(command)
     for index, arg in enumerate(argv):
@@ -862,7 +729,7 @@ def run(args: argparse.Namespace) -> int:
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
         return REFUSED
     if fd is None:
-        fd = wait_for(pool, record, cfg, reasons, args.max_wait)
+        fd = wait_for(pool, record, cfg, reasons, args.max_wait, text)
         if fd is None:
             return REFUSED
     marker.unlink(missing_ok=True)
@@ -913,7 +780,8 @@ def install_slices() -> list[str]:
     return written
 
 
-def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None) -> int | None:
+def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None,
+             command: str) -> int | None:
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
@@ -936,7 +804,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
-        print(refusal(pool, reasons, record["command"], cfg), file=sys.stderr)
+        print(refusal(pool, reasons, command, cfg), file=sys.stderr)
         return None
     finally:
         marker.unlink(missing_ok=True)
