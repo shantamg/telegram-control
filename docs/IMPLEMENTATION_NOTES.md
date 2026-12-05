@@ -3575,19 +3575,41 @@ and runs CMD there, in that host's own gate:
   else by its hostname (lovely-bot's is `ip-172-31-26-21`).
 - **The other side is this same file.** Each run uploads the caller's
   `resource-gate.py` to `~/.cache/gate-remote/<run id>/gate.py` and drives it
-  with `remote-side start|exec|poll|stop|clean`, so the remote code always
+  with `remote-side start|exec|hold|poll|stop|clean`, so the remote code always
   matches the caller, whatever gate version the host has installed. `start`
-  extracts the tree (tarfile's `data` filter, umask 077), then starts the runner as a
-  transient `systemd-run --user` service in `gate-background.slice` with
-  `Nice=10`, `RuntimeMaxSec` (time limit + one hour of queueing),
-  `MemoryMax=2G` and `TasksMax=512` (the host's `remote_memory_max` and
-  `remote_tasks_max`), so a runaway test cannot exhaust a production bot's
-  memory or PIDs, and `ExecStopPost=rm -rf <run dir>`.
-- **Inside that host's gate:** the runner calls the host's
-  `~/.local/bin/gate run --pool heavy --name <repo>@<caller host>`, so slots,
-  refusal (exit 75, relayed) and `--wait` queueing are the host's own. The
-  lease records `source` (`<caller host>:<worktree>`) and the user's command
-  once the host runs this version; older hosts show the name only.
+  extracts the tree (tarfile's `data` filter, umask 077), then starts the runner
+  as a transient `systemd-run --user` service, `gate-remote-<run id>.service`,
+  in `gate-background.slice` with `Nice=10`, `RuntimeMaxSec` (time limit + one
+  hour of queueing), `MemoryMax=2G`, `MemorySwapMax=0` and `TasksMax=512` (the
+  host's `remote_memory_max` and `remote_tasks_max`), `OOMPolicy=continue`, and
+  `ExecStopPost=rm -rf <run dir>`. Swap would otherwise page a hog out instead
+  of ending it (both bots have 8 GB), and the default `OOMPolicy=stop` would end
+  the whole run, so the command could not report the kill.
+- **The command runs in that unit, not in the host's gate.** An installed gate
+  runs what it admits as `systemd-run --user --scope --slice=gate.slice`, which
+  moves it out of the caller's cgroup; a command run through it escaped the
+  unit's limits (the first version did this: 600 processes and a 2.6 GB hog both
+  ran on mmc-bot and lovely-bot). So the runner takes the slot by running
+  `remote-side hold` through the host's `~/.local/bin/gate run --pool heavy
+  --name <repo>@<caller host>`: the gate holds the slot's lock for as long as
+  `hold` runs, `hold` writes `held` in the run dir and waits for `release`, the
+  runner's exit, or the run dir's removal. Once `held` appears the runner
+  starts the sandbox itself, as its own child, so `MemoryMax` and `TasksMax`
+  cover it; when the command ends it writes `release` and the gate frees the
+  slot. Slots, refusal (exit 75, relayed) and `--wait` queueing stay the host's
+  own, and `gate status` there shows the lease while the command runs. If the
+  gate lets go of the slot early, the runner ends the command. The lease
+  records `source` (`<caller host>:<worktree>`) and the user's command once the
+  host runs this version; older hosts show the name and the `hold` command.
+- **Limits inside the sandbox too:** the command starts under `prlimit
+  --as=<remote_memory_max> --nproc=<remote_tasks_max>`, so `RLIMIT_AS` and
+  `RLIMIT_NPROC` hold even without the unit (the `direct` launch, a host where
+  `systemd-run --user` fails). `RLIMIT_NPROC` counts processes per user
+  namespace, so the sandbox requires its own (`--unshare-user`, not `-try`);
+  otherwise it would count every process of the user on the host: on
+  mmc-bot, `prlimit --nproc=512 node -e ...` outside a sandbox aborts on its
+  first thread. `RLIMIT_AS` counts reserved address space, not use; node 24
+  (WebAssembly included) runs under 2 GB there.
 - **Output and exit code:** `hc exec` buffers output and stops at 600 s, so
   the caller polls (`remote-side poll <offset>`, 0.2–1 s) and prints the log as
   it grows. The exit code is the command's; 124 is the time limit (default 30
@@ -3611,7 +3633,9 @@ and runs CMD there, in that host's own gate:
 The bots host production desks and credentials, so the command runs in
 `bwrap`, itself started under `env -i` so the sandbox's PID 1 (bwrap, whose
 `/proc/1/environ` the command can read) carries nothing of the host unit's
-environment, with `--unshare-all` (no network), `--clearenv` with
+environment, with new user, PID, IPC, UTS and network namespaces (no
+network; `--unshare-all` less the cgroup namespace, so `/proc/self/cgroup`
+inside shows the run's unit), `--clearenv` with
 only `PATH=/usr/local/bin:/usr/bin:/bin`, `HOME=<run>/work/home`,
 `TMPDIR=/tmp` and `LANG`, `/usr` read-only, a private `/tmp`, `/proc` and
 `/dev`, the run's work dir, and only these `/etc` entries: passwd, group,
@@ -3619,9 +3643,11 @@ hosts, resolv.conf, nsswitch.conf, localtime, ssl, ca-certificates,
 alternatives, ld.so.*, os-release, mime.types. Nothing else of `/home`, `/etc`,
 `/run` or `/var` exists inside. Without a working `bwrap` a host refuses remote
 runs (`GATE_REMOTE_SANDBOX=env`, a clean environment only, exists for tests).
-`--net` is refused ("remote runs have no network; run locally if a test needs
-it"): `--share-net` would share the host's network namespace, and with it the
-EC2 metadata service and the instance role's credentials.
+`gate run --remote --net` is refused ("remote runs have no network; run
+locally if a test needs it"): `--share-net` would share the host's network
+namespace, and with it the EC2 metadata service and the instance role's
+credentials. `gate run --net` without `--remote` is refused too, rather than
+ignored.
 
 Probed read-only on mmc-bot and lovely-bot (Ubuntu 24.04, kernel 7.0,
 systemd 255), as the unprivileged `ubuntu` user through `hc exec`:
@@ -3649,3 +3675,17 @@ command and leaving no run dir. Real runs: `gate run --remote mmc-bot` and
 `--remote lovely-bot` of `python3 -c 'print(1)'` printed 1 and exited 0; SIGINT
 to a remote `sleep 40` on mmc-bot exited 130 and left no process, run dir or
 unit; workflow-desks' desk suite (437 tests) passed remotely on mmc-bot.
+
+Verified after moving the command into the unit (December 4, 2026), with the
+gate installed on both bots unchanged: on mmc-bot and lovely-bot,
+`/proc/self/cgroup` inside the run was
+`.../gate-background.slice/gate-remote-<run id>.service`, with `RLIMIT_NPROC`
+512 and `RLIMIT_AS` 2 GiB; 505 of 600 forks started before `EAGAIN`; a single
+2.6 GB allocation raised `MemoryError` and two touched 1.3 GB children were
+both killed by the OOM killer (SIGKILL), the run exiting normally; during a
+run the host's `gate status` showed the heavy lease (`telegram-control@hq-bot`,
+the `hold` command), and afterwards no lease, run dir, unit or process was
+left, the timers unchanged. `RemoteRunTest` asserts the cgroup with a real
+user manager and a fake host whose gate scopes into `gate.slice`, as an
+installed one does; `SandboxTest` checks the rlimits and the cgroup inside a
+real bwrap.

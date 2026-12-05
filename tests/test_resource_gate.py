@@ -492,6 +492,10 @@ sys.exit(subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else su
 '''
 
 
+USER_SYSTEMD = gate.LINUX and bool(shutil.which("systemd-run")) and subprocess.run(
+    ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
+
+
 class RemoteRunTest(unittest.TestCase):
     """`gate run --remote` against machines faked by an hc that runs `exec --on M` here, with M's own HOME."""
 
@@ -615,6 +619,27 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (1, ""))
         self.assertIn("remote runs have no network; run locally if a test needs it", done.stderr)
         self.assertEqual(self.leftovers("bot-a"), [])
+        done = self.gate("--net", "echo here")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("a local run already has the network, so drop --net", done.stderr)
+
+    @unittest.skipUnless(USER_SYSTEMD, "needs a user systemd manager")
+    def test_the_command_runs_in_the_runs_own_unit_while_the_hosts_gate_holds_a_slot(self):
+        units = self.bots["bot-a"] / ".config/systemd/user"
+        units.mkdir(parents=True)
+        (units / "gate.slice").write_text("[Slice]\n")  # so the bot's gate runs what it admits in a scope of gate.slice
+        state = self.bots["bot-a"] / ".local/state/resource-gate/heavy-1.json"
+        env = {key: value for key, value in self.env.items() if key != "GATE_REMOTE_LAUNCH"}
+        done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a",
+                               f"cat /proc/$$/cgroup; cat {state}"],
+                              cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        lines = done.stdout.splitlines()
+        self.assertRegex(lines[0], r"/gate-background\.slice/gate-remote-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}\.service$")
+        lease = json.loads(lines[1])
+        self.assertEqual((lease["pool"], lease["name"]), ("heavy", "telegram-control@caller-box"))
+        self.assertFalse(state.exists())
+        self.assertEqual(self.leftovers("bot-a"), [])
 
     def test_only_tooling_repos_may_run_remotely(self):
         subprocess.run(["git", "-C", str(self.repo), "remote", "set-url", "origin", "git@github.com:x/private-app.git"], check=True)
@@ -675,12 +700,23 @@ class SandboxTest(unittest.TestCase):
             argv = gate.sandbox_argv(work, work / "tree")
         binds = [argv[i + 1] for i, arg in enumerate(argv) if arg in ("--bind", "--ro-bind", "--ro-bind-try")]
         self.assertEqual(binds, ["/usr", *(f"/etc/{name}" for name in gate.SANDBOX_ETC), str(work)])
-        for flag in ("--unshare-all", "--clearenv", "--die-with-parent"):
+        for flag in ("--unshare-user", "--unshare-net", "--unshare-pid", "--clearenv", "--die-with-parent"):
             self.assertIn(flag, argv)
+        self.assertNotIn("--unshare-user-try", argv)  # RLIMIT_NPROC counts per user namespace
         self.assertNotIn("--share-net", argv)
         self.assertEqual(argv[:3], ["env", "-i", "/usr/bin/bwrap"])  # bwrap is PID 1 inside; its environ is visible
         env = {argv[i + 1]: argv[i + 2] for i, arg in enumerate(argv) if arg == "--setenv"}
         self.assertEqual(env["HOME"], "/scratch/run/home")
+        with unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"), \
+                unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
+            limited = gate.sandbox_argv(work, work / "tree", (gate.memory_bytes("2G"), 512))
+        self.assertEqual(limited[len(argv):], ["--", "prlimit", f"--as={2 << 30}", "--nproc=512", "--"])
+
+    def test_memory_sizes_read_like_systemds(self):
+        self.assertEqual([gate.memory_bytes(v) for v in ("2G", "512M", "1.5G", "4096", 1024)],
+                         [2 << 30, 512 << 20, 3 << 29, 4096, 1024])
+        with self.assertRaises(ValueError):
+            gate.memory_bytes("lots")
 
     @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and not gate.sandbox_problem(), "needs a working bwrap")
     def test_bwrap_hides_home_and_network(self):
@@ -692,6 +728,17 @@ class SandboxTest(unittest.TestCase):
             out = subprocess.run([*gate.sandbox_argv(work, work / "tree"), "python3", "-c", script],
                                  capture_output=True, text=True, timeout=20)
         self.assertEqual((out.returncode, out.stdout), (0, "False\n''\noffline\n"), out.stderr)
+
+    @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and not gate.sandbox_problem(), "needs a working bwrap")
+    def test_bwrap_limits_processes_and_address_space_and_shows_the_cgroup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            script = ("import resource\nfor name in ('RLIMIT_NPROC', 'RLIMIT_AS'):\n"
+                      "    print(*resource.getrlimit(getattr(resource, name)))\nprint(open('/proc/self/cgroup').read().strip())")
+            out = subprocess.run([*gate.sandbox_argv(work, work, (1 << 30, 64)), "python3", "-c", script],
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.stdout.splitlines()[:2], ["64 64", f"{1 << 30} {1 << 30}"], out.stderr)
+        self.assertEqual(out.stdout.splitlines()[2], Path("/proc/self/cgroup").read_text().strip())  # no cgroup namespace
 
 
 if __name__ == "__main__":

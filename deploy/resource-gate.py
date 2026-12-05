@@ -646,6 +646,10 @@ def run(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         sys.exit("gate run: give a command")
+    if args.net and not args.remote:
+        print("gate: --net is for --remote, which refuses it; a local run already has the network, so drop --net.",
+              file=sys.stderr)
+        return 1
     if args.remote:
         return run_remote(args, command)
     argv = command_argv(command)
@@ -1034,9 +1038,11 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
 
 # The other side: `remote-side OP RUN_ID ...`, run from the copy uploaded to ~/.cache/gate-remote/RUN_ID/gate.py.
 
-def sandbox_argv(work: Path, cwd: Path) -> list[str] | None:
+def sandbox_argv(work: Path, cwd: Path, limits: tuple[int, int] | None = None) -> list[str] | None:
     """bwrap, started with an empty environment, with only /usr, a few /etc files and the scratch dir, and no
-    network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible."""
+    network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible.
+    limits (address-space bytes, processes) become the command's RLIMIT_AS and RLIMIT_NPROC: RLIMIT_NPROC counts
+    the sandbox's own user namespace, so it is per run."""
     mode = os.environ.get("GATE_REMOTE_SANDBOX", "bwrap")
     env = {"PATH": REMOTE_PATH, "HOME": str(work / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
     if mode == "env":  # Tests and hosts without user namespaces: a clean environment only, no isolation.
@@ -1049,17 +1055,21 @@ def sandbox_argv(work: Path, cwd: Path) -> list[str] | None:
             "--tmpfs", "/tmp", "--dir", "/etc"]
     for name in SANDBOX_ETC:
         argv += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
-    argv += ["--bind", str(work), str(work), "--chdir", str(cwd), "--unshare-all",
-             "--die-with-parent", "--new-session", "--clearenv"]
+    # --unshare-all less the cgroup namespace, so the command can see which unit holds it; the user namespace is
+    # required (not -try), since RLIMIT_NPROC would otherwise count every process of the user on the host.
+    argv += ["--bind", str(work), str(work), "--chdir", str(cwd), "--unshare-user", "--unshare-ipc", "--unshare-pid",
+             "--unshare-net", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv"]
     for key, value in env.items():
         argv += ["--setenv", key, value]
+    if limits:
+        argv += ["--", "prlimit", f"--as={limits[0]}", f"--nproc={limits[1]}", "--"]
     return argv
 
 
 def sandbox_problem() -> str:
     """Why the sandbox cannot run a command here; "" when it can."""
     with tempfile.TemporaryDirectory() as directory:
-        argv = sandbox_argv(Path(directory), Path(directory))
+        argv = sandbox_argv(Path(directory), Path(directory), (1 << 30, 64))  # prlimit included
         if argv is None:
             return "no bwrap"
         try:
@@ -1092,48 +1102,80 @@ def caller_gone(base: Path) -> bool:
         return True  # the caller has cleaned the run dir
 
 
+def supervise(proc: subprocess.Popen, base: Path, log, stopped: list[int], done=lambda: False,
+              lost=lambda: "") -> int | None:
+    """Wait for proc and return its exit code, or None as soon as done() is true. A signal to the runner, a caller
+    that stopped polling or a lost() reason ends proc: SIGTERM, then SIGKILL 20 s later."""
+    stopped_at = None
+    while True:
+        try:
+            code = proc.wait(timeout=1)
+            return 128 - code if code < 0 else code
+        except subprocess.TimeoutExpired:
+            pass
+        if stopped_at is None and done():
+            return None
+        why = "" if stopped_at is not None else (
+            "the runner was signalled" if stopped else
+            f"the caller stopped polling for {HEARTBEAT_S:.0f}s" if caller_gone(base) else lost())
+        if why:
+            log.write(f"\ngate: {why}; ending the run.\n".encode())
+            log.flush()
+            proc.terminate()
+            stopped_at = time.time()
+        elif stopped_at is not None and time.time() - stopped_at > 20:
+            proc.kill()
+
+
 def remote_exec(base: Path) -> int:
-    """The runner: the host's own gate around the sandboxed command. Writes the exit code, stays until the caller
-    has read it, then removes the run dir. A caller that stops polling ends the run."""
+    """The runner, in its own unit. It takes a heavy slot from the host's installed gate by running `remote-side hold`
+    through it, and runs the sandboxed command itself, so the unit's MemoryMax and TasksMax cover the command (an
+    installed gate starts what it runs in a scope of gate.slice, outside this unit). Writes the exit code, stays
+    until the caller has read it, then removes the run dir. A caller that stops polling ends the run."""
     (base / "pid").write_text(str(os.getpid()))
     spec = json.loads((base / "spec.json").read_text())
     work = base / "work"
-    code = 1
+    code, holder = 1, None
+    stopped: list[int] = []
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda number, _frame: stopped.append(number))
+    cfg = settings()
     try:
         with (base / "log").open("ab") as log:
-            sandbox = sandbox_argv(work, work / "tree" / spec["cwd"])
+            sandbox = sandbox_argv(work, work / "tree" / spec["cwd"],
+                                   (memory_bytes(cfg["remote_memory_max"]), int(cfg["remote_tasks_max"])))
             if sandbox is None:
                 log.write(f"gate: no sandbox (bwrap) on {HOST}; refusing to run.\n".encode())
                 return 1
             gate = HOME / ".local/bin/gate"
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
-                    sys.executable, str(base / "gate.py"), "remote-side", "limit", base.name, str(spec["limit_s"]), "--", *sandbox,
-                    "/bin/sh", "-c", f"{SNAPSHOT}\nexec /bin/sh -c \"$2\"", "sh", str(work / "tree"), spec["command"]]
+                    sys.executable, str(base / "gate.py"), "remote-side", "hold", base.name]
             env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
             env.pop(NESTED, None)
-            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
-            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                signal.signal(signum, lambda number, _frame: child.send_signal(number))
-            stopped_at = None
-            while True:
-                try:
-                    code = child.wait(timeout=2)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if stopped_at is None and caller_gone(base):
-                    log.write(f"\ngate: the caller stopped polling for {HEARTBEAT_S:.0f}s; ending the run.\n".encode())
-                    log.flush()
-                    child.terminate()
-                    stopped_at = time.time()
-                elif stopped_at is not None and time.time() - stopped_at > 20:
-                    child.kill()
-            code = 128 - code if code < 0 else code
+            holder = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
+            code = supervise(holder, base, log, stopped, done=(base / "held").exists)
+            if code is not None:  # refused (75, relayed), or ended before the slot was taken
+                return code
+            command = [sys.executable, str(base / "gate.py"), "remote-side", "limit", base.name, str(spec["limit_s"]),
+                       "--", *sandbox, "/bin/sh", "-c", f"{SNAPSHOT}\nexec /bin/sh -c \"$2\"", "sh",
+                       str(work / "tree"), spec["command"]]
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            code = supervise(child, base, log, stopped,
+                             lost=lambda: f"{HOST}'s gate let go of the slot" if holder.poll() is not None else "")
             if code == 124:
                 log.write(f"\ngate: the time limit of {spec['limit_s']}s on {HOST} ended the run.\n".encode())
         return code
     finally:
+        try:
+            (base / "release").touch()
+        except OSError:
+            pass
+        if holder is not None:
+            try:
+                holder.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                holder.terminate()
         shutil.rmtree(work, ignore_errors=True)
         staged = base / "code.tmp"
         try:
@@ -1144,6 +1186,26 @@ def remote_exec(base: Path) -> int:
         while not caller_gone(base):
             time.sleep(1)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def remote_hold(base: Path) -> int:
+    """Run through the host's gate: hold its heavy slot until the runner releases it, ends, or the run dir goes."""
+    (base / "held").write_text(str(os.getpid()))
+    try:
+        runner = int((base / "pid").read_text())
+    except (OSError, ValueError):
+        return 1
+    while alive(runner) and (base / "spec.json").exists() and not (base / "release").exists():
+        time.sleep(0.5)
+    return 0
+
+
+def memory_bytes(size: str | int) -> int:
+    """systemd's MemoryMax syntax (2G, 512M, bytes) in bytes."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)B?\s*", str(size), re.IGNORECASE)
+    if not match:
+        raise ValueError(f"remote_memory_max: not a size: {size!r}")
+    return int(float(match.group(1)) * 1024 ** " KMGT".index(match.group(2).upper() or " "))
 
 
 def remote_limit(seconds: float, argv: list[str]) -> int:
@@ -1181,8 +1243,12 @@ def remote_start(base: Path, spec: dict) -> int:
     unit = ["systemd-run", "--user", "--quiet", "--collect", f"--unit=gate-remote-{base.name}",
             "--slice=gate-background.slice", "-p", "Nice=10",
             "-p", f"RuntimeMaxSec={spec['limit_s'] + REMOTE_MAX_WAIT_S + 120}",
-            "-p", f"MemoryMax={cfg['remote_memory_max']}", "-p", f"TasksMax={int(cfg['remote_tasks_max'])}",
-            "-p", f"ExecStopPost=/bin/rm -rf {base}", "--", *runner]
+            "-p", f"MemoryMax={cfg['remote_memory_max']}", "-p", "MemorySwapMax=0",  # swap would page a hog, not end it
+            "-p", "OOMPolicy=continue",  # the OOM killer ends the hog; the run goes on to report it
+            "-p", f"TasksMax={int(cfg['remote_tasks_max'])}",
+            "-p", f"ExecStopPost=/bin/rm -rf {base}", f"--setenv=HOME={HOME}",
+            *(f"--setenv={key}={os.environ[key]}" for key in ("GATE_REMOTE_SANDBOX", "GATE_REMOTE_HEARTBEAT_S")
+              if key in os.environ), "--", *runner]
     if (LINUX and os.environ.get("GATE_REMOTE_LAUNCH") != "direct" and shutil.which("systemd-run")
             and subprocess.run(unit, stdin=subprocess.DEVNULL, capture_output=True).returncode == 0):
         print(json.dumps({"launch": "systemd"}))
@@ -1250,6 +1316,7 @@ def remote_side_main(args: argparse.Namespace) -> int:
         return 0
     return {"start": lambda: remote_start(base, json.loads(args.extra[0])),
             "exec": lambda: remote_exec(base),
+            "hold": lambda: remote_hold(base),
             "limit": lambda: remote_limit(float(args.extra[0]), args.extra[1:]),
             "poll": lambda: remote_poll(base, int(args.extra[0])),
             "stop": lambda: remote_stop(base)}[args.op]()
@@ -1477,13 +1544,13 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--remote", metavar="auto|MACHINE")
-    p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # refused: remote runs have no network
+    p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # always refused, with the reason
     p.add_argument("--time-limit", type=float, metavar="MINUTES", default=settings()["remote_time_limit_minutes"],
                    help="with --remote: end the command after this long")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("remote-side")  # internal: the other end of `gate run --remote`
-    p.add_argument("op", choices=["probe", "start", "exec", "limit", "poll", "stop", "clean"])
+    p.add_argument("op", choices=["probe", "start", "exec", "hold", "limit", "poll", "stop", "clean"])
     p.add_argument("run_id")
     p.add_argument("extra", nargs="*")
     p.set_defaults(func=remote_side_main)
