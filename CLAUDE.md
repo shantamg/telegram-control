@@ -17,6 +17,8 @@ Telegram Control runs local Codex and Claude agents from Telegram. Start with
 | Turn execution for Codex and Claude | `provider_adapters.py` |
 | The Control agent's tool vocabulary and its eval gate | `router_contract.py`, `router_eval.py` |
 
+Which tests to run before a PR: [CONTRIBUTING.md](CONTRIBUTING.md#verification).
+
 `AGENTS.md` is a symlink to this file; edit this one.
 
 ## Keep the docs in step with the code
