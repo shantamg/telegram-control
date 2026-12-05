@@ -3569,40 +3569,39 @@ and runs CMD there, in that host's own gate:
   otherwise runs on the local gate; a `remote_order` naming only this machine
   means no remote machine. hq-bot sets `["mmc-bot", "lovely-bot"]`:
   the desk suite took 124 s on mmc-bot (m7i) against 321 s on lovely-bot
-  (t3a). With no usable machine, `auto` falls back to the
-  local gate, with a note on stderr saying why each machine was unusable (the
-  probe's exit code and last stderr line). A named machine
-  (`--remote mmc-bot`) that is down or unusable is not a fallback: the run
-  exits 1 with that reason. A host names itself by its desk machine name
-  (`~/.config/desk/machine`, as `hc machine ls` names it) when it has one,
-  else by its hostname (lovely-bot's is `ip-172-31-26-21`).
-- **The other side is this same file.** Each run uploads the caller's
-  `resource-gate.py` to `~/.cache/gate-remote/<run id>/gate.py` and drives it
-  with `remote-side start|exec|hold|poll|stop|clean`, so the remote code always
-  matches the caller, whatever gate version the host has installed. `start`
-  extracts the tree (tarfile's `data` filter, umask 077), then starts the runner
-  as a transient `systemd-run --user` service, `gate-remote-<run id>.service`,
-  in `gate-background.slice` with `Nice=10`, `RuntimeMaxSec` (time limit + one
-  hour of queueing), `MemoryMax=2G`, `MemorySwapMax=0` and `TasksMax=512` (the
-  host's `remote_memory_max` and `remote_tasks_max`), `OOMPolicy=continue`, and
-  `ExecStopPost=rm -rf <run dir>`. Swap would otherwise page a hog out instead
-  of ending it (both bots have 8 GB), and the default `OOMPolicy=stop` would end
-  the whole run, so the command could not report the kill. On Linux there is
-  no fallback: if `systemd-run` fails (or is missing), `start` refuses the run
-  ("systemd-run failed on <host> (<its last stderr line>); refusing to run
-  without the unit's MemoryMax and TasksMax"), and the caller exits 1 with that
-  reason. Only a host without systemd (macOS, and tests through
-  `GATE_REMOTE_LAUNCH=direct`) starts the runner directly, and the caller then
-  prints "note: <machine> has no systemd, so the run has no memory or task cap
-  of its own unit". When the unit's `memory.events` counts an OOM kill, the run
-  ends with one line: "gate: note: the command hit the 2 GB memory cap on
-  <host>."
+  (t3a). With no connected destination, or when every configured destination
+  validates but is busy, `auto` can use the local gate. If destination checks
+  fail and no compatible destination can take the job, it refuses. A named
+  machine always refuses on failure. A host names itself by its desk machine
+  name (`~/.config/desk/machine`) or its hostname.
+- **Use the installed destination runner.** Each call invokes
+  `~/.local/bin/gate remote-v2` through the existing authenticated `hc exec`
+  connection. The probe verifies protocol 2, an enabled gate, Linux systemd
+  support and the sandbox. The request carries a bounded JSON spec and tar.gz
+  data only. The destination validates the repository label, working-directory
+  path, run duration, upload offsets, compressed and expanded sizes, file
+  count and archive paths. It stages up to 16 jobs with up to 64 MiB compressed
+  and 256 MiB expanded per job. If the destination lacks a compatible runner
+  or the sandbox, it refuses.
+- **The destination starts its own transient unit.** It uses
+  `gate-remote-<run id>.service` in `gate-background.slice` with `Nice=10`,
+  `RuntimeMaxSec` (time limit plus queue time), `MemoryMax=2G`,
+  `MemorySwapMax=0`, `TasksMax=512`, and `OOMPolicy=continue`. The runner
+  checks the unit's configured cgroup limits and acquires a host heavy slot
+  before extracting the tree with tarfile's data filter. It launches the
+  command through Bubblewrap. An OOM kill is reported to the caller from the
+  unit's `memory.events`.
+- **Upgrade callers and destinations together.** An older caller still
+  has its old authenticated shell route. The v2 protocol changes how the
+  supported command path runs and does not change the user's `hc exec`
+  privileges. Avoid using it with a worktree containing secrets or files
+  that should not leave the caller.
 - **The command runs in that unit, not in the host's gate.** An installed gate
   runs what it admits as `systemd-run --user --scope --slice=gate.slice`, which
   moves it out of the caller's cgroup; a command run through it escaped the
   unit's limits (the first version did this: 600 processes and a 2.6 GB hog both
   ran on mmc-bot and lovely-bot). So the runner takes the slot by running
-  `remote-side hold` through the host's `~/.local/bin/gate run --pool heavy
+  `remote-v2 hold` through the host's `~/.local/bin/gate run --pool heavy
   --name <repo>@<caller host>`: the gate holds the slot's lock for as long as
   `hold` runs, `hold` writes `held` in the run dir and waits for `release`, the
   runner's exit, or the run dir's removal. Once `held` appears the runner
@@ -3611,12 +3610,10 @@ and runs CMD there, in that host's own gate:
   slot. Slots, refusal (exit 75, relayed) and `--wait` queueing stay the host's
   own, and `gate status` there shows the lease while the command runs. If the
   gate lets go of the slot early, the runner ends the command. The lease
-  records `source` (`<caller host>:<worktree>`) and the user's command once the
-  host runs this version; older hosts show the name and the `hold` command.
+  records `source` (`<caller host>:<worktree>`) and the user's command.
 - **Limits inside the sandbox too:** the command starts under `prlimit
   --as=<remote_memory_max> --nproc=<remote_tasks_max>`, so `RLIMIT_AS` and
-  `RLIMIT_NPROC` hold even without the unit (the `direct` launch on a host
-  without systemd). A single 2.6 GB allocation therefore fails with
+  `RLIMIT_NPROC` apply inside the sandbox in addition to the unit limits. A single 2.6 GB allocation therefore fails with
   `MemoryError` before the cgroup sees it; two 1.3 GB processes reach the
   unit's `MemoryMax` and get the OOM note. `RLIMIT_NPROC` counts processes per user
   namespace, so the sandbox requires its own (`--unshare-user`, not `-try`);
@@ -3625,11 +3622,11 @@ and runs CMD there, in that host's own gate:
   first thread. `RLIMIT_AS` counts reserved address space, not use; node 24
   (WebAssembly included) runs under 2 GB there.
 - **Output and exit code:** `hc exec` buffers output and stops at 600 s, so
-  the caller polls (`remote-side poll <offset>`, 0.2–1 s) and prints the log as
+  the caller polls (`remote-v2 poll <offset>`, 0.2–1 s) and prints the log as
   it grows. The exit code is the command's; 124 is the time limit (default 30
   minutes, `remote_time_limit_minutes`), 137 a runner that died without one.
-  The time limit is `remote-side limit`, this file's own `timeout -k 10`
-  (SIGTERM, SIGKILL 10 s later, exit 124), because macOS has no `timeout`.
+  The installed runner sends SIGTERM at the job time limit and SIGKILL ten
+  seconds later if necessary, returning 124.
 - **A caller that goes away:** every poll touches the run dir's `heartbeat`.
   The runner checks it every 2 s; when no poll came for 60 s (a caller killed
   with SIGKILL, a lost machine), it logs that, sends SIGTERM down the chain
@@ -3637,7 +3634,7 @@ and runs CMD there, in that host's own gate:
 - **Cleanup:** the runner removes the work dir in `finally`, writes the exit
   code, stays until the caller has removed the run dir after its last poll (or
   stopped polling for 60 s), then removes the run dir itself; the service's
-  `ExecStopPost` removes the whole run dir if the runner was killed; every `start` sweeps run dirs older than
+  `ExecStopPost` removes the whole run dir if the runner was killed; every `prepare` sweeps run dirs older than
   two hours whose runner is gone. SIGINT, SIGTERM or SIGHUP to the caller stop
   the remote run (SIGTERM down the chain, `bwrap --die-with-parent`), clean up
   and exit 128+signal.
@@ -3662,7 +3659,7 @@ it holds node, npm, corepack, pnpm, agent-browser and Claude Code, owned by
 `ubuntu`, and no credentials (npm's own `.npmrc` is empty). lovely-bot's node
 is `/usr/bin/node`. Nothing else of `/home`, `/etc`, `/run` or `/var` exists
 inside. Without a working `bwrap` a host refuses remote
-runs (`GATE_REMOTE_SANDBOX=env`, a clean environment only, exists for tests).
+runs. Tests supply a separate fake installed runner.
 `gate run --remote --net` is refused ("remote runs have no network; run
 locally if a test needs it"): `--share-net` would share the host's network
 namespace, and with it the EC2 metadata service and the instance role's
@@ -3689,7 +3686,7 @@ Verified: `tests/test_resource_gate.py` (`RemoteRunTest`, `SandboxTest`) with
 a fake `hc` that runs `exec --on M` locally under M's own HOME: the shipped tree
 (edits in, deletions and ignored files out), auto choosing the freest machine,
 the lease's source, exit codes, a relayed refusal, the time limit, the clean
-environment, fallback with no machine or every machine down, the repo
+environment, fallback with no connected destination, refusal when probes fail, the repo
 restriction, the stale-dir sweep, and SIGTERM to the caller stopping the remote
 command and leaving no run dir. Real runs: `gate run --remote mmc-bot` and
 `--remote lovely-bot` of `python3 -c 'print(1)'` printed 1 and exited 0; SIGINT

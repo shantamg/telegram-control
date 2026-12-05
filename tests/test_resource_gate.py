@@ -601,8 +601,52 @@ if on in os.environ.get("FAKE_HC_DOWN", "").split(","):
     sys.exit("hc: machine is not connected")
 home = os.path.join(os.environ["FAKE_HC_ROOT"], "m", on)
 env = {**os.environ, "HOME": home}
+with open(os.path.join(os.environ["FAKE_HC_ROOT"], "calls.jsonl"), "a") as trace:
+    trace.write(json.dumps({"argv": args[1:], "stdin": piped}) + "\n")
 sys.exit(subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL).returncode)
 '''
+
+REMOTE_TEST_RUNNER = r"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+source = sys.argv.pop(1)
+spec = importlib.util.spec_from_file_location("test_gate", source)
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+config = json.loads((Path.home() / ".config/resource-gate/config.json").read_text())
+gate.HEARTBEAT_S = float(config.get("test_heartbeat_s", 60))
+
+def sandbox(work, cwd, limits=None):
+    env = {"PATH": gate.REMOTE_PATH, "HOME": str(work / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+    return ["env", "-i", *(f"{key}={value}" for key, value in env.items()),
+            "sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", str(cwd)]
+
+launch_systemd = gate.launch_remote_unit
+def launch(unit, runner):
+    if config.get("test_real_systemd"):
+        return launch_systemd(unit, runner)
+    subprocess.Popen(runner, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    print(json.dumps({"launch": "test"}))
+    return 0
+
+def problem():
+    if gate.OFF.exists():
+        return "destination resource gate is off"
+    return ""
+
+gate.sandbox_argv = sandbox
+gate.launch_remote_unit = launch
+gate.remote_support_problem = problem
+if not config.get("test_real_systemd"):
+    gate.require_remote_unit = lambda _run_id: None
+sys.exit(gate.main())
+"""
 
 
 USER_SYSTEMD = gate.LINUX and bool(shutil.which("systemd-run")) and subprocess.run(
@@ -646,14 +690,16 @@ class RemoteRunTest(unittest.TestCase):
         self.env = {key: value for key, value in os.environ.items()
                     if key not in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", gate.NESTED)}
         self.env.update(HOME=str(self.local), FAKE_HC_ROOT=str(self.root), FAKE_HC_MACHINES="bot-a,bot-b",
-                        GATE_REMOTE_SANDBOX="env", GATE_REMOTE_LAUNCH="direct", SECRET_TOKEN="leaked-secret")
+                        SECRET_TOKEN="leaked-secret")
 
     def home(self, path: Path, heavy_slots: int) -> Path:
         (path / ".local/bin").mkdir(parents=True)
         (path / ".config/resource-gate").mkdir(parents=True)
         (path / ".config/resource-gate/config.json").write_text(json.dumps({**RELAXED, "heavy_slots": heavy_slots}))
         wrapper = path / ".local/bin/gate"
-        wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {GATE} "$@"\n')
+        shim = path / "test_runner.py"
+        shim.write_text(REMOTE_TEST_RUNNER)
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{shim}" "{GATE}" "$@"\n')
         wrapper.chmod(0o755)
         return path
 
@@ -662,17 +708,17 @@ class RemoteRunTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=60)
 
     def leftovers(self, bot: str) -> list[str]:
-        return sorted(path.name for path in (self.bots[bot] / ".cache/gate-remote").glob("*"))
+        return sorted(path.name for path in (self.bots[bot] / ".cache/gate-remote-v2").glob("*")
+                      if gate.RUN_ID.fullmatch(path.name))
 
     def test_auto_ships_the_working_tree_to_the_freest_machine_and_returns_its_exit_code(self):
-        stale = self.bots["bot-b"] / ".cache/gate-remote/20200101T000000-deadbeef"
+        stale = self.bots["bot-b"] / ".cache/gate-remote-v2/20200101T000000-deadbeef"
         (stale / "work").mkdir(parents=True)
         os.utime(stale, (0, 0))
         state = self.bots["bot-b"] / ".local/state/resource-gate/heavy-1.json"
         done = self.gate("--remote", "auto", f"cat vendor/lib/inner.txt committed.txt new.txt; ls; git status --short | wc -l | tr -d ' '; cat {state}; exit 3")
         self.assertEqual(done.returncode, 3, done.stderr)
         self.assertIn("running on bot-b: 3 free heavy slot(s) of 3", done.stderr)
-        self.assertIn("note: bot-b has no systemd, so the run has no memory or task cap", done.stderr)
         self.assertIn("inner\nchanged\nnew\n", done.stdout)
         listed = done.stdout.split("new\n", 1)[1]
         self.assertNotIn("ignored.log", listed)
@@ -681,6 +727,43 @@ class RemoteRunTest(unittest.TestCase):
         lease = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertEqual((lease["source"], lease["name"]), (f"caller-box:{self.repo}", "telegram-control@caller-box"))
         self.assertEqual(self.leftovers("bot-b"), [])  # its own run dir and the stale one
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_uses_the_installed_runner_and_sends_only_request_data(self):
+        result = self.gate("--remote", "bot-a", "echo from-installed-runner")
+        self.assertEqual((result.returncode, result.stdout), (0, "from-installed-runner\n"), result.stderr)
+        calls = [json.loads(row) for row in (self.root / "calls.jsonl").read_text().splitlines()]
+        self.assertTrue(all(call["argv"][:4] == [
+            "sh", "-c", 'exec "$HOME/.local/bin/gate" remote-v2 "$@"', "sh"] for call in calls))
+        self.assertEqual([call["argv"][4] for call in calls if call["stdin"]], ["upload", "start"])
+
+    def test_incompatible_runner_refuses_before_staging(self):
+        (self.bots["bot-a"] / ".local/bin/gate").write_text("#!/bin/sh\necho 'unsupported protocol' >&2\nexit 2\n")
+        done = self.gate("--remote", "bot-a", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("unsupported protocol", done.stderr)
+        calls = [json.loads(row) for row in (self.root / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual([call["argv"][4] for call in calls], ["probe"])
+        self.assertEqual(self.leftovers("bot-a"), [])
+        done = self.gate("--remote", "auto", "echo should-not-run", FAKE_HC_MACHINES="bot-a")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("unsupported protocol", done.stderr)
+
+    def test_disabled_destination_gate_refuses_before_staging(self):
+        (self.bots["bot-a"] / ".config/resource-gate/off").touch()
+        done = self.gate("--remote", "bot-a", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("destination resource gate is off", done.stderr)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_destination_rejects_a_worktree_larger_than_its_archive_limit(self):
+        # Make only the fake installed destination stricter than the caller.
+        shim = self.bots["bot-a"] / "test_runner.py"
+        shim.write_text(shim.read_text().replace("gate.HEARTBEAT_S =", "gate.REMOTE_EXPANDED_BYTES = 1\ngate.HEARTBEAT_S ="))
+        done = self.gate("--remote", "bot-a", "echo should-not-run")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("expanded worktree is too large", done.stdout)
+        self.assertNotIn("should-not-run", done.stdout)
         self.assertEqual(self.leftovers("bot-a"), [])
 
     def test_remote_order_takes_the_first_machine_with_a_free_slot_then_the_local_gate(self):
@@ -698,9 +781,9 @@ class RemoteRunTest(unittest.TestCase):
             time.sleep(0.1)
         done = self.gate("--remote", "auto", "true")
         self.assertIn("running on bot-b:", done.stderr)  # bot-a's only slot is held
-        done = self.gate("--remote", "auto", "echo local", FAKE_HC_DOWN="bot-b")
-        self.assertEqual(done.stdout, "local\n")
-        self.assertIn("no free heavy slot on bot-a, bot-b", done.stderr)
+        down = self.gate("--remote", "auto", "echo local", FAKE_HC_DOWN="bot-b")
+        self.assertEqual((down.returncode, down.stdout), (1, ""))
+        self.assertIn("no free heavy slot on bot-a, bot-b", down.stderr)
 
     def test_the_command_sees_a_clean_environment(self):
         done = self.gate("--remote", "bot-a", "--", "env")
@@ -709,14 +792,15 @@ class RemoteRunTest(unittest.TestCase):
         found = dict(line.split("=", 1) for line in done.stdout.splitlines())
         self.assertLessEqual(set(found), {"PATH", "HOME", "TMPDIR", "LANG", "PWD", "OLDPWD", "SHLVL", "_"})
         self.assertEqual(found["PATH"], gate.REMOTE_PATH)
-        self.assertTrue(found["HOME"].startswith(str(self.bots["bot-a"] / ".cache/gate-remote/")))
+        self.assertTrue(found["HOME"].startswith(str(self.bots["bot-a"] / ".cache/gate-remote-v2/")))
 
     def test_no_reachable_machine_falls_back_to_the_local_gate(self):
-        for env in ({"FAKE_HC_MACHINES": ""}, {"FAKE_HC_DOWN": "bot-a,bot-b"}):
-            with self.subTest(env=env):
-                done = self.gate("--remote", "auto", "echo here; exit 4", **env)
-                self.assertEqual((done.returncode, done.stdout), (4, "here\n"), done.stderr)
-                self.assertIn("running on caller-box's gate instead", done.stderr)
+        done = self.gate("--remote", "auto", "echo here; exit 4", FAKE_HC_MACHINES="")
+        self.assertEqual((done.returncode, done.stdout), (4, "here\n"), done.stderr)
+        self.assertIn("running on caller-box's gate instead", done.stderr)
+        down = self.gate("--remote", "auto", "echo here", FAKE_HC_DOWN="bot-a,bot-b")
+        self.assertEqual((down.returncode, down.stdout), (1, ""))
+        self.assertIn("cannot run remotely:", down.stderr)
         config = self.local / ".config/resource-gate/config.json"
         config.write_text(json.dumps({**RELAXED, "remote_order": ["caller-box"]}))
         done = self.gate("--remote", "auto", "echo here")
@@ -743,7 +827,9 @@ class RemoteRunTest(unittest.TestCase):
         units.mkdir(parents=True)
         (units / "gate.slice").write_text("[Slice]\n")  # so the bot's gate runs what it admits in a scope of gate.slice
         state = self.bots["bot-a"] / ".local/state/resource-gate/heavy-1.json"
-        env = {key: value for key, value in self.env.items() if key != "GATE_REMOTE_LAUNCH"}
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_real_systemd": True}))
+        env = dict(self.env)
         done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a",
                                f"cat /proc/$$/cgroup; cat {state}"],
                               cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
@@ -761,7 +847,9 @@ class RemoteRunTest(unittest.TestCase):
         fake.mkdir()
         (fake / "systemd-run").write_text("#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n")
         (fake / "systemd-run").chmod(0o755)
-        env = {key: value for key, value in self.env.items() if key != "GATE_REMOTE_LAUNCH"}
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_real_systemd": True}))
+        env = dict(self.env)
         env["PATH"] = f"{fake}:{env['PATH']}"
         done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo ran"],
                               cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
@@ -807,7 +895,9 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual(self.leftovers("bot-a"), [])
 
     def test_a_caller_that_stops_polling_ends_the_remote_run_and_its_run_dir(self):
-        env = {**self.env, "GATE_REMOTE_HEARTBEAT_S": "3"}
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_heartbeat_s": 3}))
+        env = dict(self.env)
         caller = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo $$; exec sleep 60"],
                                   cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         pid = int(caller.stdout.readline())
@@ -855,6 +945,22 @@ class SandboxTest(unittest.TestCase):
         self.assertIn(["--ro-bind", str(root / "opt/node-v1"), str(root / "opt/node-v1")],
                       [argv[i:i + 3] for i in range(len(argv))])
         self.assertNotIn(str(root / "opt"), argv)
+
+    def test_a_remote_unit_must_enforce_memory_process_and_swap_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            group = Path(tmp)
+            limits = {"memory.max": str(2 << 30), "pids.max": "512", "memory.swap.max": "0"}
+            for name, value in limits.items():
+                (group / name).write_text(value)
+            with unittest.mock.patch.object(gate, "remote_cgroup", return_value=group), \
+                    unittest.mock.patch.object(gate, "settings", return_value=gate.DEFAULTS):
+                gate.require_remote_unit("fixture")
+                for name, wrong in (("memory.max", "max"), ("pids.max", "1024"), ("memory.swap.max", "1")):
+                    with self.subTest(name=name):
+                        (group / name).write_text(wrong)
+                        with self.assertRaises(ValueError):
+                            gate.require_remote_unit("fixture")
+                        (group / name).write_text(limits[name])
 
     def test_memory_sizes_read_like_systemds(self):
         self.assertEqual([gate.memory_bytes(v) for v in ("2G", "512M", "1.5G", "4096", 1024)],
