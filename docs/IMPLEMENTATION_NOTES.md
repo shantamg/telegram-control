@@ -2611,7 +2611,10 @@ A slot is an `flock` on `~/.local/state/resource-gate/<pool>-<n>.lock`, so the
 kernel frees it when the holder dies; the matching `.json` records the holder's
 terminal (`HC_TERMINAL_ID`), name, command and start, and `gate status`
 deletes any record whose process is gone. There is no daemon and no queue:
-`gate run --wait` polls every five seconds.
+`gate run --wait` polls every five seconds (`wait_poll_s`), and a waiter that
+has not polled for 30 s (`stale_wait_s`, a suspended or hung one) loses its
+place in the queue. Both must be positive numbers with the poll below the stale
+limit; otherwise the gate warns on stderr and uses 5 and 30.
 
 The hook denies an unwrapped heavy command with the exact `gate run '<cmd>'`
 to run instead; when the host is full it returns the refusal: host numbers,

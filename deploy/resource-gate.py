@@ -73,6 +73,8 @@ DEFAULTS = {
     "remote_order": [],  # machines `gate run --remote auto` tries in turn; empty: the one with most free slots
     "remote_memory_max": "2G",  # systemd MemoryMax and TasksMax of a remote run on this host
     "remote_tasks_max": 512,
+    "wait_poll_s": 5,  # how often `gate run --wait` looks again
+    "stale_wait_s": 30,  # a waiter that has not looked for this long loses its place
 }
 # Set on the command a slot holder starts, as "<pool>-<slot>:<holder pid>"; a nested gate inside it runs directly.
 NESTED = "GATE_LEASE"
@@ -86,9 +88,18 @@ def hc_command() -> str:
 
 def settings() -> dict:
     try:
-        return {**DEFAULTS, **json.loads((CONFIG / "config.json").read_text())}
+        cfg = {**DEFAULTS, **json.loads((CONFIG / "config.json").read_text())}
     except (OSError, ValueError):
         return dict(DEFAULTS)
+    poll, stale = cfg["wait_poll_s"], cfg["stale_wait_s"]
+    def positive(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
+    if not (positive(poll) and positive(stale) and poll < stale):
+        print(f"gate: wait_poll_s {poll!r} and stale_wait_s {stale!r} in {CONFIG / 'config.json'} must be positive "
+              f"numbers with wait_poll_s below stale_wait_s; using {DEFAULTS['wait_poll_s']} and "
+              f"{DEFAULTS['stale_wait_s']}.", file=sys.stderr)
+        cfg["wait_poll_s"], cfg["stale_wait_s"] = DEFAULTS["wait_poll_s"], DEFAULTS["stale_wait_s"]
+    return cfg
 
 
 # ---------------------------------------------------------------- host numbers
@@ -227,7 +238,7 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     if reasons:
         return None, reasons
     key = POOLS[pool]["slots"]
-    reasons = queue_reasons(pool, record["pid"]) if key else []
+    reasons = queue_reasons(pool, record["pid"], cfg) if key else []
     if reasons:
         return None, reasons
     if key is None:
@@ -240,21 +251,18 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     return fd, []
 
 
-STALE_WAIT_S = 30
-
-
-def polling(pid: int) -> bool:
+def polling(pid: int, cfg: dict) -> bool:
     """A waiter touches its marker every poll; one that stopped (suspended, hung) must not hold the line."""
     try:
-        return time.time() - (STATE / f"wait-{pid}.json").stat().st_mtime < STALE_WAIT_S
+        return time.time() - (STATE / f"wait-{pid}.json").stat().st_mtime < float(cfg["stale_wait_s"])
     except OSError:
         return False
 
 
-def queue_reasons(pool: str, pid: int) -> list[str]:
+def queue_reasons(pool: str, pid: int, cfg: dict) -> list[str]:
     """Waiters are admitted oldest first, so a request is refused while anyone older waits for the pool."""
     waiting = sorted((lease for lease in leases() if lease["pool"] == f"wait:{pool}"
-                      and (lease["pid"] == pid or polling(lease["pid"]))),
+                      and (lease["pid"] == pid or polling(lease["pid"], cfg))),
                      key=lambda lease: (lease["started"], lease["pid"]))
     pids = [lease["pid"] for lease in waiting]
     ahead = pids.index(pid) if pid in pids else len(pids)
@@ -618,7 +626,7 @@ def hook() -> int:
     if pool == "heavy" and not reasons and len(leases_in("heavy")) >= int(cfg["heavy_slots"]):
         reasons = [f"all {cfg['heavy_slots']} heavy slots are in use"]
     if pool == "heavy" and not reasons:
-        reasons = queue_reasons("heavy", os.getpid())
+        reasons = queue_reasons("heavy", os.getpid(), cfg)
     if reasons:
         deny(refusal(pool, reasons, command, cfg))
     else:
@@ -732,7 +740,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     loaded = installed_version()
     try:
         while deadline is None or time.time() < deadline:
-            time.sleep(5)
+            time.sleep(float(cfg["wait_poll_s"]))
             if loaded and installed_version() != loaded:
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
