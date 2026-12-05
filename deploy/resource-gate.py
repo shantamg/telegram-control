@@ -915,13 +915,14 @@ REMOTE_MAX_STAGED = 16
 REMOTE_SPEC_BYTES = 16 << 10
 REMOTE_MAX_RUN_S = 4 * 3600
 REMOTE_WORKSPACE_BYTES = 768 << 20
-REMOTE_JOB_ROOT = Path("/work")
+REMOTE_TMP = Path("/tmp")
+REMOTE_JOB_ROOT = REMOTE_TMP / ".gate"
 REMOTE_LOG_BYTES = 8 << 20
 REMOTE_OUTPUT_EXCEEDED = 125
 # Tests that ask git about their checkout get a one-commit repo of the shipped tree (its HEAD is not the caller's).
 SNAPSHOT = """
 set -eu
-mkdir -p "$1/home" "$1/tmp" "$1/tree"
+mkdir -p "$1/home" "$1/tree"
 if ! (cp -RP "$1/input/." "$1/tree" && cd "$1/tree" && git init -q && git add -A &&
       git -c user.name=gate -c user.email=gate@localhost commit -q --allow-empty --no-verify -m "gate run --remote snapshot"); then
     echo 'gate: could not initialize the size-limited remote workspace' >&2
@@ -1150,7 +1151,7 @@ def sandbox_argv(work: Path, limits: tuple[int, int] | None = None) -> list[str]
     network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible.
     limits (address-space bytes, processes) become the command's RLIMIT_AS and RLIMIT_NPROC: RLIMIT_NPROC counts
     the sandbox's own user namespace, so it is per run."""
-    env = {"PATH": REMOTE_PATH, "HOME": str(REMOTE_JOB_ROOT / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+    env = {"PATH": REMOTE_PATH, "HOME": str(REMOTE_JOB_ROOT / "home"), "TMPDIR": str(REMOTE_TMP), "LANG": "C.UTF-8"}
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return None
@@ -1168,8 +1169,8 @@ def sandbox_argv(work: Path, limits: tuple[int, int] | None = None) -> list[str]
     # --unshare-all less the cgroup namespace, so the command can see which unit holds it; the user namespace is
     # required (not -try), since RLIMIT_NPROC would otherwise count every process of the user on the host.
     root = REMOTE_JOB_ROOT
-    argv += ["--size", str(REMOTE_WORKSPACE_BYTES), "--tmpfs", str(root),
-             "--ro-bind", str(work / "tree"), str(root / "input"), "--symlink", str(root / "tmp"), "/tmp",
+    argv += ["--size", str(REMOTE_WORKSPACE_BYTES), "--tmpfs", str(REMOTE_TMP),
+             "--dir", str(root), "--ro-bind", str(work / "tree"), str(root / "input"),
              "--remount-ro", "/", "--remount-ro", "/dev", "--remount-ro", "/proc", "--chdir", str(root),
              "--unshare-user", "--disable-userns", "--unshare-ipc", "--unshare-pid",
              "--unshare-net", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv"]
