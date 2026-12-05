@@ -496,7 +496,7 @@ class RemoteRunTest(unittest.TestCase):
     """`gate run --remote` against machines faked by an hc that runs `exec --on M` here, with M's own HOME."""
 
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
+        self.root = Path(tempfile.mkdtemp()).resolve()  # macOS: /var is /private/var
         self.addCleanup(subprocess.run, ["rm", "-rf", str(self.root)])
         self.local = self.home(self.root / "local", heavy_slots=1)
         hc = self.local / ".local/bin/hc"
@@ -552,7 +552,7 @@ class RemoteRunTest(unittest.TestCase):
         (stale / "work").mkdir(parents=True)
         os.utime(stale, (0, 0))
         state = self.bots["bot-b"] / ".local/state/resource-gate/heavy-1.json"
-        done = self.gate("--remote", "auto", f"cat vendor/lib/inner.txt committed.txt new.txt; ls; git status --short | wc -l; cat {state}; exit 3")
+        done = self.gate("--remote", "auto", f"cat vendor/lib/inner.txt committed.txt new.txt; ls; git status --short | wc -l | tr -d " "; cat {state}; exit 3")
         self.assertEqual(done.returncode, 3, done.stderr)
         self.assertIn("running on bot-b: 3 free heavy slot(s) of 3", done.stderr)
         self.assertIn("inner\nchanged\nnew\n", done.stdout)
