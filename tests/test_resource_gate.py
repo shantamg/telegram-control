@@ -563,6 +563,25 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual(self.leftovers("bot-b"), [])  # its own run dir and the stale one
         self.assertEqual(self.leftovers("bot-a"), [])
 
+    def test_remote_order_takes_the_first_machine_with_a_free_slot_then_the_local_gate(self):
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "remote_order": ["bot-a", "bot-b"]}))
+        done = self.gate("--remote", "auto", "true")
+        self.assertIn("running on bot-a:", done.stderr)  # bot-b has more free slots, bot-a comes first
+        state = self.bots["bot-a"] / ".local/state/resource-gate"
+        held = subprocess.Popen([sys.executable, str(GATE), "run", "sleep 30"], cwd=self.bots["bot-a"],
+                                env={**self.env, "HOME": str(self.bots["bot-a"])})
+        self.addCleanup(held.wait)
+        self.addCleanup(held.kill)
+        deadline = time.time() + 10
+        while not (state / "heavy-1.json").exists() and time.time() < deadline:
+            time.sleep(0.1)
+        done = self.gate("--remote", "auto", "true")
+        self.assertIn("running on bot-b:", done.stderr)  # bot-a's only slot is held
+        done = self.gate("--remote", "auto", "echo local", FAKE_HC_DOWN="bot-b")
+        self.assertEqual(done.stdout, "local\n")
+        self.assertIn("no free heavy slot on bot-a, bot-b", done.stderr)
+
     def test_the_command_sees_a_clean_environment(self):
         done = self.gate("--remote", "bot-a", "--", "env")
         self.assertEqual(done.returncode, 0, done.stderr)

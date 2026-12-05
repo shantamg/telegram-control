@@ -3560,7 +3560,12 @@ and runs CMD there, in that host's own gate:
 - **Which machine:** `auto` probes every connected `hc machine` in parallel
   and picks the most free heavy slots (slots minus holders and waiters, 0 when
   overloaded), then the most CPUs. A machine without a working sandbox or an
-  installed gate is unusable. With no usable machine, the run falls back to the
+  installed gate is unusable. With `remote_order` set in the gate config (a
+  list of machines; empty by default, because the repo names no machine),
+  `auto` instead takes the first listed machine with a free heavy slot and
+  otherwise runs on the local gate. hq-bot sets `["mmc-bot", "lovely-bot"]`:
+  the desk suite took 124 s on mmc-bot (m7i) against 321 s on lovely-bot
+  (t3a). With no usable machine, the run falls back to the
   local gate, with a note on stderr; a named machine that is down falls back
   the same way.
 - **The other side is this same file.** Each run uploads the caller's

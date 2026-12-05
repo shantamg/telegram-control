@@ -60,6 +60,7 @@ DEFAULTS = {
     "max_disk_used_pct": 90.0,
     "long_hold_minutes": 30,
     "remote_time_limit_minutes": 30,
+    "remote_order": [],  # machines `gate run --remote auto` tries in turn; empty: the one with most free slots
 }
 # Set on the command a slot holder starts, as "<pool>-<slot>:<holder pid>"; a nested gate inside it runs directly.
 NESTED = "GATE_LEASE"
@@ -887,8 +888,12 @@ def probe(machine: str) -> dict | None:
 
 
 def pick_machine(wanted: str) -> tuple[str | None, str]:
-    """(machine, note). None means run on the local gate."""
-    candidates = machines() if wanted == "auto" else [wanted]
+    """(machine, note). None means run on the local gate.
+
+    With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot, else the local
+    gate; without it, the machine with the most free heavy slots."""
+    order = [m for m in settings()["remote_order"] if m != HOST] if wanted == "auto" else []
+    candidates = order or (machines() if wanted == "auto" else [wanted])
     if not candidates:
         return None, "no other machine is connected"
     with ThreadPoolExecutor(len(candidates)) as pool:
@@ -896,7 +901,12 @@ def pick_machine(wanted: str) -> tuple[str | None, str]:
     usable = {m: info for m, info in found.items() if info}
     if not usable:
         return None, f"{', '.join(candidates)}: unreachable or without a working sandbox (bwrap) and gate"
-    best = max(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]))
+    if order:
+        best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
+        if best is None:
+            return None, f"no free heavy slot on {', '.join(order)} (remote_order), or unreachable"
+    else:
+        best = max(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]))
     return best, f"{best}: {usable[best]['free']} free heavy slot(s) of {usable[best]['heavy_slots']}, {usable[best]['cpus']} CPUs"
 
 
