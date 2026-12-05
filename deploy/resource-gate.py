@@ -866,7 +866,8 @@ def status(args: argparse.Namespace) -> int:
         now = time.time()
         held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg)} for lease in held]
         print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
-                          "overloaded": overloads(snap, cfg, "heavy")}, indent=2))
+                          "overloaded": overloads(snap, cfg, "heavy"),
+                          "spawn_overloaded": overloads(snap, cfg, "spawn")}, indent=2))
         return 0
     print(describe(snap) + ".")
     if OFF.exists():
