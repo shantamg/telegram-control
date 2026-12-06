@@ -26,6 +26,9 @@ import voice_settings
 
 
 class HerdrReceiptStage(IntEnum):
+    # Before SENDING: a transcript that is not ready must not hold back the
+    # receipt's later stages. Older outbox code handles any integer stage.
+    TRANSCRIPTION_WAITING = 0
     SENDING = 1
     WAITING = 2
     WORKING = 3
@@ -40,10 +43,31 @@ CONTROL_SPEAKER = telegram_formatting.CONTROL_SPEAKER
 _LOCAL_AGENT_LEASE_OWNER = re.compile(
     r"(.+):([1-9][0-9]*):agent:[A-Za-z0-9_-]+"
 )
+_LOCAL_INBOX_LEASE_OWNER = re.compile(
+    r"(.+):([1-9][0-9]*):inbox:[A-Za-z0-9_-]+"
+)
+
+_ORPHANED_INBOX_ERROR = re.compile(
+    r"worker stopped while handling this job \(([0-9]+) in a row\)"
+)
+ORPHANED_INBOX_MAX_DEATHS = 5
 
 
-def _local_agent_lease_owner_is_gone(lease_owner: Optional[str]) -> bool:
-    """Prove that a standard single-Mac lease no longer has a worker process.
+def _retry_delay(base_delay: float, attempts: int, max_delay: float = float("inf")) -> float:
+    """Exponential backoff that stays a float at any attempt count.
+
+    A raw 2 ** (attempts - 1) times a float overflows at attempt 1025, which a
+    week of voice-note retries reaches; the exponent is capped well before.
+    """
+
+    return min(max_delay, base_delay * 2.0 ** min(max(0, attempts - 1), 30))
+
+
+def _local_lease_owner_is_gone(
+    lease_owner: Optional[str],
+    pattern: re.Pattern = _LOCAL_AGENT_LEASE_OWNER,
+) -> bool:
+    """Prove that a standard single-host lease no longer has a worker process.
 
     The hostname embedded in a lease is diagnostic, not stable identity: macOS
     can change it when the network changes while the controller is running.
@@ -51,7 +75,7 @@ def _local_agent_lease_owner_is_gone(lease_owner: Optional[str]) -> bool:
     authoritative liveness check even when that hostname has changed.
     """
 
-    match = _LOCAL_AGENT_LEASE_OWNER.fullmatch(str(lease_owner or ""))
+    match = pattern.fullmatch(str(lease_owner or ""))
     if match is None:
         return False
     try:
@@ -1851,6 +1875,28 @@ class DurableStore:
                 """,
                 (timestamp, timestamp),
             )
+            # A worker that died mid-job (an out-of-memory kill, a restart)
+            # leaves its lease to run out: up to twenty minutes in which the
+            # owner's receipt says nothing. Release it as soon as the owning
+            # process is provably gone. Every handler is keyed by its job, so
+            # running it again does not deliver twice. Only the first death
+            # is retried at once: a job that keeps killing its worker backs
+            # off and, after a few deaths in a row, stops with a clear notice.
+            for orphan in self.connection.execute(
+                """
+                SELECT job_id, lease_owner, last_error
+                FROM inbox_jobs WHERE state = 'leased'
+                """
+            ).fetchall():
+                if _local_lease_owner_is_gone(
+                    orphan["lease_owner"], _LOCAL_INBOX_LEASE_OWNER
+                ):
+                    self._release_orphaned_inbox_job(
+                        int(orphan["job_id"]),
+                        str(orphan["lease_owner"]),
+                        orphan["last_error"],
+                        timestamp,
+                    )
             row = self.connection.execute(
                 """
                 SELECT job_id
@@ -1889,6 +1935,45 @@ class DurableStore:
             payload=json.loads(claimed["payload_json"]),
             attempts=int(claimed["attempts"]),
         )
+
+    def _release_orphaned_inbox_job(
+        self,
+        job_id: int,
+        lease_owner: str,
+        last_error: Optional[str],
+        timestamp: float,
+    ) -> None:
+        match = _ORPHANED_INBOX_ERROR.fullmatch(last_error or "")
+        deaths = int(match.group(1)) + 1 if match else 1
+        state = "dead" if deaths >= ORPHANED_INBOX_MAX_DEATHS else "queued"
+        delay = 0.0 if deaths == 1 else _retry_delay(5.0, deaths - 1, 300.0)
+        self.connection.execute(
+            """
+            UPDATE inbox_jobs
+            SET state = ?, available_at = ?, lease_owner = NULL,
+                lease_expires_at = NULL, last_error = ?, updated_at = ?
+            WHERE job_id = ? AND state = 'leased' AND lease_owner = ?
+            """,
+            (
+                state,
+                timestamp + delay,
+                f"worker stopped while handling this job ({deaths} in a row)",
+                timestamp,
+                job_id,
+                lease_owner,
+            ),
+        )
+        if state == "dead":
+            try:
+                self._enqueue_terminal_input_failure(
+                    job_id,
+                    f"{CONTROL_SPEAKER}\n\n❌ Processing stopped: the worker "
+                    "handling this message kept stopping. Please send it again.",
+                    timestamp,
+                )
+            except StoreError:
+                # A text message has no receipt to finish; it simply stops.
+                pass
 
     def complete_job(
         self, job_id: int, worker_id: str, now: Optional[float] = None
@@ -1932,7 +2017,7 @@ class DurableStore:
                 raise LeaseLostError(f"Inbox lease for job {job_id} is no longer owned.")
             attempts = int(row["attempts"])
             new_state = "dead" if attempts >= max_attempts else "queued"
-            delay = min(max_delay, base_delay * (2 ** max(0, attempts - 1)))
+            delay = _retry_delay(base_delay, attempts, max_delay)
             cursor = self.connection.execute(
                 """
                 UPDATE inbox_jobs
@@ -1968,6 +2053,59 @@ class DurableStore:
             self.connection.execute("ROLLBACK")
             raise
         return new_state
+
+    def finish_voice_receipt_failed(self, source_inbox_job_id: int, text: str) -> bool:
+        """End a Control or agent voice receipt with a failure, in place.
+
+        A receipt still queued carries the failure instead of its
+        "transcribing" text; one already sent is edited to it. False when the
+        receipt is mid-send or absent: the caller replies separately.
+        """
+
+        job_id = int(source_inbox_job_id)
+        receipts = (f"agent-input:{job_id}:receipt", f"router-input:{job_id}:receipt")
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute(
+                """
+                SELECT message_id, state, params_json, telegram_result_json
+                FROM outbox_messages WHERE operation_id IN (?, ?)
+                ORDER BY message_id LIMIT 1
+                """,
+                receipts,
+            ).fetchone()
+            finished = False
+            if row is not None and row["state"] == "queued":
+                params = json.loads(row["params_json"])
+                params.pop("parse_mode", None)
+                params.pop("reply_markup", None)
+                params["text"] = text
+                self.connection.execute(
+                    "UPDATE outbox_messages SET params_json = ? WHERE message_id = ? AND state = 'queued'",
+                    (json.dumps(params, separators=(",", ":"), sort_keys=True), int(row["message_id"])),
+                )
+                finished = True
+            elif row is not None and row["state"] == "sent" and row["telegram_result_json"]:
+                params = json.loads(row["params_json"])
+                result = json.loads(row["telegram_result_json"])
+                # The operation a dead job's terminal failure would use, so
+                # the receipt is never finished twice.
+                self.enqueue_api_call(
+                    operation_id=f"inbox:{job_id}:voice-terminal-failure",
+                    method="editMessageText",
+                    params={
+                        "chat_id": int(params["chat_id"]),
+                        "message_id": int(result["message_id"]),
+                        "text": text,
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                )
+                finished = True
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+        return finished
 
     def _enqueue_terminal_input_failure(
         self,
@@ -2896,6 +3034,35 @@ class DurableStore:
             ),
         )
         return int(updated.rowcount)
+
+    def record_kept_voice(self, job_id: int, path: Path) -> None:
+        """Name the kept audio of a voice note that waits for transcription.
+
+        The field rides in the job's payload, which older code passes through
+        to the handler unread.
+        """
+        self.connection.execute(
+            "UPDATE inbox_jobs SET payload_json = json_set(payload_json, '$.kept_voice_path', ?) "
+            "WHERE job_id = ?",
+            (str(path), int(job_id)),
+        )
+
+    def record_voice_input_failure(self, job_id: int) -> int:
+        """Count one more failure on a voice note's own audio; return the total.
+
+        Rides in the job's payload like kept_voice_path, so retry_dead keeps it.
+        """
+        self.connection.execute(
+            "UPDATE inbox_jobs SET payload_json = json_set(payload_json, '$.voice_input_failures', "
+            "COALESCE(json_extract(payload_json, '$.voice_input_failures'), 0) + 1) "
+            "WHERE job_id = ?",
+            (int(job_id),),
+        )
+        row = self.connection.execute(
+            "SELECT json_extract(payload_json, '$.voice_input_failures') FROM inbox_jobs WHERE job_id = ?",
+            (int(job_id),),
+        ).fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else 1
 
     def stage_herdr_receipt_edit(self, job_id: int, stage: HerdrReceiptStage, params: dict) -> None:
         """Hold each stage until Telegram has assigned an ID to the receipt."""
@@ -7457,7 +7624,7 @@ class DurableStore:
                 )
             attempts = int(row["attempts"])
             state = "dead" if attempts >= max_attempts else "queued"
-            delay = base_delay * (2 ** max(0, attempts - 1))
+            delay = _retry_delay(base_delay, attempts)
             final_text = (
                 f"{CONTROL_SPEAKER}\n\n"
                 "❌ I couldn’t safely interpret that request. Please try "
@@ -11337,7 +11504,7 @@ class DurableStore:
                 )
                 self.connection.execute("COMMIT")
                 return "cancelled"
-            if _local_agent_lease_owner_is_gone(row["lease_owner"]):
+            if _local_lease_owner_is_gone(row["lease_owner"]):
                 orphaned_owner = str(row["lease_owner"])
                 self.connection.execute(
                     """
@@ -12948,7 +13115,7 @@ class DurableStore:
                 )
             attempts = int(row["attempts"])
             state = "dead" if attempts >= max_attempts else "queued"
-            delay = base_delay * (2 ** max(0, attempts - 1))
+            delay = _retry_delay(base_delay, attempts)
             self.connection.execute(
                 """
                 UPDATE agent_mailbox
@@ -13439,7 +13606,7 @@ class DurableStore:
                 )
             attempts = int(row["attempts"])
             new_state = "dead" if attempts >= max_attempts else "queued"
-            delay = min(max_delay, base_delay * (2 ** max(0, attempts - 1)))
+            delay = _retry_delay(base_delay, attempts, max_delay)
             cursor = self.connection.execute(
                 """
                 UPDATE outbox_messages

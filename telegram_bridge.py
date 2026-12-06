@@ -48,6 +48,8 @@ GROUP_ADMIN_RIGHTS = ("change_info", "delete_messages", "manage_topics")
 RETRYABLE_HANDLER_EXIT = 75
 # A linked Herdr agent cannot take input yet. Retried patiently and quietly.
 HERDR_BUSY_HANDLER_EXIT = 76
+# A voice note is kept and waits for the local speech runtime. Retried for days.
+SPEECH_WAITING_HANDLER_EXIT = 77
 
 
 class BridgeError(RuntimeError):
@@ -56,6 +58,10 @@ class BridgeError(RuntimeError):
 
 class RetryableHandlerError(BridgeError):
     """A handler failure that the durable inbox should retry silently."""
+
+
+class SpeechWaitingHandlerError(BridgeError):
+    """A kept voice note that the inbox retries until it can be transcribed."""
 
 
 class HerdrBusyHandlerError(BridgeError):
@@ -885,6 +891,11 @@ def process_update(
             "TELEGRAM_CALLBACK_QUERY_ID": str(
                 callback_query.get("id", "") if isinstance(callback_query, dict) else ""
             ),
+            # This worker retries SPEECH_WAITING_HANDLER_EXIT for days. A
+            # handler run by an older worker, which would count that exit as
+            # an ordinary failure, ends a waiting voice note in a clear message
+            # instead of promising a retry that will not come.
+            "TELEGRAM_CONTROL_SPEECH_WAIT": "1",
         }
     )
     if extra_environment:
@@ -898,6 +909,8 @@ def process_update(
     if result.returncode != 0:
         if result.returncode == HERDR_BUSY_HANDLER_EXIT:
             raise HerdrBusyHandlerError("The linked Herdr agent is not ready yet.")
+        if result.returncode == SPEECH_WAITING_HANDLER_EXIT:
+            raise SpeechWaitingHandlerError("A kept voice note is waiting for the speech runtime.")
         if result.returncode == RETRYABLE_HANDLER_EXIT:
             raise RetryableHandlerError(
                 "Handler reported a retryable Telegram transport failure."

@@ -170,7 +170,9 @@ Every step is a separate, explicit action; none of them runs from an install.
 4. **Install the receiver on hq-bot.** HQ installs the release and its
    service files ([linux-herdr](../getting-started/linux-herdr.md)); the
    **owner** pairs the bot token on hq-bot with
-   `python3 telegram_bridge.py setup` (hidden input). The token moves; no one
+   `python3 telegram_bridge.py setup` (hidden input). Check the speech runtime
+   came along: `python3 ~/.local/share/telegram-control/app/deploy/herdr-host.py check`
+   exits 5 and names the missing piece if hq-bot cannot transcribe voice notes. The token moves; no one
    else handles it. Then `systemctl --user enable --now telegram-control.service`
    and, with hq-bot's `herdr-relay.json` from "Before the window",
    `systemctl --user enable --now telegram-relay-poll.service` (copied from
