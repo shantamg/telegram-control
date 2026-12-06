@@ -83,6 +83,20 @@ class HerdrSpawnTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["terminal"], "t1p")
 
+    def test_named_account_goes_through_capacity_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            hc = folder / "home/.local/bin/hc"
+            hc.parent.mkdir(parents=True)
+            for binary in (hc, hc.with_name("gate")):
+                binary.write_text(self.STUB)
+                binary.chmod(0o755)
+            result = self.run_spawn(folder, "", "--account", "hfs")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = json.loads((folder / "gate.json").read_text())
+            self.assertEqual(argv[-5:], ["--account", "hfs", "--", "codex", "Do work"])
+            self.assertFalse((folder / "hc.json").exists())
+
     def test_child_and_grandchild_report_to_immediate_parent(self):
         for parent in ("t1n", "t1p"):
             with self.subTest(parent=parent):

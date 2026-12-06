@@ -4,14 +4,15 @@
 # Telegram topic. Prints the terminal address.
 #
 # herdr-spawn --name NAME [--agent codex|claude] [--cwd DIR] [--on MACHINE]
-#             [--telegram "Topic name"] [--no-report] [--require-capacity] [--space NAME] [--tab NAME] -- "task text"
+#             [--account NAME] [--telegram "Topic name"] [--no-report] [--require-capacity] [--space NAME] [--tab NAME] -- "task text"
 set -eu
-agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab="" require_capacity=0
+agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab="" require_capacity=0 account=""
 parent=${HC_TERMINAL_ID:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) name=$2; shift 2;;
     --agent) agent=$2; shift 2;;
+    --account) account=$2; shift 2;;
     --cwd) cwd=$2; shift 2;;
     --on) on=$2; shift 2;;
     --telegram) topic=$2; shift 2;;
@@ -51,14 +52,19 @@ if [ -n "$on" ]; then
     fi
 fi
 gate="$HOME/.local/bin/gate"
-if [ "$require_capacity" = 1 ]; then
+if [ "$require_capacity" = 1 ] || [ -n "$account" ]; then
   [ -z "$on" ] || { echo "herdr-spawn: capacity-checked launches must start on the destination host" >&2; exit 2; }
   [ -x "$gate" ] || { echo "herdr-spawn: capacity check unavailable; install the resource gate and retry" >&2; exit 127; }
   launch_parent=
   if [ "$report" = 1 ] && [ -n "$parent" ]; then
     launch_parent=--outlive-parent
   fi
-  out=$("$gate" launch-spawn --name "$name" --cwd "$cwd" ${launch_parent:+"$launch_parent"} -- "$agent" "$task")
+  if [ -n "$account" ]; then
+    set -- --account "$account"
+  else
+    set --
+  fi
+  out=$("$gate" launch-spawn --name "$name" --cwd "$cwd" "$@" ${launch_parent:+"$launch_parent"} -- "$agent" "$task")
 else
   if [ -x "$gate" ]; then
     # Only a refusal (75) stops the legacy spawn; a broken gate must not.
