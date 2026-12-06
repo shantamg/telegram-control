@@ -3878,3 +3878,73 @@ This does not change isolation or stop behavior for jobs. A remote heavy run
 still has a destination-host heavy slot, time and process limits, and the
 systemd memory cap where supported. The remote runner streams an end reason
 back to the invoking tool without ending the Herdr session.
+
+## A voice note is never dropped for want of a speech runtime (December 2026)
+
+**The incident.** On 2026-12-05 at 23:46 UTC a 12-second voice note in the HQ
+lead topic reached hq-bot, the new hub, which had been moved from lovely-bot
+without `~/.local/share/telegram-control/speech`. `transcribe_wav` raised
+`FileNotFoundError` for `venv/bin/python`. That is an `OSError`, which the
+handler did not catch, so the worker failed the job five times, killed it and
+edited the receipt to "Processing stopped. Check the Herdr pane before sending
+again." Nothing reached the lead, and nothing had said the runtime was absent.
+
+**One probe.** `speech_runtime.py` lists what a Linux receiver lacks: the venv
+Python, the four Parakeet files, ffmpeg (transcription), and Piper with
+`voice.onnx` and `voice.onnx.json` (spoken replies). Every health surface asks
+it:
+
+- `telegram_control.py status` gains `speech_runtime`, `problems` and
+  `healthy`. A missing transcription or synthesis piece makes `healthy` false
+  and names the piece. On Linux `status` no longer calls `launchctl`, which
+  does not exist there, and reports `launch_agent.loaded` as null.
+- `doctor` lists each missing transcription piece as a problem on Linux, and
+  synthesis pieces as optional notices.
+- `run` logs a `speech_runtime_unhealthy` event at startup (in the journal on
+  hq-bot).
+- `deploy/herdr-host.py check` reports `speech` on a receiver (a host whose
+  config names the packaged `on_message.py`) and exits 5 when it is
+  incomplete. A peer never transcribes and is not checked.
+- The hub cutover runbook names that check after pairing.
+
+**The waiting state.** `transcribe_voice_note` lets a download failure
+propagate as before, for the inbox's transport retries. Any failure after the
+audio is in hand (a runtime piece missing, a crash, a timeout, a decoder
+error) keeps the audio at `<store folder>/kept-voice/<job id>.ogg`, records
+that path as `kept_voice_path` in the job's payload, and raises
+`VoiceWaiting`. A later attempt reads the kept file instead of downloading
+again, and deletes it after a transcript.
+
+- In a linked Herdr topic the receipt is edited once (stage `WAITING`) to "I
+  couldn't transcribe this voice note: the speech model is missing on hq-bot.
+  I've kept it and will transcribe it as soon as it's fixed." The linked agent
+  gets one plain prompt, before any transcript, naming the note's length and
+  UTC time and the reason (`herdr_telegram.announce_waiting_voice`, recorded
+  under `herdr-voice-wait:<job>`). A busy agent gets it on a later retry.
+- Elsewhere the handler queues one reply to the note with the same text
+  (outbox operation `voice-wait:<job>:notice`). Managed agents and Control get
+  the transcript when it exists; they get no separate early note.
+- The handler exits 77 (`SPEECH_WAITING_HANDLER_EXIT`). The worker retries the
+  job every 1 to 5 minutes for about a week (2016 attempts), so a fixed
+  runtime delivers the transcript within five minutes with no one replaying
+  anything. Only after that week does the job die, with a message that says
+  the audio is kept.
+
+**No cloud fallback.** Telegram voice is transcribed only on the receiver.
+The owner's decision for the portal is that his notes are never sent to
+AssemblyAI, so no AssemblyAI path or setting was added here.
+
+**Mixed versions.** Exit 77 is read by the long-running `work` process. Until
+it restarts on this code, an older worker treats 77 as an ordinary failure and
+the job dies after five tries as before. Only `request-restart` is needed; there is
+no schema change, and the payload field is ignored by older code.
+
+**Verified.** `tests/test_voice_never_drops.py` drives the incident's path
+through `on_message.main()` with a scratch store and a fake terminal: the exit
+code, one lead note with "12-second" and "23:46 UTC", the kept audio and its
+recorded path, exactly one waiting text and no "Processing stopped", a silent
+second attempt with no second download, then delivery of the transcript from
+the kept audio and its removal. It also covers a `FileNotFoundError` inside
+the transcriber, the worker keeping the job queued past five attempts with at
+most five minutes between them, the one-time reply outside Herdr, and
+`status`, `doctor`, startup and `herdr-host.py check` naming the gap.

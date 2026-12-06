@@ -2893,6 +2893,18 @@ class DurableStore:
         )
         return int(updated.rowcount)
 
+    def record_kept_voice(self, job_id: int, path: Path) -> None:
+        """Name the kept audio of a voice note that waits for transcription.
+
+        The field rides in the job's payload, which older code passes through
+        to the handler unread.
+        """
+        self.connection.execute(
+            "UPDATE inbox_jobs SET payload_json = json_set(payload_json, '$.kept_voice_path', ?) "
+            "WHERE job_id = ?",
+            (str(path), int(job_id)),
+        )
+
     def stage_herdr_receipt_edit(self, job_id: int, stage: HerdrReceiptStage, params: dict) -> None:
         """Hold each stage until Telegram has assigned an ID to the receipt."""
         key = f"herdr-voice-pending:{int(job_id)}:{stage.value}"

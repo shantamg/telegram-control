@@ -6,12 +6,14 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import app_config
 import claude_sessions
@@ -19,6 +21,7 @@ import codex_sessions
 import detached_worker
 import discovery
 import helper_paths
+import speech_runtime
 import herdr_telegram
 import local_actions
 import provider_adapters
@@ -5423,21 +5426,125 @@ def transcribing_receipt(
     return "🎙️ <b>Transcribing…</b>"
 
 
+class VoiceWaiting(Exception):
+    """A voice note that could not be transcribed yet. Its audio is kept and
+    the durable inbox retries it until the local speech runtime works."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+        # Set once the surface-specific path has told the owner and the lead.
+        self.announced = False
+
+    def owner_text(self) -> str:
+        return (
+            f"I couldn't transcribe this voice note: {self.reason}. "
+            "I've kept it and will transcribe it as soon as it's fixed."
+        )
+
+
+def kept_voice_path() -> Optional[Path]:
+    """Where a durable job keeps its audio while it waits for transcription."""
+    database = os.environ.get("TELEGRAM_CONTROL_DB")
+    job_id = os.environ.get("TELEGRAM_CONTROL_JOB_ID")
+    if not database or not job_id:
+        return None
+    return Path(database).parent / "kept-voice" / f"{int(job_id)}.ogg"
+
+
+def keep_voice(source: Path, kept: Path) -> None:
+    kept.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    partial = kept.with_suffix(".partial")
+    shutil.copyfile(source, partial)
+    partial.chmod(0o600)
+    os.replace(partial, kept)
+    with DurableStore(Path(os.environ["TELEGRAM_CONTROL_DB"])) as store:
+        store.record_kept_voice(int(os.environ["TELEGRAM_CONTROL_JOB_ID"]), kept)
+
+
 def transcribe_voice_note(voice: dict) -> str:
-    """Download one Telegram voice note and transcribe it locally."""
+    """Transcribe one Telegram voice note locally.
+
+    A download failure propagates for the inbox's transport retries. Every
+    failure after the audio is in hand, from a missing speech runtime to a
+    crash in the transcriber, keeps the audio and raises VoiceWaiting: the
+    note is never dropped because this machine cannot transcribe it yet.
+    """
+    kept = kept_voice_path()
     with tempfile.TemporaryDirectory(
         prefix="telegram-voice-"
     ) as temporary_directory:
         temp_dir = Path(temporary_directory)
         source_path = temp_dir / "voice.ogg"
-        wav_path = temp_dir / "voice.wav"
-        bridge.download_telegram_file(
-            str(voice["file_id"]),
-            source_path,
-            max_bytes=MAX_VOICE_BYTES,
-        )
-        convert_to_wav(source_path, wav_path)
-        return transcribe_wav(wav_path)
+        if kept is not None and kept.is_file():
+            source_path = kept
+        else:
+            bridge.download_telegram_file(
+                str(voice["file_id"]),
+                source_path,
+                max_bytes=MAX_VOICE_BYTES,
+            )
+        try:
+            missing = (
+                speech_runtime.transcription_missing()
+                if helper_paths.IS_LINUX
+                else []
+            )
+            if missing:
+                raise VoiceWaiting(speech_runtime.plain_reason(missing))
+            wav_path = temp_dir / "voice.wav"
+            convert_to_wav(source_path, wav_path)
+            transcript = transcribe_wav(wav_path)
+        except Exception as exc:
+            print(f"Voice note waits for transcription: {exc!r}", file=sys.stderr, flush=True)
+            waiting = (
+                exc
+                if isinstance(exc, VoiceWaiting)
+                else VoiceWaiting(speech_runtime.plain_reason([]))
+            )
+            if kept is not None and source_path != kept:
+                keep_voice(source_path, kept)
+            raise waiting from exc
+    if kept is not None:
+        kept.unlink(missing_ok=True)
+    return transcript
+
+
+def voice_waiting_note(message: dict, reason: str) -> str:
+    """Tell the lead a voice note exists before its transcript can."""
+    duration = int((message.get("voice") or {}).get("duration") or 0)
+    sent_at = datetime.fromtimestamp(
+        int(message.get("date") or time.time()), timezone.utc
+    )
+    return (
+        f"[Telegram Control] The user sent a {duration}-second voice note in "
+        f"this topic at {sent_at:%H:%M UTC on %Y-%m-%d}, but I couldn't "
+        f"transcribe it: {reason}. The audio is kept, and its transcript will "
+        "reach you here automatically once transcription works. There is "
+        "nothing to reply to yet."
+    )
+
+
+def announce_voice_waiting(message: Optional[dict], waiting: VoiceWaiting) -> bool:
+    """Reply once in the note's own chat with the reason it is waiting."""
+    database = os.environ.get("TELEGRAM_CONTROL_DB")
+    job_id = os.environ.get("TELEGRAM_CONTROL_JOB_ID")
+    if not database or not job_id:
+        return False
+    chat_id, thread_id = surface_coordinates()
+    params: dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_thread_id": thread_id,
+        "text": waiting.owner_text(),
+    }
+    if message and message.get("message_id"):
+        params["reply_parameters"] = {
+            "message_id": int(message["message_id"]),
+            "allow_sending_without_reply": True,
+        }
+    with DurableStore(Path(database)) as store:
+        store.enqueue_api_call(f"voice-wait:{int(job_id)}:notice", "sendMessage", params)
+    return True
 
 
 def handle_voice(update: dict, voice: dict) -> None:
@@ -5950,6 +6057,15 @@ def handle_herdr_topic(message: dict) -> bool:
             )
             try:
                 text = transcribe_voice_note(voice)
+            except VoiceWaiting as waiting:
+                store.stage_herdr_receipt_edit(
+                    job_id, HerdrReceiptStage.WAITING, {"text": waiting.owner_text()}
+                )
+                herdr_telegram.announce_waiting_voice(
+                    store, binding, job_id, voice_waiting_note(message, waiting.reason)
+                )
+                waiting.announced = True
+                raise
             except bridge.BridgeError as exc:
                 if bridge.is_retryable_telegram_error(exc):
                     raise
@@ -6168,6 +6284,11 @@ def main() -> int:
                 f"{telegram_help.HELP_HINT}"
             )
         return 0
+    except VoiceWaiting as waiting:
+        if waiting.announced or announce_voice_waiting(message, waiting):
+            return bridge.SPEECH_WAITING_HANDLER_EXIT
+        send_message(f"❌ {waiting.owner_text()}")
+        return 1
     except subprocess.TimeoutExpired:
         send_message("❌ Local transcription timed out.")
         return 1

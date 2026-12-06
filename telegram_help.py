@@ -151,7 +151,7 @@ Telegram Control cannot delete the Telegram group itself. Once cleanup finishes,
 
 In a managed conversational topic, send a Telegram photo or any document normally, with an optional caption. Attachments up to 20 MB are saved privately and routed to Codex or Claude by local path.
 
-Send a Telegram voice note there normally; it is transcribed locally and routed like text. If Telegram briefly fails to provide the audio file, Control retries behind the same transcribing receipt and shows an error only after every durable attempt fails. Report-only worker topics do not accept messages or commands.
+Send a Telegram voice note there normally; it is transcribed locally and routed like text. If Telegram briefly fails to provide the audio file, Control retries behind the same transcribing receipt and shows an error only after every durable attempt fails. If the receiver cannot transcribe it (for example, its speech model is missing), the voice note is kept, the reply says why, and it is transcribed and delivered automatically once that is fixed. Report-only worker topics do not accept messages or commands.
 
 Use /voice to choose the available voice and speaking speed used by Listen buttons, agent voice updates, and detached worker voice reports. Selecting an option only stages it. Preview generates a real sample voice note; Confirm applies it, and Back returns to the choices without changing anything.
 
