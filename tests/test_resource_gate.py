@@ -598,7 +598,7 @@ class GateProcessTest(unittest.TestCase):
         home = Path(self.env["HOME"])
         profile = home / ".config/ai-accounts/profiles/hfs.json"
         profile.parent.mkdir(parents=True)
-        isolated = home / "isolated-claude"
+        isolated = (home / "isolated-claude").resolve()
         isolated.mkdir(mode=0o700)
         profile.write_text(json.dumps({"label": "hfs", "claude": str(isolated), "codex": None}))
         profile.chmod(0o600)
