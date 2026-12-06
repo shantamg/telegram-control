@@ -233,8 +233,12 @@ class MacBotReceiverTests(unittest.TestCase):
             self.assertEqual(on_message.main(), 0)
         transcribe.assert_called_once_with(voice["voice"])
         prompt = hc.call_args.args[-1]
-        self.assertTrue(prompt.startswith("Run the checks.\n\n"))
-        self.assertIn("This voice turn already includes one spoken reply.", prompt)
+        match = re.fullmatch(r"Run the checks\.\n\n\[telegram (\d+:[a-f0-9]{32})\]", prompt)
+        self.assertIsNotNone(match)
+        with patch.object(handoff.voice_responses, "synthesize_voice",
+                          return_value=self.root / "answer.ogg") as speech:
+            handoff.queue_reply(self.store, match[1], "Done.", self.terminal)
+        speech.assert_called_once()
         receipts = [item.params.get("text", "") for item in self.drain_outbox()]
         self.assertTrue(any("You said: “Run the checks.”" in text for text in receipts))
 
@@ -261,7 +265,7 @@ class MacBotReceiverTests(unittest.TestCase):
         prompt = hc.call_args.args[-1]
         self.assertIn("Question: Start the export now?", prompt)
         self.assertIn("User's answer: Now", prompt)
-        self.assertRegex(prompt, re.compile(r"reply \d+:[a-f0-9]{32}"))
+        self.assertRegex(prompt, r"\n\n\[telegram \d+:[a-f0-9]{32}\]\Z")
 
 
 class MacBotSetupTests(unittest.TestCase):

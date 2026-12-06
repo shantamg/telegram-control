@@ -3,6 +3,8 @@
 Telegram Control runs local Codex and Claude agents from Telegram. Start with
 [README.md](README.md) for what it is and how it is set up.
 
+Use the herdr-telegram-handoff skill to answer prompts ending in a receiver-added `[telegram <ticket>]` line.
+
 ## Where to look things up
 
 | If you need | Read |
