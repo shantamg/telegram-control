@@ -123,7 +123,7 @@ def plain_reason(missing: list[Missing], machine: Optional[str] = None) -> str:
 # 1.45 GB on hq-bot for a 4.5-minute note, against 3.7 GB decoded whole. Plus
 # room for the machine's other work to grow while it runs. A transcription
 # waits for this much to be available before it starts; starting short is how
-# a voice note became a global out-of-memory kill on 2026-12-05.
+# a voice note became a global out-of-memory kill on 2026-12-06 (UTC).
 TRANSCRIPTION_MEMORY_MB = 2000
 # How long a voice note waits for memory before it is deferred to a retry.
 MEMORY_WAIT_SECONDS = 60

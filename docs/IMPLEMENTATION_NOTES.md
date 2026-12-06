@@ -3941,8 +3941,9 @@ Python, the four Parakeet files, ffmpeg (transcription), and Piper with
 it:
 
 - `telegram_control.py status` gains `speech_runtime`, `problems` and
-  `healthy`. A missing transcription or synthesis piece makes `healthy` false
-  and names the piece. On Linux `status` no longer calls `launchctl`, which
+  `healthy`. A missing transcription piece makes `healthy` false and names
+  it; a missing synthesis piece is reported under `speech_runtime` only, as
+  `doctor` treats spoken replies as optional. On Linux `status` no longer calls `launchctl`, which
   does not exist there, and reports `launch_agent.loaded` as null.
 - `doctor` lists each missing transcription piece as a problem on Linux, and
   synthesis pieces as optional notices.
@@ -3961,9 +3962,10 @@ that path as `kept_voice_path` in the job's payload, and raises
 `VoiceWaiting`. A later attempt reads the kept file instead of downloading
 again, and deletes it after a transcript.
 
-- In a linked Herdr topic the receipt is edited once (stage `WAITING`) to "I
-  couldn't transcribe this voice note: the speech model is missing on hq-bot.
-  I've kept it and will transcribe it as soon as it's fixed." The linked agent
+- In a linked Herdr topic the receipt is edited once (stage
+  `TRANSCRIPTION_WAITING`, 0) to "I couldn't transcribe this voice note yet:
+  the speech model is missing on hq-bot. I'll retry automatically every few
+  minutes; there's nothing to resend." The linked agent
   gets one plain prompt, before any transcript, naming the note's length and
   UTC time and the reason (`herdr_telegram.announce_waiting_voice`, recorded
   under `herdr-voice-wait:<job>`). A busy agent gets it on a later retry.
@@ -3980,10 +3982,13 @@ again, and deletes it after a transcript.
 The owner's decision for the portal is that his notes are never sent to
 AssemblyAI, so no AssemblyAI path or setting was added here.
 
-**Mixed versions.** Exit 77 is read by the long-running `work` process. Until
-it restarts on this code, an older worker treats 77 as an ordinary failure and
-the job dies after five tries as before. Only `request-restart` is needed; there is
-no schema change, and the payload field is ignored by older code.
+**Mixed versions.** Exit 77 is read by the long-running `work` process, which
+now sets `TELEGRAM_CONTROL_SPEECH_WAIT=1` in the handler's environment. A
+handler that does not see it is run by an older worker, which would count 77
+as an ordinary failure, so it sends one clear failure ("…Please send it again
+once that's fixed.") instead of a promise to retry. Only `request-restart` is
+needed; there is no schema change, and the payload fields are ignored by
+older code.
 
 **Verified.** `tests/test_voice_never_drops.py` drives the incident's path
 through `on_message.main()` with a scratch store and a fake terminal: the exit
@@ -3994,3 +3999,88 @@ the kept audio and its removal. It also covers a `FileNotFoundError` inside
 the transcriber, the worker keeping the job queued past five attempts with at
 most five minutes between them, the one-time reply outside Herdr, and
 `status`, `doctor`, startup and `herdr-host.py check` naming the gap.
+
+## A voice note survives an out-of-memory kill (December 2026)
+
+**The incident.** On 2026-12-06 at 00:05 UTC (16:05 Pacific on December 5) a 263-second
+voice note reached hq-bot (8 GB, no swap, 2 CPUs). Its transcriber decoded the
+whole recording at once and grew to 3.4 GB while a dozen agent sessions held
+about 2.8 GB. The kernel's global out-of-memory killer took the transcriber;
+systemd's default `OOMPolicy=stop` then stopped the whole unit, ending every
+turn in flight. The job stayed leased to the dead worker for its full
+twenty-minute lease, was retried at 00:25 into the same shortage and killed
+again, and delivered on the third attempt at 00:47 after other work was
+stopped (peak 3.7 GB). The receipt said "Transcribing…" throughout.
+
+**Measured on hq-bot** (invented TTS speech, one process each, `gate run`):
+
+| Audio | Decoded | Peak RSS | Decode time |
+| --- | --- | --- | --- |
+| 15 s | whole | 0.97 GB | 10.8 s |
+| 30 s | whole | 1.14 GB | 11.9 s |
+| 60 s | whole | 1.48 GB | 27.8 s |
+| 120 s | whole | 2.17 GB | 58.9 s |
+| 270 s | whole | 3.61 GB | 141 s |
+| 270 s | 60 s pieces | 2.10 GB | 98 s |
+| 270 s | 30 s pieces | 1.45 GB | 100 s |
+
+Loading the model takes 5 to 10 s and 0.8 GB. Word counts matched across
+whole and pieced decoding (719 against 726).
+
+**What changed.**
+
+- `linux_transcribe.py` decodes in pieces of about 30 seconds, each cut at the
+  quietest 100 ms within two seconds of its nominal end
+  (`chunk_bounds`), and sets its own `oom_score_adj` to 1000 so the kernel
+  takes it before the hub or an agent session.
+- `speech_runtime.transcription_slot` admits one transcription per machine
+  (an `flock` on `<speech dir>/transcription.lock`, released by the kernel if
+  the holder dies) and, once it holds the slot, waits up to 60 s for 2 GB of
+  `MemAvailable` (`TRANSCRIPTION_MEMORY_MB`: the 1.45 GB peak plus room for
+  others to grow). Short of that it raises `TranscriptionDeferred`, and the
+  note waits: "hq-bot is short of memory (1.4 GB free, transcription needs
+  2.0 GB)". The transcriber is never started.
+- A transcriber killed by a signal becomes a waiting note: "the transcriber on
+  hq-bot was stopped (signal 9), most likely for lack of memory".
+- `deploy/telegram-control.service` sets `OOMPolicy=continue`, so the kernel
+  killing the transcriber no longer stops the service. Installed units need the
+  line added and a `daemon-reload`.
+- `claim_job` releases an inbox lease whose owner is a provably dead local
+  process (`host:pid:inbox:*`, `os.kill(pid, 0)` raising
+  `ProcessLookupError`), instead of waiting out the lease. A live worker keeps
+  its lease. No double delivery follows: the Herdr path skips a job whose
+  `herdr-turn:<job>` state exists and reuses `herdr-turn:<job>:receipt`, and
+  the agent and router paths are keyed by `source_inbox_job_id`.
+
+**Every failure ends waiting or in one message** (`on_message.voice_failure`):
+
+- Waiting, retried every 1 to 5 minutes for a week: the runtime is missing a
+  piece; memory is short; the transcriber was killed; the disk is full
+  (`ENOSPC` anywhere in the exception chain, including the bridge's rewrapped
+  "Could not save the Telegram file temporarily"). The audio is kept when it
+  can be; when it cannot, the retry downloads it again from Telegram.
+- Failed once: the runtime is complete but the note's own audio failed. The
+  first time, the kept copy is discarded and the note waits, so the retry
+  downloads it fresh; the second time (`voice_input_failures` in the job's
+  payload) the receipt reads "❌ I couldn't transcribe this voice note:
+  transcription failed on hq-bot, also from a fresh download. To retry, send
+  it again."
+- After the week, the owner's message names `telegram_control.py retry inbox`,
+  and a linked Herdr agent is told too (`herdr-voice-gave-up:<job>`).
+- The transcription wait is receipt stage 0, below `SENDING`, so the receipt's
+  later "Sending" and "Waiting for Herdr" edits are no longer swallowed by it.
+
+**Verified.** `tests/test_voice_durable.py` runs the real `transcribe_wav`
+subprocess path with a stand-in transcriber. The test SIGKILLs it mid-run and
+checks: exit 77, one waiting text naming signal 9, kept audio and one lead
+note. The retry then delivers once from the kept audio with a single receipt
+row, and a third run delivers nothing more. With the memory probe at 0.9 GB
+the transcriber never starts, the reason is shown once, and delivery follows
+when memory frees. It also covers: the slot waiting for memory, giving up,
+admitting one holder at a time and being freed by a killed holder; an orphaned
+lease reclaimed inside its lease while a live one is not; `chunk_bounds`
+cutting inside pauses; and each review finding on #68 (both disk-full points,
+an older worker, a corrupt download, a busy agent after a wait, the week's
+end, and `status` with only Piper missing). Each of those failed before its
+fix.
+

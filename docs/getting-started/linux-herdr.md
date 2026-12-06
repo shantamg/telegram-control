@@ -33,6 +33,11 @@ old receiver drains and stops.
 Copy `deploy/telegram-control.service` to `~/.config/systemd/user/`, then run
 `systemctl --user daemon-reload` and
 `systemctl --user enable --now telegram-control.service` on the sole receiver.
+The unit sets `OOMPolicy=continue`: if the machine runs out of memory, the
+kernel takes the voice transcriber (it volunteers with `oom_score_adj` 1000)
+and the rest of the service keeps running; the note is retried. An older copy
+of the unit lacks that line, and there an out-of-memory kill stops the whole
+service and every turn in flight.
 Authorize a private forum with the bot as a topics admin and bind it to the
 project's folder on the receiver. For a local agent in that folder, ask it to
 continue in Telegram or to send a voice note. The helper returns the topic link.
