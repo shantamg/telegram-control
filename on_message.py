@@ -5404,6 +5404,10 @@ def handle_callback(update: dict, callback_query: dict) -> None:
     raise StoreError(f"Unsupported callback action: {action.action_type}")
 
 
+# 16 kHz mono 16-bit PCM is 32 KB a second: a 30-minute note is about 58 MB.
+WAV_MIN_FREE_BYTES = 64 * 1024 * 1024
+
+
 def convert_to_wav(source: Path, destination: Path) -> None:
     if not FFMPEG_BINARY.is_file():
         raise bridge.BridgeError(f"ffmpeg is not installed at {FFMPEG_BINARY}.")
@@ -5430,6 +5434,13 @@ def convert_to_wav(source: Path, destination: Path) -> None:
         timeout=120,
     )
     if result.returncode != 0 or not destination.is_file():
+        # A full disk while writing the WAV is this machine's state, not the
+        # note's audio: report it as ENOSPC so the note waits for room.
+        destination.unlink(missing_ok=True)
+        if "No space left on device" in (result.stderr or "") or (
+            shutil.disk_usage(destination.parent).free < WAV_MIN_FREE_BYTES
+        ):
+            raise OSError(errno.ENOSPC, "No space left on device while converting a voice note")
         raise bridge.BridgeError("ffmpeg could not decode this Telegram voice message.")
 
 
@@ -5673,6 +5684,8 @@ def voice_failure(exc: Exception, source_path: Optional[Path], kept: Optional[Pa
         reason = speech_runtime.plain_reason(missing, machine)
         if not missing:
             if _voice_input_failures() >= 2:
+                if kept is not None:
+                    kept.unlink(missing_ok=True)
                 return VoiceFailed(
                     f"{reason}, also from a fresh download",
                     "To retry, send it again.",
@@ -5681,6 +5694,11 @@ def voice_failure(exc: Exception, source_path: Optional[Path], kept: Optional[Pa
             if kept is not None:
                 kept.unlink(missing_ok=True)
             return VoiceWaiting(reason)
+    if os.environ.get("TELEGRAM_CONTROL_SPEECH_WAIT") != "1":
+        # An older worker will not retry, so this job ends now: keep no audio.
+        if kept is not None:
+            kept.unlink(missing_ok=True)
+        return VoiceFailed(reason, "Please send it again once that's fixed.")
     if source_path is not None and kept is not None and source_path != kept:
         try:
             keep_voice(source_path, kept)
@@ -5689,8 +5707,6 @@ def voice_failure(exc: Exception, source_path: Optional[Path], kept: Optional[Pa
             print(f"Voice note not kept: {keep_error!r}", file=sys.stderr, flush=True)
             if _disk_full(keep_error):
                 reason = f"{machine} is out of disk space"
-    if os.environ.get("TELEGRAM_CONTROL_SPEECH_WAIT") != "1":
-        return VoiceFailed(reason, "Please send it again once that's fixed.")
     return VoiceWaiting(reason)
 
 
@@ -5745,6 +5761,25 @@ def voice_waiting_note(message: dict, reason: str) -> str:
         "automatically once transcription works. There is nothing to reply "
         "to yet."
     )
+
+
+def finish_voice_receipt_failed(text: str) -> bool:
+    """Put a voice failure in the note's own receipt, waiting out a send in flight."""
+    database = os.environ.get("TELEGRAM_CONTROL_DB")
+    job_id = os.environ.get("TELEGRAM_CONTROL_JOB_ID")
+    if not database or not job_id:
+        return False
+    with DurableStore(Path(database)) as store:
+        for _ in range(20):
+            if store.finish_voice_receipt_failed(int(job_id), text):
+                return True
+            if store.connection.execute(
+                "SELECT 1 FROM outbox_messages WHERE operation_id IN (?, ?) AND state = 'leased'",
+                (f"agent-input:{int(job_id)}:receipt", f"router-input:{int(job_id)}:receipt"),
+            ).fetchone() is None:
+                return False
+            time.sleep(0.5)
+    return False
 
 
 def announce_voice_waiting(message: Optional[dict], waiting: VoiceWaiting) -> bool:
@@ -6270,7 +6305,19 @@ def handle_herdr_topic(message: dict) -> bool:
         if int(voice.get("duration", 0)) > MAX_VOICE_SECONDS:
             raise StoreError("Voice message exceeds the 30-minute limit.")
         with DurableStore(database) as store:
-            if herdr_telegram.read_state(store, f"herdr-turn:{job_id}") is not None:
+            # A handler stopped after the turn was reserved: finish that turn
+            # from its stored transcript rather than transcribing again.
+            resumed = herdr_telegram.read_state(store, f"herdr-turn:{job_id}")
+            if resumed is not None and not resumed.get("text"):
+                # Reserved by older code, which kept no transcript.
+                if resumed.get("delivery_status"):
+                    store.stage_herdr_receipt_edit(
+                        job_id, HerdrReceiptStage.WORKING, {"text": resumed["delivery_status"]}
+                    )
+                else:
+                    store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.FAILED, {
+                        "text": "❌ Delivery to Herdr is unconfirmed. Check the pane before sending again."
+                    })
                 return True
             store.enqueue_api_call(
                 f"herdr-turn:{job_id}:receipt", "sendMessage",
@@ -6278,7 +6325,7 @@ def handle_herdr_topic(message: dict) -> bool:
                  "text": "🎙️ Transcribing your voice note…"},
             )
             try:
-                text = transcribe_voice_note(voice)
+                text = resumed["text"] if resumed is not None else transcribe_voice_note(voice)
             except VoiceFailed as failed:
                 store.stage_herdr_receipt_edit(
                     job_id, HerdrReceiptStage.FAILED, {"text": failed.owner_text()}
@@ -6520,7 +6567,8 @@ def main() -> int:
             )
         return 0
     except VoiceFailed as failed:
-        send_message(failed.owner_text())
+        if not finish_voice_receipt_failed(failed.owner_text()):
+            send_message(failed.owner_text())
         return 0
     except VoiceWaiting as waiting:
         if waiting.announced or announce_voice_waiting(message, waiting):

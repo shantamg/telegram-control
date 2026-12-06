@@ -2054,6 +2054,59 @@ class DurableStore:
             raise
         return new_state
 
+    def finish_voice_receipt_failed(self, source_inbox_job_id: int, text: str) -> bool:
+        """End a Control or agent voice receipt with a failure, in place.
+
+        A receipt still queued carries the failure instead of its
+        "transcribing" text; one already sent is edited to it. False when the
+        receipt is mid-send or absent: the caller replies separately.
+        """
+
+        job_id = int(source_inbox_job_id)
+        receipts = (f"agent-input:{job_id}:receipt", f"router-input:{job_id}:receipt")
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute(
+                """
+                SELECT message_id, state, params_json, telegram_result_json
+                FROM outbox_messages WHERE operation_id IN (?, ?)
+                ORDER BY message_id LIMIT 1
+                """,
+                receipts,
+            ).fetchone()
+            finished = False
+            if row is not None and row["state"] == "queued":
+                params = json.loads(row["params_json"])
+                params.pop("parse_mode", None)
+                params.pop("reply_markup", None)
+                params["text"] = text
+                self.connection.execute(
+                    "UPDATE outbox_messages SET params_json = ? WHERE message_id = ? AND state = 'queued'",
+                    (json.dumps(params, separators=(",", ":"), sort_keys=True), int(row["message_id"])),
+                )
+                finished = True
+            elif row is not None and row["state"] == "sent" and row["telegram_result_json"]:
+                params = json.loads(row["params_json"])
+                result = json.loads(row["telegram_result_json"])
+                # The operation a dead job's terminal failure would use, so
+                # the receipt is never finished twice.
+                self.enqueue_api_call(
+                    operation_id=f"inbox:{job_id}:voice-terminal-failure",
+                    method="editMessageText",
+                    params={
+                        "chat_id": int(params["chat_id"]),
+                        "message_id": int(result["message_id"]),
+                        "text": text,
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                )
+                finished = True
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self.connection.execute("ROLLBACK")
+            raise
+        return finished
+
     def _enqueue_terminal_input_failure(
         self,
         source_inbox_job_id: int,

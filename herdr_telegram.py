@@ -1494,9 +1494,16 @@ def forward_input(
     key = f"herdr-turn:{job_id}"
     previous = read_state(store, key)
     if previous is not None:
+        # A handler stopped mid-turn left this turn reserved. Resume it from
+        # what is known: delivered, never typed, or possibly typed.
         if previous.get("delivery_status"):
             return previous["delivery_status"]
-        raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
+        if previous.get("reply_queued"):
+            return "Delivered to Herdr."
+        if previous.get("phase") != "reserved":
+            raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
+        # Nothing reached the pane: release the turn and deliver it now.
+        store.connection.execute("DELETE FROM controller_state WHERE key = ?", (key,))
     if (
         store.resolve_surface_binding_by_id(binding.binding_id) != binding
         or store.resolve_forum_workspace(binding.chat_id) is None
@@ -1512,6 +1519,10 @@ def forward_input(
         "voice": voice,
         "message_id": message_id,
         "created_at": time.time(),
+        "text": text,
+        # "reserved" until just before the pane is typed into; then
+        # "delivering", whose outcome a stopped handler cannot know.
+        "phase": "reserved",
     }
     if not reserve_state(store, key, state):
         raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
@@ -1534,6 +1545,7 @@ def forward_input(
         "Then give the same reply normally here. Never include the reply command or ticket in your answer. "
         "The reply command is scoped to this particular message."
     )
+    write_state(store, key, {**state, "phase": "delivering"})
     try:
         result = deliver_to_terminal(terminal, prompt)
     except HerdrBusy:

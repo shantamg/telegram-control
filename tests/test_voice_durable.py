@@ -13,6 +13,7 @@ import io
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -34,6 +35,7 @@ from test_voice_never_drops import HerdrVoiceWaitsForSpeechTests
 
 ROOT = Path(__file__).resolve().parents[1]
 REAL_TRANSCRIBE_WAV = on_message.transcribe_wav
+REAL_CONVERT_TO_WAV = on_message.convert_to_wav
 
 # A stand-in for the speech runtime's Python: it records that it started, then
 # either prints a transcript or sleeps until the test kills it.
@@ -350,6 +352,31 @@ class VoiceFailureEdgesTests(HerdrVoiceWaitsForSpeechTests):
         self.assertIn("hq-bot is out of disk space", waiting[0])
         hc.assert_called_once()
 
+    def fake_ffmpeg(self, stderr):
+        ffmpeg = self.root / "ffmpeg"
+        ffmpeg.write_text(f'#!/bin/sh\necho "{stderr}" >&2\nexit 1\n')
+        ffmpeg.chmod(0o755)
+        return patch.object(on_message, "FFMPEG_BINARY", ffmpeg)
+
+    def assert_waits_out_of_disk_not_bad_audio(self):
+        for attempt in (1, 2, 3):
+            code, _, _ = self.run_handler(attempt, missing=[], convert=REAL_CONVERT_TO_WAV)
+            self.assertEqual(code, bridge.SPEECH_WAITING_HANDLER_EXIT)
+        texts = self.topic_texts()
+        self.assertTrue(any("hq-bot is out of disk space" in text for text in texts))
+        self.assertFalse(any(text.startswith("❌") for text in texts))
+
+    def test_a_full_disk_while_writing_the_wav_waits_as_out_of_disk(self):
+        with self.fake_ffmpeg("Error writing trailer: No space left on device"):
+            self.assert_waits_out_of_disk_not_bad_audio()
+
+    def test_a_free_space_shortfall_after_ffmpeg_fails_waits_as_out_of_disk(self):
+        nearly_full = shutil.disk_usage(self.root)._replace(free=4 * 1024 * 1024)
+        with self.fake_ffmpeg("av_interleaved_write_frame(): I/O error"), patch.object(
+            on_message.shutil, "disk_usage", return_value=nearly_full
+        ):
+            self.assert_waits_out_of_disk_not_bad_audio()
+
     def test_a_full_disk_while_downloading_waits_then_delivers(self):
         def full(*args, **kwargs):
             # As telegram_bridge.download_telegram_file reports a failed save.
@@ -379,6 +406,7 @@ class VoiceFailureEdgesTests(HerdrVoiceWaitsForSpeechTests):
         self.assertIn("the speech model is missing on hq-bot", failed[0])
         self.assertIn("send it again", failed[0])
         hc.assert_not_called()
+        self.assertEqual(list((self.root / "kept-voice").glob("*.ogg")), [], "a finished job keeps no audio")
 
     def test_input_that_fails_with_a_clean_runtime_is_downloaded_once_more_then_fails_clearly(self):
         bad = subprocess.CalledProcessError(1, ["ffmpeg"], stderr="Invalid data")
@@ -391,6 +419,7 @@ class VoiceFailureEdgesTests(HerdrVoiceWaitsForSpeechTests):
         self.assertEqual(len(failed), 1)
         self.assertIn("transcription failed on hq-bot, also from a fresh download", failed[0])
         self.assertIn("send it again", failed[0])
+        self.assertEqual(list((self.root / "kept-voice").glob("*.ogg")), [], "a finished job keeps no audio")
 
     def test_after_waiting_a_busy_agent_shows_waiting_for_herdr(self):
         self.run_handler(1)
@@ -422,6 +451,134 @@ class VoiceFailureEdgesTests(HerdrVoiceWaitsForSpeechTests):
         hc.assert_called_once()
         self.assertIn("gave up", hc.call_args.args[-1])
         self.assertIn("telegram_control.py retry inbox", hc.call_args.args[-1])
+
+
+class Killed(BaseException):
+    """A handler stopped mid-turn: nothing after this line of it runs."""
+
+
+class InterruptedHerdrDeliveryTests(HerdrVoiceWaitsForSpeechTests):
+    """A handler killed around the Herdr delivery: the retry finishes the receipt."""
+
+    test_missing_runtime_keeps_the_note_explains_once_and_tells_the_lead = None
+    test_any_transcription_crash_waits_instead_of_stopping = None
+    topic_texts = VoiceFailureEdgesTests.topic_texts
+
+    def kill_once(self, owner, name, when=lambda *args, **kwargs: True):
+        real = getattr(owner, name)
+        fired = []
+
+        def maybe_kill(*args, **kwargs):
+            if not fired and when(*args, **kwargs):
+                fired.append(True)
+                raise Killed()
+            return real(*args, **kwargs)
+
+        return patch.object(owner, name, side_effect=maybe_kill, autospec=True)
+
+    def deliveries(self, hc):
+        return [call for call in hc.call_args_list if call.args and call.args[0] == "send"]
+
+    def test_killed_before_delivery_delivers_on_the_retry(self):
+        with self.kill_once(handoff, "write_state"), self.assertRaises(Killed):
+            self.run_handler(1, missing=[], transcript="Ship the hub fix.")
+        self.assertIn("Sending to Herdr", self.topic_texts()[-1])
+        code, hc, _ = self.run_handler(2, missing=[], transcript="Ship the hub fix.")
+        self.assertEqual(code, 0)
+        sends = self.deliveries(hc)
+        self.assertEqual(len(sends), 1)
+        self.assertTrue(sends[0].args[-1].startswith("Ship the hub fix.\n\n"))
+        texts = self.topic_texts()
+        self.assertIn("Delivered", texts[-1])
+        self.assertIn("Ship the hub fix.", texts[-1])
+
+    def test_killed_during_delivery_fails_the_receipt_clearly(self):
+        with self.kill_once(handoff, "deliver_to_terminal"), self.assertRaises(Killed):
+            self.run_handler(1, missing=[], transcript="Ship the hub fix.")
+        code, hc, _ = self.run_handler(2, missing=[], transcript="Ship the hub fix.")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.deliveries(hc), [], "an unconfirmed delivery is never typed twice")
+        texts = self.topic_texts()
+        self.assertIn("unconfirmed", texts[-1])
+        self.assertIn("Check the pane", texts[-1])
+
+    def test_killed_after_delivery_finishes_the_receipt(self):
+        with self.kill_once(
+            DurableStore, "stage_herdr_receipt_edit",
+            when=lambda store, job_id, stage, params: stage == handoff.HerdrReceiptStage.WORKING,
+        ), self.assertRaises(Killed):
+            self.run_handler(1, missing=[], transcript="Ship the hub fix.")
+        code, hc, _ = self.run_handler(2, missing=[], transcript="Ship the hub fix.")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.deliveries(hc), [])
+        texts = self.topic_texts()
+        self.assertIn("Delivered", texts[-1])
+        self.assertIn("Ship the hub fix.", texts[-1])
+
+
+class ControlVoiceFailureEditsItsReceiptTests(unittest.TestCase):
+    """On the Control path a failed note finishes 'Control is transcribing…'."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = DurableStore(Path(directory.name) / "controller.sqlite3")
+        self.addCleanup(self.store.close)
+        self.update = {"update_id": 6, "message": {
+            "message_id": 44, "chat": {"id": 123, "type": "private"}, "from": {"id": 123},
+            "voice": {"file_id": "f", "file_size": 10, "duration": 3},
+        }}
+        self.environment = {
+            "TELEGRAM_CONTROL_DB": str(self.store.path),
+            "TELEGRAM_CONTROL_JOB_ID": "77",
+            "TELEGRAM_CHAT_ID": "123",
+            "TELEGRAM_CHAT_TYPE": "private",
+            "TELEGRAM_MESSAGE_THREAD_ID": "",
+            "TELEGRAM_FROM_ID": "123",
+            "TELEGRAM_FROM_USERNAME": "owner",
+            "TELEGRAM_CONTROL_SETTINGS_JSON": json.dumps({"control_agent": {"enabled": True}}),
+        }
+        self.failed = on_message.VoiceFailed(
+            "transcription failed on hq-bot, also from a fresh download", "To retry, send it again."
+        )
+
+    def run_handler(self, transcribe):
+        with patch.dict(os.environ, self.environment, clear=True), patch(
+            "sys.stdin", io.StringIO(json.dumps(self.update))
+        ), patch.object(on_message, "forum_is_authorized_or_prompt", return_value=True), patch.object(
+            on_message, "transcribe_voice_note", side_effect=transcribe
+        ), patch.object(on_message, "send_message") as send:
+            self.assertEqual(on_message.main(), 0)
+        send.assert_not_called()
+
+    def sent(self):
+        items = []
+        while (item := self.store.claim_outbox("sender")) is not None:
+            items.append(item)
+            self.store.complete_outbox(item.message_id, "sender", {"message_id": 900 + item.message_id})
+        return items
+
+    def test_a_receipt_not_yet_sent_carries_the_failure(self):
+        self.run_handler(self.failed)
+        items = self.sent()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].method, "sendMessage")
+        self.assertEqual(items[0].params["text"], self.failed.owner_text())
+
+    def test_a_sent_receipt_is_edited_to_the_failure(self):
+        receipts = []
+
+        def fail_after_the_receipt_is_sent(voice):
+            receipts.extend(self.sent())
+            raise self.failed
+
+        self.run_handler(fail_after_the_receipt_is_sent)
+        self.assertEqual([item.method for item in receipts], ["sendMessage"])
+        self.assertIn("transcribing", receipts[0].params["text"])
+        edits = self.sent()
+        self.assertEqual([item.method for item in edits], ["editMessageText"])
+        self.assertEqual(edits[0].params["message_id"], 900 + receipts[0].message_id)
+        self.assertEqual(edits[0].params["text"], self.failed.owner_text())
 
 
 class WorkerAdvertisesSpeechWaitTests(unittest.TestCase):
