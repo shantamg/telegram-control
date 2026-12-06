@@ -2319,9 +2319,15 @@ test inspects the same process under Pacific time and UTC. An existing link
 hashed with a different timezone or locale needs to be verified against the
 live process before updating its target, or linked again from Herdr.
 
-Each forwarded prompt includes a scoped reply command. The agent supplies
-its final text to that command, which validates the linked process and
-queues the reply in the existing outbox. Voice turns also queue on-device
+Each forwarded prompt ends with a single receiver-added `[telegram <ticket>]`
+line. Literal marker prefixes in the body are escaped before delivery.
+The handoff skill tells the agent to send its answer on stdin to
+`herdr-telegram reply <ticket>`. The ticket format, nonce and terminal checks
+and outbox are unchanged, so already-delivered tickets remain usable. Install
+the updated skill on delivery hosts before enabling the short receiver format.
+Desks should update their prompt classifier first to recognize both formats.
+The handoff tests cover local delivery, peer relay, escaped marker text, button
+answers, and spoken replies without contacting Telegram. Voice turns also queue on-device
 speech using the configured /voice settings. An inbox retry reuses its
 record and does not send a second terminal prompt. A Telegram topic
 creation whose outcome is unknown is held for inspection rather than

@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shlex
 import subprocess
 import sys
 import time
@@ -1517,23 +1516,11 @@ def forward_input(
         raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
     machine, separator, address = terminal.address.partition("/")
     peer = relay_configuration()["peers"][machine] if separator else None
-    script = peer["script"] if peer else str(SCRIPT)
-    command = shlex.join(["/usr/bin/python3", script, "reply", f"{job_id}:{nonce}"])
-    audio_instruction = (
-        "This voice turn already includes one spoken reply."
-        if voice else
-        f"For a requested spoken answer, use {command}:voice instead."
+    # Reserve the marker for receiver metadata, even when quoted in a message.
+    body = text.replace("[telegram ", "［telegram ").replace(
+        "[Telegram Control handoff]", "［Telegram Control handoff]"
     )
-    prompt = (
-        f"{text}\n\n[Telegram Control handoff]\n"
-        "The user sent this from the Telegram topic linked to your Herdr session. "
-        "When you finish this request (or need the user's answer), use your terminal tool to "
-        f"run {command} and pass your final user-facing reply on stdin. "
-        f"{audio_instruction} Pass the actual answer to the reply command once. "
-        "A separate voice post or a delivery announcement would duplicate the response. "
-        "Then give the same reply normally here. Never include the reply command or ticket in your answer. "
-        "The reply command is scoped to this particular message."
-    )
+    prompt = f"{body}\n\n[telegram {job_id}:{nonce}]"
     try:
         if peer:
             result = relay_call(peer["ssh"], {

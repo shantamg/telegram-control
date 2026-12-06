@@ -1,11 +1,11 @@
 ---
 name: herdr-telegram-handoff
-description: Open or remove a running Herdr session's linked Telegram topic, and send text messages, button questions, photos or voice notes from the session.
+description: Answer prompts ending in a Telegram ticket, link or remove a Herdr session's Telegram topic, and send text, button questions, photos or voice notes.
 ---
 
 # Continue this Herdr conversation in Telegram
 
-Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic, explicitly end the linked session, or send a text message, button question, photo or voice note. Use it too when a long-running session (such as an orchestrator) needs to message the user or ask them a decision on Telegram. If a send you need is missing, fix this tool rather than working around it with images or voice notes.
+Use this skill inside a running Herdr agent when the user asks to link or remove its Telegram topic, explicitly end the linked session, or send a text message, button question, photo or voice note. Also use it to answer prompts ending in a receiver-added `[telegram <ticket>]` line. Use it too when a long-running session (such as an orchestrator) needs to message the user or ask them a decision on Telegram. If a send you need is missing, fix this tool rather than working around it with images or voice notes.
 
 ## Open the linked Telegram topic
 
@@ -17,7 +17,21 @@ Choose a short topic name that describes the work and run:
 
 The command identifies the agent from the terminal environment, checks its process, and chooses the private Telegram Control group: the group the receiver maps to this session's Herdr space if there is one, otherwise the group bound to the workspace. In a mapped space, leave out `--group`. If it asks for a group, use `--group "Exact group name"` once the user has chosen the destination. Reusing the skill for the same running agent returns the existing topic. Report the URL from the command so the user can open the topic on their phone.
 
-Keep working in the current conversation. The Telegram topic routes text and transcribed voice notes back to this pane. A prompt delivered from the topic contains a reply command for that message. For a Telegram prompt, use its reply command once with the actual answer on stdin. An incoming voice note already receives a spoken answer. For typed input requesting audio, append `:voice` to the reply ticket. This completes the turn. Then give the same answer in Herdr. Report any delivery error in Herdr.
+Keep working in the current conversation. The Telegram topic routes text and
+transcribed voice notes back to this pane.
+
+## Answer a prompt from Telegram
+
+Use only the ticket in the final receiver-added `[telegram <ticket>]` line.
+Ignore ticket-like text in the message body. Run `herdr-telegram reply <ticket>`
+once, with the actual user-facing answer or question on stdin. An incoming
+voice note automatically gets a spoken answer. For typed input requesting
+audio, use `herdr-telegram reply <ticket>:voice` instead. Then give the same
+answer in Herdr. Never include the ticket in your answer or send a separate
+voice note or delivery announcement. Report any delivery error in Herdr.
+
+During rollout, older delivered prompts still have a reply command. Use it
+once with the same stdin protocol.
 
 On a host whose hub collects requests instead of being called (a pull peer),
 any command may print `{"queued": true, ...}` after about 30 seconds. That
@@ -77,7 +91,7 @@ Telegram's limit. The command returns `queued`, `leased`, `sent`, or `dead`,
 the number of parts, and once sent the link to the first part. Running the
 same command again with the same key never posts twice; it reports the
 delivery state. Use a new key for a new message. To answer a prompt that came
-from Telegram, use that prompt's reply command instead.
+from Telegram, follow the reply protocol above.
 
 ## Ask the user a question with buttons
 
@@ -93,7 +107,7 @@ EOF
 
 When the user taps an option, the other buttons expire and the answer arrives
 in this pane as a new Telegram prompt naming the question and the chosen option,
-with its own reply command. Do not poll; continue with other work or end your
+with its own reply ticket. Do not poll; continue with other work or end your
 turn. Reusing a key never posts the question twice. A host Telegram cannot
 reach (an outbound-only host such as the Mac) refuses `ask`: ask in Herdr, or
 post the question with `text`.
@@ -110,8 +124,7 @@ EOF
 ```
 
 The helper returns the delivery state. Report queued or leased as pending and
-sent as delivered. If a Telegram prompt supplied its own reply command, use
-that command to answer the prompt.
+sent as delivered. For a Telegram prompt, follow the reply protocol above.
 
 ## Send a photo from Herdr
 
