@@ -1577,13 +1577,19 @@ def deliver_to_terminal(terminal: Terminal, prompt: str) -> dict:
     return result
 
 
-def announce_waiting_voice(store: DurableStore, binding: SurfaceBinding, job_id: int, note: str) -> bool:
-    """Tell the linked agent, once, that a voice note waits for transcription.
+def announce_waiting_voice(
+    store: DurableStore,
+    binding: SurfaceBinding,
+    job_id: int,
+    note: str,
+    key_prefix: str = "herdr-voice-wait",
+) -> bool:
+    """Tell the linked agent, once per key, about a voice note's transcription.
 
     Best effort: a busy or unreachable agent is tried again on the job's next
     retry, and the transcript itself still arrives through forward_input.
     """
-    key = f"herdr-voice-wait:{job_id}"
+    key = f"{key_prefix}:{job_id}"
     if read_state(store, key) is not None:
         return True
     try:
@@ -1593,6 +1599,20 @@ def announce_waiting_voice(store: DurableStore, binding: SurfaceBinding, job_id:
         return False
     reserve_state(store, key, {"announced_at": time.time()})
     return True
+
+
+def announce_voice_given_up(store: DurableStore, payload: dict, job_id: int, note: str) -> bool:
+    """Tell a Herdr topic's agent that its voice note will not be retried."""
+    message = payload.get("message") or {}
+    try:
+        chat_id = int((message.get("chat") or {})["id"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    thread = message.get("message_thread_id")
+    binding = store.resolve_surface_binding(chat_id, int(thread) if thread is not None else None)
+    if binding is None or binding.target_type != TARGET_TYPE:
+        return False
+    return announce_waiting_voice(store, binding, job_id, note, key_prefix="herdr-voice-gave-up")
 
 
 def deliver_prompt(terminal: Terminal, prompt: str) -> dict:

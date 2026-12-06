@@ -287,11 +287,21 @@ def process_inbox_job(
             max_delay=300.0,
             terminal_failure_text=control_message(
                 "❌ I still couldn't transcribe this voice note after a week of "
-                f"retries. Its audio is kept on {speech_runtime.machine_name()}. "
-                "To try it again from the kept audio, run "
-                "`telegram_control.py retry inbox` there; or send the note again."
+                f"retries. To try again, run `telegram_control.py retry inbox` "
+                f"on {speech_runtime.machine_name()}, or send the note again."
             ),
         )
+        if state == "dead":
+            duration = int(((job.payload.get("message") or {}).get("voice") or {}).get("duration") or 0)
+            herdr_telegram.announce_voice_given_up(
+                store,
+                job.payload,
+                job.job_id,
+                f"[Telegram Control] I gave up transcribing the user's {duration}-second "
+                "voice note in this topic after a week of retries, so its transcript "
+                "will not reach you. The user has been told. To try again, run "
+                f"`telegram_control.py retry inbox` on {speech_runtime.machine_name()}.",
+            )
         log_event(
             "inbox_speech_waiting",
             job_id=job.job_id,
@@ -3271,9 +3281,12 @@ def status_command(args: argparse.Namespace) -> None:
         # systemd runs the Linux receiver; launchd exists only on macOS.
         launch_loaded = None
         speech = speech_runtime.report()
-        if not speech["ok"]:
+        # Spoken replies are optional, as doctor says; voice notes are not.
+        missing_for_notes = speech_runtime.transcription_missing()
+        if missing_for_notes:
             problems.append(
-                "speech runtime incomplete: " + "; ".join(speech["missing"])
+                "voice notes cannot be transcribed: "
+                + "; ".join(str(piece) for piece in missing_for_notes)
             )
     else:
         launch_loaded = bridge.launchctl(

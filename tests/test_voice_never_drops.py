@@ -29,7 +29,7 @@ from durable_store import DurableStore
 MISSING_MODEL = [speech_runtime.Missing("speech model", "/speech/encoder.int8.onnx")]
 WAITING_TEXT = (
     "I couldn't transcribe this voice note yet: the speech model is missing on hq-bot. "
-    "I've kept it and will retry automatically every few minutes; there's nothing to resend."
+    "I'll retry automatically every few minutes; there's nothing to resend."
 )
 
 
@@ -174,6 +174,8 @@ class HerdrVoiceWaitsForSpeechTests(unittest.TestCase):
             "TELEGRAM_CONTROL_DB": str(self.store.path),
             "TELEGRAM_CONTROL_JOB_ID": str(self.job.job_id),
             "TELEGRAM_CONTROL_JOB_ATTEMPT": str(attempt),
+            # The worker that runs this handler retries a waiting voice note.
+            "TELEGRAM_CONTROL_SPEECH_WAIT": "1",
             "TELEGRAM_CHAT_ID": str(self.binding.chat_id),
             "TELEGRAM_CHAT_TYPE": "supergroup",
             "TELEGRAM_MESSAGE_THREAD_ID": "7",

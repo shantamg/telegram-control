@@ -2,6 +2,7 @@
 """Handle authorized Telegram text, image, and voice messages."""
 
 import html
+import errno
 import json
 import os
 import re
@@ -5583,8 +5584,9 @@ def transcribing_receipt(
 
 
 class VoiceWaiting(Exception):
-    """A voice note that could not be transcribed yet. Its audio is kept and
-    the durable inbox retries it until the local speech runtime works."""
+    """A voice note this machine cannot transcribe yet. The durable inbox
+    retries it every few minutes; the note itself stays with Telegram, and
+    usually in a kept copy too."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -5595,9 +5597,20 @@ class VoiceWaiting(Exception):
     def owner_text(self) -> str:
         return (
             f"I couldn't transcribe this voice note yet: {self.reason}. "
-            "I've kept it and will retry automatically every few minutes; "
-            "there's nothing to resend."
+            "I'll retry automatically every few minutes; there's nothing to resend."
         )
+
+
+class VoiceFailed(Exception):
+    """A voice note that retrying will not help: the owner gets one message."""
+
+    def __init__(self, reason: str, next_step: str):
+        super().__init__(reason)
+        self.reason = reason
+        self.next_step = next_step
+
+    def owner_text(self) -> str:
+        return f"❌ I couldn't transcribe this voice note: {self.reason}. {self.next_step}"
 
 
 def kept_voice_path() -> Optional[Path]:
@@ -5612,54 +5625,108 @@ def kept_voice_path() -> Optional[Path]:
 def keep_voice(source: Path, kept: Path) -> None:
     kept.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     partial = kept.with_suffix(".partial")
-    shutil.copyfile(source, partial)
-    partial.chmod(0o600)
-    os.replace(partial, kept)
+    try:
+        shutil.copyfile(source, partial)
+        partial.chmod(0o600)
+        os.replace(partial, kept)
+    finally:
+        partial.unlink(missing_ok=True)
     with DurableStore(Path(os.environ["TELEGRAM_CONTROL_DB"])) as store:
         store.record_kept_voice(int(os.environ["TELEGRAM_CONTROL_JOB_ID"]), kept)
+
+
+def _disk_full(exc: Optional[BaseException]) -> bool:
+    """ENOSPC anywhere in the chain: the bridge rewraps a failed save."""
+    while exc is not None:
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _voice_input_failures() -> int:
+    """Count a failure on this note's own audio, with nothing missing."""
+    database = os.environ.get("TELEGRAM_CONTROL_DB")
+    job_id = os.environ.get("TELEGRAM_CONTROL_JOB_ID")
+    if not database or not job_id:
+        return 2
+    with DurableStore(Path(database)) as store:
+        return store.record_voice_input_failure(int(job_id))
+
+
+def voice_failure(exc: Exception, source_path: Optional[Path], kept: Optional[Path]) -> Exception:
+    """Turn any failure to transcribe one voice note into what happens next.
+
+    Waiting, retried for days: this machine lacks something it can regain
+    (disk, memory, the speech runtime) and the audio is kept where it can be.
+    Failed, once: the runtime is complete yet this note's own audio failed
+    twice, the second time from a fresh download; or the worker running this
+    handler is too old to retry a waiting note.
+    """
+    machine = speech_runtime.machine_name()
+    if _disk_full(exc):
+        reason = f"{machine} is out of disk space"
+    elif isinstance(exc, speech_runtime.TranscriptionDeferred):
+        reason = exc.reason
+    else:
+        missing = speech_runtime.transcription_missing() if helper_paths.IS_LINUX else []
+        reason = speech_runtime.plain_reason(missing, machine)
+        if not missing:
+            if _voice_input_failures() >= 2:
+                return VoiceFailed(
+                    f"{reason}, also from a fresh download",
+                    "To retry, send it again.",
+                )
+            # Perhaps a bad download: fetch it again on the next try.
+            if kept is not None:
+                kept.unlink(missing_ok=True)
+            return VoiceWaiting(reason)
+    if source_path is not None and kept is not None and source_path != kept:
+        try:
+            keep_voice(source_path, kept)
+        except OSError as keep_error:
+            # Telegram still holds the note; the retry downloads it again.
+            print(f"Voice note not kept: {keep_error!r}", file=sys.stderr, flush=True)
+            if _disk_full(keep_error):
+                reason = f"{machine} is out of disk space"
+    if os.environ.get("TELEGRAM_CONTROL_SPEECH_WAIT") != "1":
+        return VoiceFailed(reason, "Please send it again once that's fixed.")
+    return VoiceWaiting(reason)
 
 
 def transcribe_voice_note(voice: dict) -> str:
     """Transcribe one Telegram voice note locally.
 
-    A download failure propagates for the inbox's transport retries. Every
-    failure after the audio is in hand, from a missing speech runtime to a
-    crash in the transcriber, keeps the audio and raises VoiceWaiting, named
-    by whatever the runtime probe finds missing: the note is never dropped
-    because this machine cannot transcribe it yet.
+    A Telegram transport failure while downloading propagates for the inbox's
+    transport retries. Every other failure goes through voice_failure.
     """
     kept = kept_voice_path()
-    with tempfile.TemporaryDirectory(
-        prefix="telegram-voice-"
-    ) as temporary_directory:
-        temp_dir = Path(temporary_directory)
-        source_path = temp_dir / "voice.ogg"
-        if kept is not None and kept.is_file():
-            source_path = kept
-        else:
-            bridge.download_telegram_file(
-                str(voice["file_id"]),
-                source_path,
-                max_bytes=MAX_VOICE_BYTES,
-            )
-        try:
-            wav_path = temp_dir / "voice.wav"
-            convert_to_wav(source_path, wav_path)
-            transcript = transcribe_wav(wav_path)
-        except Exception as exc:
-            print(f"Voice note waits for transcription: {exc!r}", file=sys.stderr, flush=True)
-            if isinstance(exc, speech_runtime.TranscriptionDeferred):
-                reason = exc.reason
+    source_path: Optional[Path] = None
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="telegram-voice-"
+        ) as temporary_directory:
+            temp_dir = Path(temporary_directory)
+            if kept is not None and kept.is_file():
+                source_path = kept
             else:
-                missing = (
-                    speech_runtime.transcription_missing()
-                    if helper_paths.IS_LINUX
-                    else []
+                bridge.download_telegram_file(
+                    str(voice["file_id"]),
+                    temp_dir / "voice.ogg",
+                    max_bytes=MAX_VOICE_BYTES,
                 )
-                reason = speech_runtime.plain_reason(missing)
-            if kept is not None and source_path != kept:
-                keep_voice(source_path, kept)
-            raise VoiceWaiting(reason) from exc
+                source_path = temp_dir / "voice.ogg"
+            wav_path = temp_dir / "voice.wav"
+            try:
+                convert_to_wav(source_path, wav_path)
+                transcript = transcribe_wav(wav_path)
+            except Exception as exc:
+                print(f"Voice note not transcribed: {exc!r}", file=sys.stderr, flush=True)
+                raise voice_failure(exc, source_path, kept) from exc
+    except (OSError, bridge.BridgeError) as exc:
+        if not _disk_full(exc):
+            raise
+        raise voice_failure(exc, None, kept) from exc
     if kept is not None:
         kept.unlink(missing_ok=True)
     return transcript
@@ -5674,9 +5741,9 @@ def voice_waiting_note(message: dict, reason: str) -> str:
     return (
         f"[Telegram Control] The user sent a {duration}-second voice note in "
         f"this topic at {sent_at:%H:%M UTC on %Y-%m-%d}, but I couldn't "
-        f"transcribe it: {reason}. The audio is kept, and its transcript will "
-        "reach you here automatically once transcription works. There is "
-        "nothing to reply to yet."
+        f"transcribe it yet: {reason}. Its transcript will reach you here "
+        "automatically once transcription works. There is nothing to reply "
+        "to yet."
     )
 
 
@@ -6212,9 +6279,16 @@ def handle_herdr_topic(message: dict) -> bool:
             )
             try:
                 text = transcribe_voice_note(voice)
+            except VoiceFailed as failed:
+                store.stage_herdr_receipt_edit(
+                    job_id, HerdrReceiptStage.FAILED, {"text": failed.owner_text()}
+                )
+                return True
             except VoiceWaiting as waiting:
                 store.stage_herdr_receipt_edit(
-                    job_id, HerdrReceiptStage.WAITING, {"text": waiting.owner_text()}
+                    job_id,
+                    HerdrReceiptStage.TRANSCRIPTION_WAITING,
+                    {"text": waiting.owner_text()},
                 )
                 herdr_telegram.announce_waiting_voice(
                     store, binding, job_id, voice_waiting_note(message, waiting.reason)
@@ -6444,6 +6518,9 @@ def main() -> int:
                 "Send me text, an image, or a Telegram voice message.\n\n"
                 f"{telegram_help.HELP_HINT}"
             )
+        return 0
+    except VoiceFailed as failed:
+        send_message(failed.owner_text())
         return 0
     except VoiceWaiting as waiting:
         if waiting.announced or announce_voice_waiting(message, waiting):

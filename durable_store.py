@@ -26,6 +26,9 @@ import voice_settings
 
 
 class HerdrReceiptStage(IntEnum):
+    # Before SENDING: a transcript that is not ready must not hold back the
+    # receipt's later stages. Older outbox code handles any integer stage.
+    TRANSCRIPTION_WAITING = 0
     SENDING = 1
     WAITING = 2
     WORKING = 3
@@ -2934,6 +2937,23 @@ class DurableStore:
             "WHERE job_id = ?",
             (str(path), int(job_id)),
         )
+
+    def record_voice_input_failure(self, job_id: int) -> int:
+        """Count one more failure on a voice note's own audio; return the total.
+
+        Rides in the job's payload like kept_voice_path, so retry_dead keeps it.
+        """
+        self.connection.execute(
+            "UPDATE inbox_jobs SET payload_json = json_set(payload_json, '$.voice_input_failures', "
+            "COALESCE(json_extract(payload_json, '$.voice_input_failures'), 0) + 1) "
+            "WHERE job_id = ?",
+            (int(job_id),),
+        )
+        row = self.connection.execute(
+            "SELECT json_extract(payload_json, '$.voice_input_failures') FROM inbox_jobs WHERE job_id = ?",
+            (int(job_id),),
+        ).fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else 1
 
     def stage_herdr_receipt_edit(self, job_id: int, stage: HerdrReceiptStage, params: dict) -> None:
         """Hold each stage until Telegram has assigned an ID to the receipt."""

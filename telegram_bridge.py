@@ -891,6 +891,11 @@ def process_update(
             "TELEGRAM_CALLBACK_QUERY_ID": str(
                 callback_query.get("id", "") if isinstance(callback_query, dict) else ""
             ),
+            # This worker retries SPEECH_WAITING_HANDLER_EXIT for days. A
+            # handler run by an older worker, which would count that exit as
+            # an ordinary failure, ends a waiting voice note in a clear message
+            # instead of promising a retry that will not come.
+            "TELEGRAM_CONTROL_SPEECH_WAIT": "1",
         }
     )
     if extra_environment:

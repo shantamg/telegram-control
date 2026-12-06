@@ -8,6 +8,7 @@ subprocess path with a stand-in transcriber that can be killed, and a memory
 probe that reports a full machine.
 """
 
+import errno
 import importlib.util
 import json
 import os
@@ -22,9 +23,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import herdr_telegram as handoff
 import on_message
 import speech_runtime
 import telegram_bridge as bridge
+import telegram_control
 from durable_store import DurableStore
 from test_voice_never_drops import HerdrVoiceWaitsForSpeechTests
 
@@ -283,6 +286,141 @@ class ChunkBoundsTests(unittest.TestCase):
     def test_short_audio_is_one_piece(self):
         transcriber = load_transcriber()
         self.assertEqual(transcriber.chunk_bounds([1] * 3100, 100), [(0, 3100)])
+
+
+
+class VoiceFailureEdgesTests(HerdrVoiceWaitsForSpeechTests):
+    """Review findings on #68: every failure ends waiting or in one clear message."""
+
+    test_missing_runtime_keeps_the_note_explains_once_and_tells_the_lead = None
+    test_any_transcription_crash_waits_instead_of_stopping = None
+
+    def topic_texts(self):
+        texts = [item.params.get("text", "") for item in self.drain_outbox()]
+        texts += [item.params.get("text", "") for item in self.drain_outbox()]
+        return texts
+
+    def test_a_full_disk_while_keeping_the_audio_waits_with_that_reason(self):
+        with patch.object(
+            on_message.shutil, "copyfile",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ):
+            code, hc, _ = self.run_handler(1)
+        self.assertEqual(code, bridge.SPEECH_WAITING_HANDLER_EXIT)
+        waiting = [text for text in self.topic_texts() if "couldn't transcribe" in text]
+        self.assertEqual(len(waiting), 1)
+        self.assertIn("hq-bot is out of disk space", waiting[0])
+        hc.assert_called_once()
+
+    def test_a_full_disk_while_downloading_waits_then_delivers(self):
+        def full(*args, **kwargs):
+            # As telegram_bridge.download_telegram_file reports a failed save.
+            try:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            except OSError:
+                raise bridge.BridgeError("Could not save the Telegram file temporarily.") from None
+
+        with patch.object(self, "fake_download", side_effect=full):
+            code, hc, _ = self.run_handler(1)
+        self.assertEqual(code, bridge.SPEECH_WAITING_HANDLER_EXIT)
+        self.assertTrue(any("hq-bot is out of disk space" in text for text in self.topic_texts()))
+        code, hc, _ = self.run_handler(2, missing=[], transcript="Ship it.")
+        self.assertEqual(code, 0)
+        self.assertTrue(hc.call_args.args[-1].startswith("Ship it."))
+
+    def test_an_older_worker_gets_one_clear_failure_not_a_promise(self):
+        environment = self.env(1)
+        del environment["TELEGRAM_CONTROL_SPEECH_WAIT"]
+        with patch.object(self, "env", return_value=environment):
+            code, hc, _ = self.run_handler(1)
+        self.assertEqual(code, 0)
+        texts = self.topic_texts()
+        self.assertFalse(any("retry automatically" in text for text in texts))
+        failed = [text for text in texts if text.startswith("❌")]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("the speech model is missing on hq-bot", failed[0])
+        self.assertIn("send it again", failed[0])
+        hc.assert_not_called()
+
+    def test_input_that_fails_with_a_clean_runtime_is_downloaded_once_more_then_fails_clearly(self):
+        bad = subprocess.CalledProcessError(1, ["ffmpeg"], stderr="Invalid data")
+        code, _, _ = self.run_handler(1, missing=[], convert=bad)
+        self.assertEqual(code, bridge.SPEECH_WAITING_HANDLER_EXIT)
+        code, _, _ = self.run_handler(2, missing=[], convert=bad)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.downloads, ["voice-file", "voice-file"])
+        failed = [text for text in self.topic_texts() if text.startswith("❌")]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("transcription failed on hq-bot, also from a fresh download", failed[0])
+        self.assertIn("send it again", failed[0])
+
+    def test_after_waiting_a_busy_agent_shows_waiting_for_herdr(self):
+        self.run_handler(1)
+        self.topic_texts()
+        busy = handoff.Terminal("t1", "t1:lead", self.root, "working")
+        with patch.object(handoff, "deliver_prompt", side_effect=handoff.HerdrBusy("busy")), patch.object(
+            self, "terminal", busy
+        ):
+            code, _, _ = self.run_handler(2, missing=[], transcript="Ship it.")
+        self.assertEqual(code, bridge.HERDR_BUSY_HANDLER_EXIT)
+        texts = self.topic_texts()
+        self.assertTrue(texts, "the receipt must move on from the transcription wait")
+        self.assertIn("Waiting for Herdr to accept your message", texts[-1])
+
+    def test_after_a_week_of_waiting_the_lead_hears_it_gave_up(self):
+        self.run_handler(1)
+        self.topic_texts()
+        with patch.object(telegram_control, "SPEECH_WAIT_MAX_ATTEMPTS", 1), patch.object(
+            telegram_control.bridge, "process_update",
+            side_effect=bridge.SpeechWaitingHandlerError("waiting"),
+        ), patch.object(handoff, "inspect_terminal", return_value=self.terminal), patch.object(
+            handoff, "hc", return_value={"started": True}
+        ) as hc:
+            telegram_control.process_inbox_job(self.store, {}, self.job, "worker")
+        state = self.store.connection.execute(
+            "SELECT state FROM inbox_jobs WHERE job_id = ?", (self.job.job_id,)
+        ).fetchone()[0]
+        self.assertEqual(state, "dead")
+        hc.assert_called_once()
+        self.assertIn("gave up", hc.call_args.args[-1])
+        self.assertIn("telegram_control.py retry inbox", hc.call_args.args[-1])
+
+
+class WorkerAdvertisesSpeechWaitTests(unittest.TestCase):
+    def test_the_worker_tells_the_handler_it_retries_waiting_voice(self):
+        update = {"update_id": 1, "message": {
+            "message_id": 1, "chat": {"id": 123, "type": "private"}, "from": {"id": 123},
+            "voice": {"file_id": "f", "file_size": 10, "duration": 3},
+        }}
+        with patch.object(bridge, "update_authorization_failure", return_value=None), patch.object(
+            bridge.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+        ) as run:
+            bridge.process_update({"chat_id": 123, "handler_path": str(ROOT / "on_message.py")}, update)
+        self.assertEqual(run.call_args.kwargs["env"]["TELEGRAM_CONTROL_SPEECH_WAIT"], "1")
+
+
+class SpokenRepliesAreOptionalTests(unittest.TestCase):
+    def test_a_missing_piper_alone_leaves_status_healthy_like_doctor(self):
+        import argparse
+        import io
+        from test_voice_never_drops import make_runtime
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        speech = root / "speech"
+        ffmpeg = make_runtime(speech)
+        (speech / "venv/bin/piper").unlink()
+        output = io.StringIO()
+        with patch.object(telegram_control.helper_paths, "IS_LINUX", True), patch.object(
+            speech_runtime, "linux_speech_dir", return_value=speech
+        ), patch.object(speech_runtime, "default_ffmpeg", return_value=ffmpeg), patch(
+            "sys.stdout", output
+        ):
+            telegram_control.status_command(argparse.Namespace(db=root / "c.sqlite3"))
+        status = json.loads(output.getvalue())
+        self.assertTrue(status["healthy"], status["problems"])
+        self.assertEqual(status["speech_runtime"]["spoken_replies"], "cannot speak")
 
 
 if __name__ == "__main__":
