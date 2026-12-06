@@ -66,6 +66,11 @@ if [ "$require_capacity" = 1 ] || [ -n "$account" ]; then
   fi
   out=$("$gate" launch-spawn --name "$name" --cwd "$cwd" "$@" ${launch_parent:+"$launch_parent"} -- "$agent" "$task")
 else
+  # The desk's account policy: refuse now what the launcher would refuse at exec.
+  account_check="$HOME/.local/bin/herdr-account"
+  if [ -z "$on" ] && [ -x "$account_check" ]; then
+    "$account_check" --check "$agent" "$cwd" || exit 2
+  fi
   if [ -x "$gate" ]; then
     # Only a refusal (75) stops the legacy spawn; a broken gate must not.
     gate_rc=0

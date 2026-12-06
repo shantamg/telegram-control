@@ -1004,6 +1004,9 @@ def launch_spawn(args: argparse.Namespace) -> int:
                                         args.cwd, parent, args.outlive_parent)))
                 code = 0
             else:
+                accounts = account_support()
+                environ = {k: v for k, v in os.environ.items() if k != accounts.PINNED_HOME}
+                accounts.check_launch(args.agent, Path(args.cwd), environ)
                 code = subprocess.run(argv, timeout=150).returncode
         except subprocess.TimeoutExpired:
             print(f"gate: launch timed out on {HOST}; check Herdr for the terminal before retrying.",

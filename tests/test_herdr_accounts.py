@@ -15,6 +15,7 @@ import herdr_accounts
 
 
 ROOT = Path(__file__).resolve().parents[1]
+NAMED_STATUS = herdr_accounts.named_status  # setUp stands in for it; one test checks the real one
 CREDENTIALS = {"ANTHROPIC_API_KEY": "inherited", "OPENAI_API_KEY": "inherited", "KEEP": "yes"}
 
 
@@ -48,11 +49,37 @@ class BoundLaunchTest(unittest.TestCase):
             path.mkdir(parents=True)
         self.profile = self.save_profile("Hfs", self.root / "hfs-claude", self.root / "hfs-codex")
         ai_accounts._save_binding(self.bound, self.profile, replace=False)
+        self.lovely = self.save_profile("Lovely", self.root / "lovely-claude", self.root / "lovely-codex")
+        self.xdg = self.root / "xdg"
+        templates = self.xdg / "herdr-core/templates"
+        templates.mkdir(parents=True)
+        for provider, launcher in (("claude", "herdr-account"), ("codex", "codex")):
+            (templates / f"{provider}.md").write_text(
+                f"---\ncommand: {Path.home() / '.local/bin' / launcher} --x\ndescription: d\n---\n")
+        self.desks = self.root / "desks"
+        for desk in ("tooling", "other"):
+            (self.desks / desk / "work").mkdir(parents=True)
+            (self.desks / desk / "DESK.md").write_text("# desk\n")
+        self.signed_in = {"hfs": True, "lovely": True}
+        for patch in (
+            mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.xdg), "DESK_ROOT": str(self.desks)}),
+            mock.patch.object(herdr_accounts, "named_status", side_effect=lambda name, provider: {
+                "home": str(getattr(ai_accounts.load_profile(name), provider)),
+                "signed_in": self.signed_in[name]}),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def policy(self, cutover=True, **desks):
+        desks = desks or {"tooling": {"accounts": ["hfs", "lovely"], "mode": "balance", "cutover": cutover}}
+        (self.xdg / "desk").mkdir(exist_ok=True)
+        (self.xdg / "desk/accounts.json").write_text(json.dumps({"desks": desks}))
 
     def save_profile(self, label, claude, codex):
         for home in (claude, codex):
             if home is not None:
-                home.mkdir(mode=0o700)
+                home.mkdir(exist_ok=True)
+                home.chmod(0o700)
         path = ai_accounts._profile_path(label)
         path.parent.mkdir(parents=True, exist_ok=True)
         ai_accounts._write_private(path, json.dumps({
@@ -79,6 +106,84 @@ class BoundLaunchTest(unittest.TestCase):
         self.assertEqual(params["labels"]["agent.config_dir"], str(home))
         self.assertEqual(ai_accounts.project_profile(self.bound), self.profile)
 
+    def test_named_launch_refuses_a_bare_cli_template_before_core(self):
+        (self.xdg / "herdr-core/templates/codex.md").write_text("---\ncommand: codex\n---\n")
+        with mock.patch("herdr_history.rpc") as core:
+            with self.assertRaisesRegex(ValueError, "template does not start through"):
+                herdr_accounts.launch_named("hfs", "codex", "task", "worker", str(self.bound), None, False)
+        core.assert_not_called()
+
+    def test_named_launch_under_cutover_needs_a_signed_in_allowed_account(self):
+        self.policy()
+        work = str(self.desks / "tooling/work")
+        self.signed_in["hfs"] = False
+        with mock.patch("herdr_history.rpc", return_value=[{"result": {"address": "t2"}}]) as core:
+            with self.assertRaisesRegex(herdr_accounts.AccountRefused, "only on hfs or lovely"):
+                herdr_accounts.launch_named("hfs", "claude", "task", "worker", work, None, False)
+            core.assert_not_called()
+            self.assertEqual(herdr_accounts.launch_named(
+                "lovely", "claude", "task", "worker", work, None, False), {"address": "t2"})
+
+    # The launcher (herdr-account and the Codex wrapper, so every Herdr template) at exec.
+    def test_cut_over_desk_refuses_personal_unknown_and_signed_out_at_exec(self):
+        self.policy()
+        work = self.desks / "tooling/work"
+        pin = herdr_accounts.PINNED_HOME
+        for provider in ("claude", "codex"):
+            for environ in (CREDENTIALS, {**CREDENTIALS, pin: ""},
+                            {**CREDENTIALS, pin: str(self.root / "unknown")}):
+                with self.subTest(provider=provider, pin=environ.get(pin)):
+                    with self.assertRaisesRegex(herdr_accounts.AccountRefused, "Personal, unknown or signed out"):
+                        self.launch(provider, [provider, "task"], work, environ)
+        self.signed_in["hfs"] = False
+        with self.assertRaises(herdr_accounts.AccountRefused):
+            self.launch("claude", ["claude"], work, {**CREDENTIALS, pin: str(self.profile.claude)})
+        self.signed_in["hfs"] = True
+        argv, env = self.launch("claude", ["claude"], work, {**CREDENTIALS, "ANTHROPIC_AUTH_TOKEN": "x",
+                                                              "OPENAI_IDENTITY_TOKEN_FILE": "/t",
+                                                              pin: str(self.profile.claude)})
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(self.profile.claude))
+        self.assertFalse(set(herdr_accounts.PROVIDER_OVERRIDES) & set(env))
+        self.assertEqual(env["KEEP"], "yes")
+        ai_accounts._save_binding(work, self.lovely, replace=False)
+        _, env = self.launch("codex", ["codex"], work)
+        self.assertEqual(env["CODEX_HOME"], str(self.lovely.codex))
+
+    def test_template_launch_at_a_cut_over_desk_needs_a_routed_template(self):
+        self.policy()
+        pinned = {herdr_accounts.PINNED_HOME: str(self.profile.claude)}
+        herdr_accounts.check_launch("claude", self.desks / "tooling/work", pinned)
+        (self.xdg / "herdr-core/templates/claude.md").write_text("---\ncommand: claude\n---\n")
+        with self.assertRaisesRegex(ValueError, "template does not start through"):
+            herdr_accounts.check_launch("claude", self.desks / "tooling/work", pinned)
+        herdr_accounts.check_launch("claude", self.desks / "other/work", {})
+
+    def test_other_desks_and_cutover_off_keep_todays_launch(self):
+        for case, folder in (("other desk", self.desks / "other/work"), ("off", self.desks / "tooling/work")):
+            with self.subTest(case):
+                self.policy(cutover=case != "off")
+                self.assertEqual(self.launch("claude", ["claude", "t"], folder), (["claude", "t"], CREDENTIALS))
+
+    def test_a_worktree_outside_the_desk_maps_to_it_through_the_repo_link(self):
+        self.policy()
+        checkout = self.root / "checkout"
+        (checkout / ".git/worktrees/wt").mkdir(parents=True)
+        (checkout / ".git/worktrees/wt/commondir").write_text("../..\n")
+        worktree = self.root / "wt"
+        (worktree / "src").mkdir(parents=True)
+        (worktree / ".git").write_text(f"gitdir: {checkout}/.git/worktrees/wt\n")
+        (self.desks / "tooling/repo").symlink_to(checkout)
+        self.assertEqual(herdr_accounts.desk_of(worktree / "src"), self.desks / "tooling")
+        with self.assertRaises(herdr_accounts.AccountRefused):
+            self.launch("claude", ["claude"], worktree / "src")
+
+    def test_an_unreadable_policy_refuses_launches_at_a_desk(self):
+        (self.xdg / "desk").mkdir()
+        (self.xdg / "desk/accounts.json").write_text("{not json")
+        with self.assertRaisesRegex(herdr_accounts.AccountRefused, "cannot read"):
+            self.launch("claude", ["claude"], self.desks / "other/work")
+        self.assertEqual(self.launch("claude", ["claude"], self.unbound), (["claude"], CREDENTIALS))
+
     def test_named_launch_refuses_invalid_home_before_core(self):
         self.profile.codex.chmod(0o755)
         with mock.patch("herdr_history.rpc") as core:
@@ -92,7 +197,7 @@ class BoundLaunchTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"OPENAI_API_KEY": "invented", "HC_TERMINAL_ID": "t1"}), \
                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(
                     [], 0, b"", b"Logged in using an API key: invented")) as run:
-            status = herdr_accounts.named_status("hfs", "codex")
+            status = NAMED_STATUS("hfs", "codex")
         self.assertEqual(status, {"home": str(self.profile.codex), "signed_in": False})
         self.assertNotIn("OPENAI_API_KEY", run.call_args.kwargs["env"])
         self.assertNotIn("HC_TERMINAL_ID", run.call_args.kwargs["env"])
@@ -102,7 +207,7 @@ class BoundLaunchTest(unittest.TestCase):
         self.assertEqual(argv, ["/usr/bin/python3", "trust.py", "claude"])
         self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(self.root / "hfs-claude"))
         self.assertNotIn("ANTHROPIC_API_KEY", env)
-        self.assertEqual(env["OPENAI_API_KEY"], "inherited")
+        self.assertNotIn("OPENAI_API_KEY", env)
         self.assertEqual(env["KEEP"], "yes")
 
     def test_bound_codex_matches_ai_accounts_run_and_keeps_role_flag_first(self):
@@ -146,7 +251,7 @@ class BoundLaunchTest(unittest.TestCase):
 
     def test_broken_binding_refuses_the_launch(self):
         ai_accounts._profile_path("Hfs").unlink()
-        with self.assertRaisesRegex(ai_accounts.AccountError, "missing"):
+        with self.assertRaisesRegex(ValueError, "missing"):
             self.launch("claude", ["claude"], self.bound)
 
 
@@ -184,6 +289,10 @@ class ResumeTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.cwd = directory.name
         self.calls = []
+        root = Path(self.cwd)
+        patch = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root / "xdg"), "DESK_ROOT": str(root / "desks")})
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def fake_core(self, terminals, parent_reply):
         def core(method, **params):
@@ -221,6 +330,42 @@ class ResumeTest(unittest.TestCase):
         self.resume.resume("t1k")
         self.assertEqual(self.run_params()["env"],
                          {"CODEX_HOME": self.cwd, herdr_accounts.PINNED_HOME: self.cwd})
+
+    def test_resume_starts_through_the_account_launcher(self):
+        local = Path(self.cwd) / "home/.local/bin"
+        local.mkdir(parents=True)
+        identity = "01a22fe2-8094-7dd0-9154-8e42e3c40709"
+        with mock.patch.object(Path, "home", return_value=local.parents[1]):
+            for kind in ("claude", "codex"):
+                with self.assertRaisesRegex(self.resume.HistoryError, "is missing"):
+                    self.resume.agent_command(kind, identity, None)
+            for name in ("herdr-account", "claude", "codex"):
+                (local / name).write_text("#!/bin/sh\n")
+                (local / name).chmod(0o755)
+            self.assertEqual(self.resume.agent_command("claude", identity, None)[:3],
+                             [str(local / "herdr-account"), "claude", str(local / "claude")])
+            self.assertEqual(self.resume.agent_command("codex", identity, "codex-review"),
+                             [str(local / "codex"), "--herdr-review", "resume", identity])
+
+    def test_resume_refuses_personal_at_a_cut_over_desk_before_core(self):
+        root = Path(self.cwd)
+        for desk in ("tooling", "other"):
+            (root / "desks" / desk).mkdir(parents=True)
+            (root / "desks" / desk / "DESK.md").write_text("# desk\n")
+        (root / "xdg/desk").mkdir(parents=True)
+        (root / "xdg/desk/accounts.json").write_text(json.dumps({"desks": {"tooling": {
+            "accounts": ["hfs", "lovely"], "mode": "balance", "cutover": True}}}))
+        for desk in ("tooling", "other"):
+            closed = self.closed(None)
+            closed["t1k"]["cwd"] = str(root / "desks" / desk)
+            self.calls.clear()
+            self.fake_core(closed, {})
+            if desk == "tooling":
+                with self.assertRaisesRegex(herdr_accounts.AccountRefused, "only on hfs or lovely"):
+                    self.resume.resume("t1k")
+                self.assertFalse(any(method == "terminal.run" for method, _ in self.calls))
+            else:
+                self.assertEqual(self.resume.resume("t1k"), {"terminal": "t9"})
 
     def test_live_parent_on_another_machine_keeps_link_without_attaching(self):
         live = {"result": {"state": "live", "created_ms": 5}}

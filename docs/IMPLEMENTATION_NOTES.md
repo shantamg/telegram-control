@@ -3924,3 +3924,39 @@ Verified: `tests/test_forum_registration.py`, 20 tests, all OK, each new test
 failing before its fix. The full suite
 has 742 tests; the same 4 voice/speech failures occur on `main` (732) under a
 temporary HOME without the speech runtime, and there are no new ones.
+
+## A desk's account cutover is enforced by the launcher (December 2026)
+
+`gate launch-spawn --account NAME` (and `herdr-spawn --account`) starts an
+agent on a named ai-accounts profile: Core runs `[provider, task]` with the
+profile's home pinned in `HERDR_AGENT_HOME`. `gate account-status NAME
+PROVIDER` reports whether that home has a subscription sign-in, without the
+identity.
+
+The owner's rule that the tooling desk never runs on his Personal account,
+once cut over, lives in `~/.config/desk/accounts.json` (`"cutover": true`)
+and is enforced in one function, `herdr_accounts.launch_profile`. It finds the
+launch directory's desk the way `desk` does (the nearest folder with
+`DESK.md`, else a desk under `~/desks` whose `repo` link holds the directory or
+shares its git repository), and at a cut-over desk refuses any provider home
+that is not a signed-in profile the policy names: the CLI default (Personal),
+an unknown directory, or a signed-out profile. A policy file that exists but
+cannot be read refuses every launch at a desk. Every launch passes it:
+
+- at exec, `herdr-account` and the Codex wrapper (`herdr-run.py`), so every
+  Herdr template and every resume;
+- before a terminal exists, `gate launch-spawn` (with and without
+  `--account`), `herdr-spawn` through `herdr-account --check`, and
+  `herdr-resume`. At a cut-over desk these also require the host's template
+  to start through the launcher, since a bare CLI template would skip it.
+
+`herdr-resume` now starts Claude through `herdr-account` and Codex through the
+installed wrapper, always with a pinned home (empty for the CLI default), and
+no longer falls back to a bare CLI. A launch into any profile clears every
+variable in `herdr_accounts.PROVIDER_OVERRIDES` (API keys, OAuth tokens,
+endpoint, Bedrock/Vertex and federation overrides of both providers), so the
+profile's sign-in is the only identity the agent and its tools see. `desk
+spawn` and `desk renew` keep their own check only as an earlier error. Tests
+cover each path refusing Personal under cutover and leaving other desks and
+`cutover: false` unchanged, the worktree-to-desk mapping, an unreadable
+policy, and the template requirement.

@@ -97,6 +97,23 @@ class HerdrSpawnTest(unittest.TestCase):
             self.assertEqual(argv[-5:], ["--account", "hfs", "--", "codex", "Do work"])
             self.assertFalse((folder / "hc.json").exists())
 
+    def test_plain_launch_asks_the_account_launcher_first(self):
+        for verdict in (0, 2):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                hc = folder / "home/.local/bin/hc"
+                hc.parent.mkdir(parents=True)
+                hc.write_text(self.STUB)
+                hc.chmod(0o755)
+                check = hc.with_name("herdr-account")
+                check.write_text(self.STUB + f"sys.exit({verdict})\n")
+                check.chmod(0o755)
+                result = self.run_spawn(folder, "", "--cwd", "/srv/desk")
+                self.assertEqual(json.loads((folder / "herdr-account.json").read_text()),
+                                 ["--check", "codex", "/srv/desk"])
+                self.assertEqual(result.returncode, verdict, result.stderr)
+                self.assertEqual((folder / "hc.json").exists(), verdict == 0)
+
     def test_child_and_grandchild_report_to_immediate_parent(self):
         for parent in ("t1n", "t1p"):
             with self.subTest(parent=parent):

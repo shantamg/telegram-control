@@ -36,25 +36,171 @@ def unattended_claude(argv: list[str]) -> list[str]:
     return argv
 
 
-def bound_launch(provider: str, argv: list[str], environ: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
-    """Return the command and environment `ai-accounts run` would use; unbound launches are unchanged."""
-    environ = dict(environ)
-    pinned = environ.pop(PINNED_HOME, None)
+# Every variable that can point a provider CLI at another account or endpoint.
+# A launch into a profile clears all of them, for both providers, so the
+# profile's own sign-in is the only identity the agent or its tools can use.
+PROVIDER_OVERRIDES = tuple(dict.fromkeys((
+    *ai_accounts.AUTH_OVERRIDES["claude"], *ai_accounts.AUTH_OVERRIDES["codex"],
+    "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_VERTEX_PROJECT_ID", "AWS_BEARER_TOKEN_BEDROCK", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_FEDERATION_RULE_ID",
+    "OPENAI_ORG_ID", "OPENAI_ORGANIZATION", "OPENAI_PROJECT", "OPENAI_PROJECT_ID",
+    "CODEX_OSS_BASE_URL", "CODEX_OSS_PORT",
+)))
+DESK_ACCOUNTS = ("hfs", "lovely")  # the only accounts the tooling desk may ever name
+
+
+class AccountRefused(ValueError):
+    """A desk's account policy forbids this launch."""
+
+
+def _main_checkout(path: Path):
+    """The main checkout of the git repository containing path, read from .git without git."""
+    for candidate in (path, *path.parents):
+        marker = candidate / ".git"
+        if marker.is_dir():
+            return candidate
+        if marker.is_file():
+            text = marker.read_text(errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return None
+            gitdir = candidate / text[len("gitdir:"):].strip()
+            common = gitdir / (gitdir / "commondir").read_text().strip() if (gitdir / "commondir").is_file() else gitdir
+            common = common.resolve()
+            return common.parent if common.name == ".git" else None
+    return None
+
+
+def desk_of(directory: Path):
+    """The desk a session in directory works for, as desk's find_desk decides it.
+
+    The nearest folder with DESK.md; else a desk under ~/desks (or $DESK_ROOT)
+    whose repo link holds the directory, or shares its git repository.
+    """
+    directory = Path(directory)
+    for start in (directory.absolute(), directory.resolve()):
+        for candidate in (start, *start.parents):
+            if (candidate / "DESK.md").is_file():
+                return candidate
+    root = Path(os.environ.get("DESK_ROOT") or Path.home() / "desks")
+    links, frontier = [], [root]
+    for _ in range(4):
+        found = []
+        for folder in frontier:
+            if (folder / "DESK.md").is_file():
+                projects = folder / "projects"
+                subs = sorted(p for p in projects.iterdir() if (p / "DESK.md").is_file()) if projects.is_dir() else []
+                for desk in (folder, *subs):
+                    link = desk / "repo"
+                    if link.is_symlink() and link.exists():
+                        links.append((desk, link.resolve()))
+            elif folder.is_dir() and not folder.is_symlink():
+                try:
+                    found.extend(sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink()
+                                        and not p.name.startswith(".")))
+                except OSError:
+                    pass
+        frontier = found
+    real = directory.resolve()
+    main = _main_checkout(real)
+
+    def best(matches):
+        return max(matches, key=lambda m: (len(str(m[1])), -len(str(m[0]))))[0] if matches else None
+    return (best([(d, t) for d, t in links if t == real or t in real.parents])
+            or (best([(d, t) for d, t in links if _main_checkout(t) == main]) if main else None))
+
+
+def cutover_policy(directory: Path):
+    """(desk name, allowed accounts) when the directory's desk is cut over; otherwise None.
+
+    Reads ~/.config/desk/accounts.json, the file `desk` keeps the policy in. A file
+    that exists but cannot be read refuses every launch at any desk: it fails closed.
+    """
+    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "desk/accounts.json"
+    try:
+        config = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        config = None
+    desks = config.get("desks", {}) if isinstance(config, dict) else None
+    if not isinstance(desks, dict):
+        if desk_of(directory) is None:
+            return None
+        raise AccountRefused(f"cannot read the account policy in {path}; launch refused")
+    if all(isinstance(p, dict) and p.get("cutover", False) is False for p in desks.values()):
+        return None  # nothing is cut over: no need to find the desk
+    desk = desk_of(directory)
+    if desk is None:
+        return None
+    name = desk.resolve().name
+    policy = desks.get(name)
+    if policy is None or (isinstance(policy, dict) and policy.get("cutover", False) is False):
+        return None
+    accounts = policy.get("accounts") if isinstance(policy, dict) else None
+    if (accounts is None or policy.get("cutover") is not True or not isinstance(accounts, list) or not accounts
+            or not all(isinstance(a, str) and ai_accounts.LABEL.fullmatch(a) for a in accounts)
+            or (name == "tooling" and not set(accounts) <= set(DESK_ACCOUNTS))):
+        raise AccountRefused(f"invalid account policy for the {name} desk in {path}; launch refused")
+    return name, tuple(accounts)
+
+
+def check_account(provider: str, directory: Path, profile) -> None:
+    """Refuse a launch whose provider home is not a signed-in account the desk allows."""
+    policy = cutover_policy(directory)
+    if policy is None:
+        return
+    desk, names = policy
+    home = (profile.home(provider) if profile else Path.home() / f".{provider}").resolve()
+    for name in names:
+        try:
+            _, allowed = named_profile(name, provider)
+            if Path(allowed) == home and named_status(name, provider)["signed_in"]:
+                return
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+    raise AccountRefused(
+        f"the {desk} desk runs {provider} only on {' or '.join(names)}: this launch would use another "
+        f"account (Personal, unknown or signed out). Start it with desk spawn --account, "
+        "and check desk accounts status.")
+
+
+def launch_profile(provider: str, directory: Path, environ: Mapping[str, str]):
+    """The profile a launch in directory runs on, after the desk's account policy allows it.
+
+    Every Herdr agent launch passes here: herdr-account and the Codex wrapper at
+    exec, and gate launch-spawn and herdr-resume before they start a terminal.
+    A pinned home (HERDR_AGENT_HOME) wins over the directory's binding; None
+    means the CLI default home.
+    """
+    pinned = environ.get(PINNED_HOME)
     if pinned is not None:
         home = Path(pinned) if pinned else None
         profile = ai_accounts.Profile("pinned", **{p: home if p == provider else None for p in ai_accounts.PROVIDERS})
     else:
-        profile = ai_accounts.project_profile(ai_accounts._launch_directory(provider, argv[1:]))
-        if profile is None:
-            return argv, environ
+        try:
+            profile = ai_accounts.project_profile(directory)
+        except ai_accounts.AccountError as exc:
+            raise ValueError(f"could not apply this workspace's ai-accounts profile. {exc}") from exc
+    check_account(provider, directory, profile)
+    return profile
+
+
+def bound_launch(provider: str, argv: list[str], environ: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
+    """Return the command and environment to exec; unbound launches outside a cut-over desk are unchanged."""
+    environ = dict(environ)
+    profile = launch_profile(provider, ai_accounts._launch_directory(provider, argv[1:]), environ)
+    environ.pop(PINNED_HOME, None)
+    if profile is None:
+        return argv, environ
     environ = profile.environment(provider, environ)
-    if provider == "codex":
-        for key in ("OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_FEDERATION_RULE_ID"):
-            environ.pop(key, None)
+    for key in PROVIDER_OVERRIDES:
+        environ.pop(key, None)
     if provider == "codex":
         lead = 2 if argv[1:2] and argv[1] in CODEX_ROLE_FLAGS else 1
         argv = [*argv[:lead], *profile.codex_options(), *argv[lead:]]
     return argv, environ
+
 
 def named_profile(name, provider):
     try:
@@ -80,8 +226,7 @@ def named_status(name, provider):
         raise ValueError(f"{provider} CLI not found")
     args = ["auth", "status", "--json"] if provider == "claude" else ["login", "status"]
     env = profile.environment(provider, os.environ)
-    for key in ("HC_TERMINAL_ID", PINNED_HOME, "OPENAI_IDENTITY_TOKEN_FILE",
-                "OPENAI_FEDERATION_RULE_ID", "CLAUDE_CODE_ENTRYPOINT"):
+    for key in ("HC_TERMINAL_ID", PINNED_HOME, "CLAUDE_CODE_ENTRYPOINT", *PROVIDER_OVERRIDES):
         env.pop(key, None)
     result = subprocess.run(profile.command(provider, [cli, *args]), env=env, cwd=Path.home(),
                             capture_output=True, timeout=10)
@@ -99,12 +244,44 @@ def named_status(name, provider):
     return {"home": home, "signed_in": signed_in}
 
 
+def routed_template(provider):
+    """Refuse unless this host's Herdr template for provider starts it through the account launcher.
+
+    Core runs `[provider, task]` with the template of that name; without one it
+    would run the bare CLI, which skips launch_profile and keeps the core's
+    provider overrides.
+    """
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    launcher = Path.home() / ".local/bin" / ("herdr-account" if provider == "claude" else "codex")
+    try:
+        lines = (config / "herdr-core/templates" / f"{provider}.md").read_text().split("\n")
+    except OSError:
+        lines = []
+    command = next((line[len("command: "):] for line in lines[1:] if line.startswith("command: ")), "")
+    if command.split(" ", 1)[0] != str(launcher):
+        raise ValueError(f"this host's Herdr {provider} template does not start through {launcher}; "
+                         "run deploy/herdr-host.py install")
+
+
+def check_launch(provider: str, directory: Path, environ: Mapping[str, str]) -> None:
+    """Before a template launch starts a terminal: what the launcher would refuse at exec.
+
+    At a cut-over desk the template itself must route through the launcher, or the
+    exec-time check would never run.
+    """
+    launch_profile(provider, directory, environ)
+    if cutover_policy(directory) is not None:
+        routed_template(provider)
+
+
 def launch_named(name, provider, task, terminal, cwd, parent, outlive):
     from herdr_history import HistoryError, result, rpc
 
     _, home = named_profile(name, provider)
     if outlive and not parent:
         raise ValueError("an outliving child requires a parent")
+    routed_template(provider)
+    launch_profile(provider, Path(cwd), {PINNED_HOME: home})
     params = dict(argv=[provider, task], cwd=cwd, name=terminal, caller=parent,
                   parent=parent if outlive else None, no_parent=not outlive,
                   outlive_parent=outlive, wait=False,

@@ -59,6 +59,9 @@ class IsolatedHistoryTest(unittest.TestCase):
         binary = self.root / ".local/bin"
         binary.mkdir(parents=True)
         (binary / "hc").symlink_to(Path(HC).resolve())
+        # Stands in for the installed account launcher: drop the provider word, run the rest.
+        (binary / "herdr-account").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+        (binary / "herdr-account").chmod(0o755)
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("HC_")}
         self.env.update({
             "HOME": str(self.root), "HC_SOCKET": str(self.root / "core.sock"), "HC_SESSION": "history-test",
@@ -137,7 +140,8 @@ class IsolatedHistoryTest(unittest.TestCase):
                 self.assertEqual(restored, replay)
                 active = self.core("terminal.get", terminal=restored)
                 settings = ["--settings", herdr_accounts.CLAUDE_SETTINGS] if kind == "claude" else []
-                self.assertEqual(active["argv"], [str(wrapper), *settings, flag, session])
+                launcher = [str(self.root / ".local/bin/herdr-account"), kind] if kind == "claude" else []
+                self.assertEqual(active["argv"], [*launcher, str(wrapper), *settings, flag, session])
                 self.assertEqual(active["name"], f"work-{kind}")
                 self.assertEqual(active["parent"], parent if kind == "codex" else None)
                 self.assertEqual(active["labels"]["agent.parent"], parent)

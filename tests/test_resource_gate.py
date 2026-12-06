@@ -561,7 +561,38 @@ class GateProcessTest(unittest.TestCase):
         hc.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\ncase "$*" in *hold-start*) read -r x;; esac\n')
         hc.chmod(0o755)
         self.env["HOME"] = str(home)
+        self.env["DESK_ROOT"] = str(home / "desks")
         return ("launch-spawn", "--name", "child", "--cwd", str(home), "--", "claude")
+
+    def account_host(self, signed_in=True):
+        """A host with an hfs Claude profile, a routed template and a stand-in CLI that reports sign-in."""
+        home = Path(self.env["HOME"])
+        profiles = home / ".config/ai-accounts/profiles"
+        profiles.mkdir(parents=True)
+        profiles.chmod(0o700)
+        isolated = (home / "isolated-claude").resolve()
+        isolated.mkdir()
+        isolated.chmod(0o700)
+        (profiles / "hfs.json").write_text(json.dumps({"label": "hfs", "claude": str(isolated), "codex": None}))
+        (profiles / "hfs.json").chmod(0o600)
+        template = Path(self.env["XDG_CONFIG_HOME"]) / "herdr-core/templates/claude.md"
+        template.parent.mkdir(parents=True)
+        template.write_text(f"---\ncommand: {home}/.local/bin/herdr-account claude claude\n---\n")
+        cli = home / ".local/share/herdr-tools/bin/claude"
+        cli.parent.mkdir(parents=True)
+        status = json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai"})
+        cli.write_text(f"#!/bin/sh\nprintf '%s\\n' '{status}'\n")
+        cli.chmod(0o755)
+        for desk in ("tooling", "other"):
+            (home / "desks" / desk / "work").mkdir(parents=True)
+            (home / "desks" / desk / "DESK.md").write_text("# desk\n")
+        return isolated
+
+    def cut_over(self, cutover=True):
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "desk/accounts.json"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text(json.dumps({"desks": {"tooling": {
+            "accounts": ["hfs", "lovely"], "mode": "balance", "cutover": cutover}}}))
 
     def test_a_lease_records_the_commands_summary_not_its_text(self):
         lease = 'cat "$XDG_STATE_HOME/resource-gate/heavy-1.json"'
@@ -596,12 +627,7 @@ class GateProcessTest(unittest.TestCase):
     def test_account_launch_sends_only_profile_environment_to_core(self):
         launch = self.capacity_launch()
         home = Path(self.env["HOME"])
-        profile = home / ".config/ai-accounts/profiles/hfs.json"
-        profile.parent.mkdir(parents=True)
-        isolated = (home / "isolated-claude").resolve()
-        isolated.mkdir(mode=0o700)
-        profile.write_text(json.dumps({"label": "hfs", "claude": str(isolated), "codex": None}))
-        profile.chmod(0o600)
+        isolated = self.account_host()
         hc = home / ".local/bin/hc"
         request = home / "request.json"
         reply = json.dumps({"id": 1, "result": {"address": "t1", "first_message": {"sent": True}}})
@@ -620,6 +646,30 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(sent["params"]["env"],
                          {"CLAUDE_CONFIG_DIR": str(isolated), "HERDR_AGENT_HOME": str(isolated)})
         self.assertEqual(sent["params"]["argv"], ["claude", "Do work"])
+
+    def test_launch_spawn_refuses_personal_at_a_cut_over_desk(self):
+        launch = self.capacity_launch()
+        self.account_host(signed_in=False)
+        home = Path(self.env["HOME"])
+
+        def at(desk, *account):
+            argv = list(launch)
+            argv[argv.index("--cwd") + 1] = str(home / "desks" / desk / "work")
+            return self.gate(*argv[:-2], *account, *argv[-2:], "Do work")
+        for cutover, desk, allowed in ((True, "tooling", False), (True, "other", True), (False, "tooling", True)):
+            with self.subTest(cutover=cutover, desk=desk):
+                self.cut_over(cutover)
+                result = at(desk)
+                if allowed:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("run", result.stdout.splitlines())
+                else:
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertIn("runs claude only on hfs or lovely", result.stderr)
+        self.cut_over()
+        refused = at("tooling", "--account", "hfs")  # hfs is signed out
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+        self.assertIn("signed out", refused.stderr)
 
     def test_capacity_launch_refuses_concurrent_launch_then_releases_lock(self):
         launch = self.capacity_launch()

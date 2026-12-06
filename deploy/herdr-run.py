@@ -128,6 +128,15 @@ def main():
         sys.path.insert(0, str(app))
         import ai_accounts
         import herdr_accounts
+        if name == "account" and sys.argv[2:3] == ["--check"] and sys.argv[3:4] in (["claude"], ["codex"]) \
+                and len(sys.argv) == 5:
+            # herdr-spawn asks before starting a terminal: the same answer exec would give.
+            try:
+                herdr_accounts.check_launch(sys.argv[3], Path(sys.argv[4]), {
+                    k: v for k, v in os.environ.items() if k != herdr_accounts.PINNED_HOME})
+            except (ai_accounts.AccountError, ValueError, OSError) as exc:
+                raise SystemExit(f"Herdr: launch refused: {exc}")
+            raise SystemExit(0)
         if name == "codex":
             provider, command = "codex", [str(app / "deploy/codex-herdr"), *sys.argv[2:]]
         elif sys.argv[2:3] in (["claude"], ["codex"]) and sys.argv[3:]:
@@ -136,8 +145,8 @@ def main():
             raise ValueError("usage: herdr-account claude|codex COMMAND...")
         try:
             command, environment = herdr_accounts.bound_launch(provider, command, os.environ)
-        except (ai_accounts.AccountError, OSError) as exc:
-            raise SystemExit(f"Herdr: could not apply this workspace's ai-accounts profile. {exc}")
+        except (ai_accounts.AccountError, ValueError, OSError) as exc:
+            raise SystemExit(f"Herdr: launch refused: {exc}")
         if provider == "claude":
             command = herdr_accounts.unattended_claude(command)
         os.execvpe(command[0], command, environment)
