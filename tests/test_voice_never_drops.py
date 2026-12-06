@@ -132,8 +132,9 @@ class HealthSurfaceTests(unittest.TestCase):
         ), patch("sys.stdout", io.StringIO()), patch("sys.stderr", errors):
             self.assertEqual(herdr_host.main(), 5)
         self.assertIn("speech Python environment", errors.getvalue())
-        self.assertFalse(herdr_host.speech_findings(home, receiver=True)["ok"])
-        self.assertIsNone(herdr_host.speech_findings(home, receiver=False))
+        with patch.object(herdr_host.sys, "platform", "linux"):  # a Mac receiver is not checked
+            self.assertFalse(herdr_host.speech_findings(home, receiver=True)["ok"])
+            self.assertIsNone(herdr_host.speech_findings(home, receiver=False))
 
 
 class HerdrVoiceWaitsForSpeechTests(unittest.TestCase):

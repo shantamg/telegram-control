@@ -78,7 +78,9 @@ class DurableHerdrVoiceTests(HerdrVoiceWaitsForSpeechTests):
         def fake_convert(source, destination):
             Path(destination).write_bytes(b"RIFF-wav")
 
-        with patch.object(on_message.helper_paths, "SPEECH_RUNTIME_DIR", self.speech), patch.object(
+        with patch.object(
+            on_message.helper_paths, "SPEECH_RUNTIME_DIR", self.speech, create=True  # Linux-only name
+        ), patch.object(
             speech_runtime, "available_memory_mb", side_effect=lambda: self.free_mb
         ), patch.object(speech_runtime, "MEMORY_WAIT_SECONDS", 0.2), patch.object(
             speech_runtime, "POLL_SECONDS", 0.05
