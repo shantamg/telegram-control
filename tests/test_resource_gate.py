@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import importlib.util
 import io
 import json
@@ -23,9 +24,10 @@ CLEANUP_SPEC = importlib.util.spec_from_file_location("redact_gate_memory", CLEA
 cleanup = importlib.util.module_from_spec(CLEANUP_SPEC)
 CLEANUP_SPEC.loader.exec_module(cleanup)
 
-RELAXED = {"cpu_pressure_pct": 101, "spawn_pressure_pct": 101, "spawn_pressure_spike_pct": 101, "load_per_cpu": 10_000,
+RELAXED = {"cpu_pressure_pct": 100, "spawn_pressure_pct": 100, "spawn_pressure_spike_pct": 100, "load_per_cpu": 10_000,
            "min_mem_available_pct": 0, "max_disk_used_pct": 101}
-OVERLOADED = {**RELAXED, "cpu_pressure_pct": -1, "spawn_pressure_pct": -1, "load_per_cpu": -1}
+# A pressure limit must lie in (0, 100], and a live host's PSI can read 0.00, so the reliable overload is memory.
+OVERLOADED = {**RELAXED, "min_mem_available_pct": 101}
 # A waiter looks again every 0.2 s here, not every 5 s, and loses its place after 3 s without looking.
 FAST_WAITS = {"wait_poll_s": 0.2, "stale_wait_s": 3}
 
@@ -522,15 +524,27 @@ class PressureSettingsTest(unittest.TestCase):
                     self.assertEqual(cfg[key], gate.DEFAULTS[key])
                     self.assertIn(f"gate: {key} {value!r}", err.getvalue())
 
-    def test_numbers_are_kept_quietly(self):
+    def test_a_percentage_out_of_range_falls_back_to_the_default_with_a_warning(self):
+        for key in ("cpu_pressure_pct", "spawn_pressure_pct", "spawn_pressure_spike_pct"):
+            for value in (0, -1, 100.5, 500):
+                with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as root:
+                    (Path(root) / "config.json").write_text(json.dumps({key: value}))
+                    with unittest.mock.patch.object(gate, "CONFIG", Path(root)), \
+                            unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                        cfg = gate.settings()
+                    self.assertEqual(cfg[key], gate.DEFAULTS[key])
+                    self.assertIn(f"gate: {key} {value!r}", err.getvalue())
+                    self.assertIn("above 0 and at most 100", err.getvalue())
+
+    def test_numbers_in_range_are_kept_quietly(self):
         with tempfile.TemporaryDirectory() as root:
-            (Path(root) / "config.json").write_text(json.dumps({"cpu_pressure_pct": -1, "spawn_pressure_pct": 101,
+            (Path(root) / "config.json").write_text(json.dumps({"cpu_pressure_pct": 0.5, "spawn_pressure_pct": 100,
                                                                 "spawn_pressure_spike_pct": 90.5}))
             with unittest.mock.patch.object(gate, "CONFIG", Path(root)), \
                     unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
                 cfg = gate.settings()
         self.assertEqual((cfg["cpu_pressure_pct"], cfg["spawn_pressure_pct"], cfg["spawn_pressure_spike_pct"]),
-                         (-1, 101, 90.5))
+                         (0.5, 100, 90.5))
         self.assertEqual(err.getvalue(), "")
 
 
@@ -713,12 +727,56 @@ class GateProcessTest(unittest.TestCase):
                                       self.env["HOME"], "claude", "x").returncode, 0)
         spawns = [e for e in self.metrics() if e["ev"] == "spawn"]
         self.assertEqual([(e["outcome"], e["attempt"]) for e in spawns],
-                         [("refused_cpu", 1), ("refused_cpu", 2), ("started", 3), ("started", 1),
+                         [("refused_memory", 1), ("refused_memory", 2), ("started", 3), ("started", 1),
                           ("started", 1), ("off", 2), ("error", 3)])
         self.assertGreater(spawns[2]["since_first_s"], 0)
         self.assertEqual(spawns[3]["since_first_s"], 0)
         for event in spawns:
-            self.assertTrue({"psi_some_avg10", "psi_some_avg60", "live_sessions", "live_by_role"} <= set(event))
+            self.assertTrue({"psi_some_avg10", "psi_some_avg60", "live_sessions"} <= set(event))
+
+    def slow_hc(self, seconds: int):
+        """A fake hc whose `ls` and `get` take this long; every call is appended to hc.calls."""
+        launch = self.capacity_launch()
+        calls = Path(self.env["HOME"]) / "hc.calls"
+        (Path(self.env["HOME"]) / ".local/bin/hc").write_text(
+            f'#!/bin/sh\necho "$*" >> "{calls}"\n'
+            f'case "$1" in ls|get) exec sleep {seconds};; run) printf "%s\\n" "$@";; esac\n')
+        return launch, calls
+
+    def test_a_held_attempt_lock_never_holds_up_a_spawn_check(self):
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate/spawn-attempts"
+        state.mkdir(parents=True)
+        with (state / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            began = time.monotonic()
+            checked = subprocess.run([sys.executable, str(GATE), "check", "spawn", "--attempt-of", "w5"],
+                                     env=self.env, capture_output=True, text=True, timeout=20)
+            self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        [event] = [e for e in self.metrics() if e["ev"] == "spawn"]
+        self.assertEqual((event["outcome"], event["attempt"], event["since_first_s"]), ("started", None, None))
+
+    def test_spawn_metrics_ask_hc_once_briefly_and_after_the_start_lock(self):
+        launch, calls = self.slow_hc(30)
+        began = time.monotonic()
+        first = subprocess.Popen([sys.executable, str(GATE), *launch, "Do work"], env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.time() + 10
+            while not (calls.exists() and any(line.startswith(("ls", "get")) for line in calls.read_text().splitlines())):
+                self.assertLess(time.time(), deadline, "the first launch never logged its spawn")
+                time.sleep(0.05)
+            second = self.gate(*launch, "Other work")  # the first is now writing its metrics
+            self.assertEqual(second.returncode, 0, second.stderr)
+            first.communicate(timeout=20)
+        finally:
+            first.kill()
+        self.assertEqual(first.returncode, 0)
+        self.assertLess(time.monotonic() - began, 15)  # each hc call gives up after 2 s, not 30
+        metric_calls = [line for line in calls.read_text().splitlines() if not line.startswith("run")]
+        self.assertEqual(sorted(metric_calls), sorted(["ls --json", "get t9z --json"] * 2))
+        self.assertEqual([(e["outcome"], e["live_sessions"]) for e in self.metrics() if e["ev"] == "spawn"],
+                         [("started", None)] * 2)
 
     def test_a_metrics_failure_never_changes_a_spawn_exit_code(self):
         launch = self.capacity_launch()

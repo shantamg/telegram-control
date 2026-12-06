@@ -24,7 +24,6 @@ import hashlib
 import hmac
 import io
 import json
-import math
 import os
 import re
 import selectors
@@ -116,9 +115,9 @@ def settings() -> dict:
               f"{DEFAULTS['stale_wait_s']}.", file=sys.stderr)
         cfg["wait_poll_s"], cfg["stale_wait_s"] = DEFAULTS["wait_poll_s"], DEFAULTS["stale_wait_s"]
     for key in ("cpu_pressure_pct", "spawn_pressure_pct", "spawn_pressure_spike_pct"):
-        if not (isinstance(cfg[key], (int, float)) and not isinstance(cfg[key], bool) and math.isfinite(cfg[key])):
-            print(f"gate: {key} {cfg[key]!r} in {CONFIG / 'config.json'} must be a number; using {DEFAULTS[key]}.",
-                  file=sys.stderr)
+        if not (isinstance(cfg[key], (int, float)) and not isinstance(cfg[key], bool) and 0 < cfg[key] <= 100):
+            print(f"gate: {key} {cfg[key]!r} in {CONFIG / 'config.json'} must be a number above 0 and at most 100; "
+                  f"using {DEFAULTS[key]}.", file=sys.stderr)
             cfg[key] = DEFAULTS[key]
     if cfg["spawn_pressure_window"] not in ("avg10", "avg60"):
         print(f"gate: spawn_pressure_window {cfg['spawn_pressure_window']!r} in {CONFIG / 'config.json'} must be "
@@ -1018,11 +1017,10 @@ def check_spawn(args: argparse.Namespace) -> int:
     cfg = settings()
     snap = snapshot()
     reasons = overloads(snap, cfg, "spawn")
-    log_spawn(spawn_refusal_outcome(reasons) if reasons else "started", attempt, snap)
     if reasons:
-        print(refusal("spawn", reasons, "", cfg))
-        return REFUSED
-    return 0
+        print(refusal("spawn", reasons, "", cfg), flush=True)
+    log_spawn(spawn_refusal_outcome(reasons) if reasons else "started", attempt, snap)
+    return REFUSED if reasons else 0
 
 
 def launch_spawn(args: argparse.Namespace) -> int:
@@ -1038,36 +1036,38 @@ def launch_spawn(args: argparse.Namespace) -> int:
     argv = [hc_command(), "run", "--bg", "--json", "--name", args.name, "--cwd", args.cwd,
             "--label", f"spawned-by={os.environ.get('HC_TERMINAL_ID') or 'cli'}",
             "--outlive-parent" if args.outlive_parent else "--no-parent", args.agent, args.task]
+    code, outcome, snap = start_under_lock(argv)
+    log_spawn(outcome, attempt, snap)  # after the start lock is released: the metrics never hold up another start
+    return code
+
+
+def start_under_lock(argv: list[str]) -> tuple[int, str, dict | None]:
+    """(exit code, spawn outcome, host snapshot) of one launch, holding the start lock only while it runs."""
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / "spawn.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            log_spawn("start_lock", attempt)
             print(f"gate: another terminal is starting on {HOST}; retry after it starts.", file=sys.stderr)
-            return REFUSED
+            return REFUSED, "start_lock", None
         if OFF.exists():
-            log_spawn("off", attempt)
             print(f"gate: resource admission is off on {HOST}; restore it before starting a worker.",
                   file=sys.stderr)
-            return REFUSED
+            return REFUSED, "off", None
         cfg = settings()
         snap = snapshot()
         reasons = overloads(snap, cfg, "spawn")
         if reasons:
-            log_spawn(spawn_refusal_outcome(reasons), attempt, snap)
             print(refusal("spawn", reasons, "", cfg), file=sys.stderr)
-            return REFUSED
+            return REFUSED, spawn_refusal_outcome(reasons), snap
         try:
             code = subprocess.run(argv, timeout=150).returncode
         except subprocess.TimeoutExpired:
-            log_spawn("launch_timeout", attempt, snap)
             print(f"gate: launch timed out on {HOST}; check Herdr for the terminal before retrying.",
                   file=sys.stderr)
-            return 124
+            return 124, "launch_timeout", snap
         code = 128 - code if code < 0 else code
-        log_spawn("started" if code == 0 else "error", attempt, snap)
-        return code
+        return code, "started" if code == 0 else "error", snap
 
 
 def job(args: argparse.Namespace) -> int:
@@ -1954,7 +1954,7 @@ def reason_codes(reasons: list[str]) -> list[str]:
 
 def hc_json(*args: str) -> dict | None:
     try:
-        done = subprocess.run([hc_command(), *args, "--json"], capture_output=True, text=True, timeout=5,
+        done = subprocess.run([hc_command(), *args, "--json"], capture_output=True, text=True, timeout=2,
                               stdin=subprocess.DEVNULL)
         found = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1980,9 +1980,9 @@ def terminal_context() -> dict:
     return _CONTEXT
 
 
-def agent_sessions(label: str | None = None) -> list[dict] | None:
-    """This host's live agent terminals, optionally only those with a label K=V; None when hc cannot say."""
-    found = hc_json("ls", *(["--label", label] if label else []))
+def agent_sessions() -> list[dict] | None:
+    """This host's live agent terminals, from one `hc ls`; None when hc cannot say within 2 s."""
+    found = hc_json("ls")
     terminals = found.get("terminals") if found else None
     if not isinstance(terminals, list):
         return None
@@ -2096,8 +2096,9 @@ class ScopeWatch:
 ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 
 
-def spawn_attempt(attempt_of: str | None) -> tuple[int, float]:
-    """(attempt number, seconds since the first attempt) of a spawn retried under the same --attempt-of ID."""
+def spawn_attempt(attempt_of: str | None) -> tuple[int | None, float | None]:
+    """(attempt number, seconds since the first attempt) of a spawn retried under the same --attempt-of ID;
+    (None, None) while another gate holds the counter's lock, which a spawn never waits for."""
     if not attempt_of:
         return 1, 0.0
     folder = STATE / "spawn-attempts"
@@ -2111,7 +2112,12 @@ def spawn_attempt(attempt_of: str | None) -> tuple[int, float]:
             pass
     path = folder / f"{hashlib.sha256(attempt_of.encode()).hexdigest()[:16]}.json"
     with (folder / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("gate: the spawn attempt counter is busy; logging this attempt without its number.",
+                  file=sys.stderr)
+            return None, None
         try:
             seen = json.loads(path.read_text())
             first, attempt = float(seen["first"]), int(seen["attempts"]) + 1
@@ -2123,18 +2129,13 @@ def spawn_attempt(attempt_of: str | None) -> tuple[int, float]:
 
 @quiet
 def log_spawn(outcome: str, attempt_of: str | None, snap: dict | None = None) -> None:
+    """One spawn event. Called with no gate lock held; its one `hc ls` (2 s at most) never delays another start."""
     attempt, since = spawn_attempt(attempt_of)
     live = agent_sessions()
-    by_role = {}
-    for role in METRIC_ROLES:
-        found = agent_sessions(f"role={role}")
-        by_role[role] = len(found) if found is not None else None
-    if live is not None and None not in by_role.values():
-        by_role["other"] = len(live) - sum(by_role.values())
     snap = snap or snapshot()
     log_event("spawn", outcome=outcome, attempt=attempt, since_first_s=since,
               psi_some_avg10=snap["cpu_pressure_pct"], psi_some_avg60=snap["cpu_pressure_avg60_pct"],
-              live_sessions=len(live) if live is not None else None, live_by_role=by_role)
+              live_sessions=len(live) if live is not None else None)
 
 
 def spawn_refusal_outcome(reasons: list[str]) -> str:

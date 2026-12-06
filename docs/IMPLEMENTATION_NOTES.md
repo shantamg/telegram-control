@@ -3930,12 +3930,22 @@ and `item` `[a-z0-9]+`.
   `started` (for `check`: the check passed), `refused_cpu`, `refused_memory`,
   `refused_disk`, `start_lock`, `off`, `launch_timeout` or `error` (a rejected
   argument or a failed launch). The event also records `attempt`,
-  `since_first_s`, PSI avg10 and avg60, `live_sessions` and `live_by_role`.
+  `since_first_s`, PSI avg10 and avg60 and `live_sessions`.
   A caller that passes the same `--attempt-of ID` on each retry gets attempts
   counted from the first try. The count is kept per ID in
   `state/resource-gate/spawn-attempts/`, and IDs unused for 7 days are
   dropped. `check spawn --on M` does not forward `--attempt-of`, because an
   older gate on M would reject it.
+  The metrics never delay or block a spawn. The counter's lock is taken
+  without waiting: while another gate holds it, the event is written once with
+  `attempt` and `since_first_s` null and a one-line warning. `launch-spawn`
+  writes its event after it releases the start lock, so a slow `hc` cannot
+  refuse a parallel start, and `check spawn` prints its answer before it logs.
+  The event asks `hc` once (`hc ls --json`), plus the caller's own
+  `hc get` for `term`, `desk`, `role` and `item` that every event carries, and
+  each call gives up after 2 s. `hc ls` does not return labels, so the
+  per-role count `live_by_role` (one `hc ls --label` per role) was dropped;
+  nothing read it.
 - `sample` comes from `gate sample`, which `gate-sample.timer` runs every 60 s
   in `gate-background.slice`. It records CPU busy and steal since the previous
   sample (kept in `sample-cpu.last`; it is not a `.json` file, because
@@ -3968,8 +3978,9 @@ A new agent session is now refused at PSI `some avg60` of 60% or more
 `~/.config/resource-gate/config.json`. The undo note that `gate install`
 writes says the same. A window other than `avg10` or `avg60` is refused with
 a warning and `avg60` is used. `cpu_pressure_pct`, `spawn_pressure_pct` and
-`spawn_pressure_spike_pct` that are not finite numbers fall back to their
-defaults with a warning.
+`spawn_pressure_spike_pct` that are not numbers above 0 and at most 100 fall
+back to their defaults with a warning. The memory and disk limits are not
+range-checked: `min_mem_available_pct` 0 turns that check off.
 
 A session is also refused at `some avg10` of 85% or more
 (`spawn_pressure_spike_pct`), so a sharp rise is refused within seconds
