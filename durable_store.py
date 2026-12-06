@@ -88,6 +88,10 @@ class StoreError(RuntimeError):
     """Base error for durable-store failures."""
 
 
+
+class ForumRegistrationConflict(StoreError):
+    """A registered folder can no longer be bound the way its prompt offered."""
+
 class IncompatibleSchemaError(StoreError):
     """Raised when a database was created by a newer controller."""
 
@@ -4533,6 +4537,7 @@ class DurableStore:
                 raise StoreError(
                     "Project group binding changed during teardown."
                 )
+            self._unpin_forum_registrations(int(chat_id), timestamp)
             for topic in plan.topics:
                 if topic.message_thread_id is None:
                     raise StoreError(
@@ -5175,14 +5180,26 @@ class DurableStore:
         git_repository_root: Optional[str] = None,
         provider: str = "codex",
         provider_config: Optional[dict[str, Any]] = None,
+        registration: Optional[dict[str, Any]] = None,
         now: Optional[float] = None,
     ) -> tuple[ForumWorkspace, bool]:
-        """Atomically authorize one private forum and bind its workspace."""
+        """Atomically authorize one private forum and bind its workspace.
+
+        With registration (the snapshot its prompt offered), the registration
+        is pinned to this chat in the same transaction, or nothing is bound.
+        """
         if int(chat_id) >= 0:
             raise StoreError("A forum workspace requires a supergroup chat.")
         timestamp = time.time() if now is None else float(now)
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            if registration is not None:
+                self._claim_forum_registration(
+                    chat_id=int(chat_id),
+                    registration=registration,
+                    project_path=project_path,
+                    now=timestamp,
+                )
             binding = self.ensure_surface_binding(
                 chat_id=int(chat_id),
                 surface_type="control",
@@ -13761,6 +13778,280 @@ class DurableStore:
                 json.dumps(seed, separators=(",", ":"), sort_keys=True),
                 timestamp,
                 self.INSTALL_WORKSPACE_KEY,
+            ),
+        )
+        return True
+
+    FORUM_REGISTRATION_PREFIX = "forum_registration:"
+
+    # Bidi embeddings, overrides, isolates and marks: a name carrying one can
+    # read as a different title than it is.
+    _BIDI_CONTROLS = frozenset(
+        "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+        "\u2066\u2067\u2068\u2069"
+    )
+
+    @staticmethod
+    def _registration_name(display_name: str) -> str:
+        return " ".join(str(display_name).strip().split())
+
+    @classmethod
+    def _registration_name_is_printable(cls, display_name: str) -> bool:
+        return not any(
+            ord(character) < 32
+            or 127 <= ord(character) < 160
+            or character in cls._BIDI_CONTROLS
+            for character in str(display_name)
+        )
+
+    def register_forum_project(
+        self,
+        *,
+        display_name: str,
+        project_path: str,
+        working_directory: Optional[str] = None,
+        git_repository_root: Optional[str] = None,
+        provider: Optional[str] = None,
+        chat_id: Optional[int] = None,
+        replace: bool = False,
+        now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Record the private forum a known project expects, before it is bound.
+
+        The group's chat ID usually does not exist yet, so a registration is
+        matched first by a recorded chat ID and otherwise by the group's exact
+        title. Binding still needs the owner's tap; a registration only fills
+        in the folder he would otherwise type. Kept in controller_state, which
+        older code ignores, so no schema change is needed.
+
+        Repeating a registration unchanged is a no-op that keeps its pin.
+        Changing an unbound one needs replace=True. A bound one (its pinned
+        chat holds an active workspace on its folder) cannot be changed until
+        that group is removed, which releases the pin.
+        """
+        name = self._registration_name(display_name)
+        workspace = str(project_path)
+        workdir = str(working_directory or project_path)
+        git_root = str(git_repository_root) if git_repository_root is not None else None
+        if (
+            not name
+            or len(name) > 128
+            or not Path(workspace).is_absolute()
+            or not Path(workdir).is_absolute()
+            or (git_root is not None and not Path(git_root).is_absolute())
+            or provider not in (None, "codex", "claude")
+            or not self._registration_name_is_printable(display_name)
+            or (chat_id is not None and int(chat_id) >= 0)
+        ):
+            raise StoreError("Forum project registration is invalid.")
+        registration = {
+            "display_name": name,
+            "project_path": workspace,
+            "working_directory": workdir,
+            "git_repository_root": git_root,
+            "provider": provider,
+            "chat_id": int(chat_id) if chat_id is not None else None,
+        }
+        key = self.FORUM_REGISTRATION_PREFIX + name.casefold()
+        timestamp = time.time() if now is None else float(now)
+        owns_transaction = not self.connection.in_transaction
+        if owns_transaction:
+            self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.connection.execute(
+                "SELECT value FROM controller_state WHERE key = ?", (key,)
+            ).fetchone()
+            if row is not None:
+                current = json.loads(str(row["value"]))
+                pinned_chat = current.get("chat_id")
+                unchanged = {k: v for k, v in current.items() if k != "chat_id"} == {
+                    k: v for k, v in registration.items() if k != "chat_id"
+                } and (chat_id is None or chat_id == pinned_chat)
+                if unchanged:
+                    registration["chat_id"] = pinned_chat
+                elif self._registration_is_bound(current):
+                    raise StoreError(
+                        f"{name} is already registered and bound to chat {pinned_chat}. "
+                        "Remove that group first."
+                    )
+                elif not replace:
+                    raise StoreError(
+                        f"{name} is already registered for {current.get('project_path')}. "
+                        "Pass --replace to change it."
+                    )
+            self.connection.execute(
+                """
+                INSERT INTO controller_state(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(registration, separators=(",", ":"), sort_keys=True), timestamp),
+            )
+            if owns_transaction:
+                self.connection.execute("COMMIT")
+        except BaseException:
+            if owns_transaction:
+                self.connection.execute("ROLLBACK")
+            raise
+        return registration
+
+    def _registration_is_bound(self, registration: dict[str, Any]) -> bool:
+        """A pinned registration whose chat holds an active workspace on its folder."""
+        if registration.get("chat_id") is None:
+            return False
+        return self.connection.execute(
+            """
+            SELECT 1 FROM forum_workspaces
+            WHERE chat_id = ? AND project_path = ? AND state = 'active'
+            """,
+            (int(registration["chat_id"]), str(registration.get("project_path", ""))),
+        ).fetchone() is not None
+
+    def forum_registrations(self) -> list[dict[str, Any]]:
+        """Every registered project, unreadable rows skipped."""
+        registrations = []
+        for row in self.connection.execute(
+            "SELECT value FROM controller_state WHERE key LIKE ? ORDER BY key",
+            (self.FORUM_REGISTRATION_PREFIX + "%",),
+        ):
+            try:
+                value = json.loads(str(row["value"]))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(value, dict) and value.get("display_name") and value.get("project_path"):
+                registrations.append(value)
+        return registrations
+
+    def registered_project_for_forum(
+        self,
+        *,
+        chat_id: int,
+        display_name: str,
+    ) -> Optional[dict[str, Any]]:
+        """The one registration this forum may claim, or None when unknown or ambiguous.
+
+        A registration pinned to this chat ID wins. Otherwise only an unpinned
+        registration whose name is exactly the group's title (case and spacing
+        aside) matches, and only when its folder is not already some other
+        active forum's workspace.
+        """
+        registrations = self.forum_registrations()
+        pinned = [r for r in registrations if r.get("chat_id") is not None and int(r["chat_id"]) == int(chat_id)]
+        if len(pinned) == 1:
+            return pinned[0]
+        if pinned:
+            return None
+        title = self._registration_name(display_name).casefold()
+        named = [
+            r for r in registrations
+            if r.get("chat_id") is None and self._registration_name(r["display_name"]).casefold() == title
+        ]
+        if len(named) != 1:
+            return None
+        taken = self.connection.execute(
+            """
+            SELECT 1 FROM forum_workspaces
+            WHERE project_path = ? AND state = 'active' AND chat_id != ?
+            """,
+            (str(named[0]["project_path"]), int(chat_id)),
+        ).fetchone()
+        return None if taken is not None else named[0]
+
+    def _claim_forum_registration(
+        self,
+        *,
+        chat_id: int,
+        registration: dict[str, Any],
+        project_path: str,
+        now: float,
+    ) -> None:
+        """Pin the registration a prompt offered, or refuse when it moved on."""
+        name = self._registration_name(str(registration.get("display_name", "")))
+        row = self.connection.execute(
+            "SELECT value FROM controller_state WHERE key = ?",
+            (self.FORUM_REGISTRATION_PREFIX + name.casefold(),),
+        ).fetchone()
+        try:
+            current = json.loads(str(row["value"])) if row is not None else None
+        except (TypeError, ValueError):
+            current = None
+        if not isinstance(current, dict):
+            raise ForumRegistrationConflict(f"The registration for {name} changed since it was offered.")
+        pinned = current.get("chat_id")
+        if pinned is not None and int(pinned) != int(chat_id):
+            raise ForumRegistrationConflict(f"{name}'s registered folder is already bound to another group.")
+        if (
+            {k: v for k, v in current.items() if k != "chat_id"}
+            != {k: v for k, v in registration.items() if k != "chat_id"}
+            or str(current.get("project_path")) != str(project_path)
+        ):
+            raise ForumRegistrationConflict(f"The registration for {name} changed since it was offered.")
+        if self.connection.execute(
+            """
+            SELECT 1 FROM forum_workspaces
+            WHERE project_path = ? AND state = 'active' AND chat_id != ?
+            """,
+            (str(project_path), int(chat_id)),
+        ).fetchone() is not None:
+            raise ForumRegistrationConflict(f"{name}'s registered folder is already bound to another group.")
+        if not self.mark_forum_registration_bound(
+            chat_id=int(chat_id), display_name=name, project_path=str(project_path), now=now,
+        ):
+            raise ForumRegistrationConflict(f"{name}'s registered folder could not be claimed for this group.")
+
+    def _unpin_forum_registrations(self, chat_id: int, now: float) -> None:
+        """Release every registration pinned to a group that is going away."""
+        for row in self.connection.execute(
+            "SELECT key, value FROM controller_state WHERE key LIKE ?",
+            (self.FORUM_REGISTRATION_PREFIX + "%",),
+        ).fetchall():
+            try:
+                registration = json.loads(str(row["value"]))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(registration, dict) or registration.get("chat_id") is None:
+                continue
+            if int(registration["chat_id"]) != int(chat_id):
+                continue
+            registration["chat_id"] = None
+            self.connection.execute(
+                "UPDATE controller_state SET value = ?, updated_at = ? WHERE key = ?",
+                (json.dumps(registration, separators=(",", ":"), sort_keys=True), now, row["key"]),
+            )
+
+    def mark_forum_registration_bound(
+        self,
+        *,
+        chat_id: int,
+        display_name: str,
+        project_path: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Pin a registration to the chat ID its confirmed bind used, once."""
+        key = self.FORUM_REGISTRATION_PREFIX + self._registration_name(display_name).casefold()
+        row = self.connection.execute(
+            "SELECT value FROM controller_state WHERE key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            registration = json.loads(str(row["value"]))
+        except (TypeError, ValueError):
+            return False
+        if (
+            not isinstance(registration, dict)
+            or str(registration.get("project_path", "")) != str(project_path)
+            or (registration.get("chat_id") is not None and int(registration["chat_id"]) != int(chat_id))
+        ):
+            return False
+        registration["chat_id"] = int(chat_id)
+        self.connection.execute(
+            "UPDATE controller_state SET value = ?, updated_at = ? WHERE key = ?",
+            (
+                json.dumps(registration, separators=(",", ":"), sort_keys=True),
+                time.time() if now is None else float(now),
+                key,
             ),
         )
         return True
