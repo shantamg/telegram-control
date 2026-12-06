@@ -5467,8 +5467,9 @@ def transcribe_voice_note(voice: dict) -> str:
 
     A download failure propagates for the inbox's transport retries. Every
     failure after the audio is in hand, from a missing speech runtime to a
-    crash in the transcriber, keeps the audio and raises VoiceWaiting: the
-    note is never dropped because this machine cannot transcribe it yet.
+    crash in the transcriber, keeps the audio and raises VoiceWaiting, named
+    by whatever the runtime probe finds missing: the note is never dropped
+    because this machine cannot transcribe it yet.
     """
     kept = kept_voice_path()
     with tempfile.TemporaryDirectory(
@@ -5485,26 +5486,19 @@ def transcribe_voice_note(voice: dict) -> str:
                 max_bytes=MAX_VOICE_BYTES,
             )
         try:
-            missing = (
-                speech_runtime.transcription_missing()
-                if helper_paths.IS_LINUX
-                else []
-            )
-            if missing:
-                raise VoiceWaiting(speech_runtime.plain_reason(missing))
             wav_path = temp_dir / "voice.wav"
             convert_to_wav(source_path, wav_path)
             transcript = transcribe_wav(wav_path)
         except Exception as exc:
             print(f"Voice note waits for transcription: {exc!r}", file=sys.stderr, flush=True)
-            waiting = (
-                exc
-                if isinstance(exc, VoiceWaiting)
-                else VoiceWaiting(speech_runtime.plain_reason([]))
+            missing = (
+                speech_runtime.transcription_missing()
+                if helper_paths.IS_LINUX
+                else []
             )
             if kept is not None and source_path != kept:
                 keep_voice(source_path, kept)
-            raise waiting from exc
+            raise VoiceWaiting(speech_runtime.plain_reason(missing)) from exc
     if kept is not None:
         kept.unlink(missing_ok=True)
     return transcript

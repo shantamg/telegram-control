@@ -3645,7 +3645,7 @@ def doctor_command(args: argparse.Namespace) -> None:
             "Interactive console takeover and detached workers need tmux."
         )
 
-    if helper_paths.IS_LINUX:
+    if sys.platform.startswith("linux"):
         for piece in speech_runtime.transcription_missing():
             problems.append(f"Voice notes cannot be transcribed: missing {piece}.")
         for piece in speech_runtime.synthesis_missing():

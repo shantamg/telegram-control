@@ -98,7 +98,7 @@ class HealthSurfaceTests(unittest.TestCase):
 
     def test_doctor_on_linux_names_the_missing_speech_runtime(self):
         errors = io.StringIO()
-        with patch.object(telegram_control.helper_paths, "IS_LINUX", True), patch.object(
+        with patch.object(telegram_control.sys, "platform", "linux"), patch.object(
             speech_runtime, "linux_speech_dir", return_value=self.speech
         ), patch.object(telegram_control.bridge, "load_config", side_effect=bridge.BridgeError("x")), patch.object(
             telegram_control.bridge, "read_token", side_effect=bridge.BridgeError("y")
@@ -197,7 +197,8 @@ class HerdrVoiceWaitsForSpeechTests(unittest.TestCase):
             speech_runtime, "transcription_missing",
             return_value=patches.get("missing", MISSING_MODEL),
         ), patch.object(
-            on_message, "convert_to_wav", side_effect=patches.get("convert")
+            on_message, "convert_to_wav",
+            side_effect=patches.get("convert", FileNotFoundError("venv/bin/python") if patches.get("missing", MISSING_MODEL) else None),
         ), patch.object(
             on_message, "transcribe_wav", return_value=patches.get("transcript", "")
         ):
