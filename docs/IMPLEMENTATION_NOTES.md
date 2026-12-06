@@ -4084,3 +4084,69 @@ an older worker, a corrupt download, a busy agent after a wait, the week's
 end, and `status` with only Piper missing). Each of those failed before its
 fix.
 
+
+**Review round on #69: every receipt progresses or fails clearly.**
+
+- *Backoff overflow.* `fail_job` computed `base_delay * 2 ** (attempts - 1)`,
+  which raises `OverflowError` at attempt 1025, about 3.5 days into a speech
+  wait. The work daemon crashed in `fail_job`, and the week's give-up never
+  ran. `durable_store._retry_delay` caps the exponent at 30 and is used by
+  every fail path. `test_a_week_of_real_retries_ends_in_one_clear_give_up`
+  drives all 2016 real attempts through `process_inbox_job`.
+- *No crash loop on at-once reclaim.* Reclaiming an orphaned lease at once is
+  for the first death only. `_release_orphaned_inbox_job` counts consecutive
+  deaths in `last_error` ("worker stopped while handling this job (N in a
+  row)"), backs off from the second death (5 s doubling, at most 300 s), and
+  marks the job dead after `ORPHANED_INBOX_MAX_DEATHS` (5). A voice note or a
+  Herdr receipt then gets "❌ Processing stopped: the worker handling this
+  message kept stopping." Any normal `fail_job` resets the count.
+  `process_inbox_job` also treats `ValueError`, `TypeError` and `KeyError`
+  from the handler path as a failed attempt instead of letting them crash the
+  daemon.
+- *Interrupted Herdr delivery.* A handler stopped between reserving
+  `herdr-turn:<job>` and recording `delivery_status` used to make every retry
+  return early, so the job succeeded with the transcript undelivered or the
+  receipt stuck at "Sending to Herdr". The turn state now carries the
+  transcript (`text`) and a `phase`: `reserved` until just before the pane is
+  typed into, then `delivering`. On a retry, `forward_input` and the voice
+  handler resume from the state:
+  - delivered (`delivery_status` or `reply_queued`): the receipt is finished
+    as delivered;
+  - `reserved`: nothing reached the pane, so the turn is released and
+    delivered now, without transcribing again;
+  - `delivering`: the outcome is unknowable, so the receipt fails with
+    "Delivery to Herdr is unconfirmed. Check the pane before sending again."
+    and nothing is typed twice;
+  - a state from older code (no `text`): the receipt is finished from
+    `delivery_status`, or fails as unconfirmed.
+- *A full disk during conversion.* ffmpeg failing to write the WAV used to
+  read as bad audio and count toward "also from a fresh download".
+  `convert_to_wav` now removes the partial WAV and raises `ENOSPC` when
+  ffmpeg says "No space left on device", or when less than 64 MB
+  (`WAV_MIN_FREE_BYTES`, above a 30-minute WAV) is free after it fails. The
+  note then waits as "out of disk space".
+- *The Control and agent receipt.* A `VoiceFailed` on the Control or agent
+  path now finishes the "Control is transcribing…" receipt
+  (`DurableStore.finish_voice_receipt_failed`). A receipt still queued
+  carries the failure text instead; one already sent is edited, under
+  the operation a dead job's terminal failure would use; a receipt mid-send
+  is waited for up to 10 s. Only an absent receipt gets a separate reply.
+- *Kept audio.* A `VoiceFailed` ends the job, so the kept
+  `kept-voice/<job>.ogg` is removed then, including when an older worker
+  without the speech wait runs the handler. A job that goes dead after the
+  week's retries keeps its audio on purpose, for `telegram_control.py retry
+  inbox`. Nothing removes it after that; delete `kept-voice/` by hand when a
+  dead note is no longer wanted.
+- *Known gap: a handler can outlive its worker.* The handler is a child of the
+  `work` process, but not in a process group that dies with it. If the worker
+  is killed outside the supervisor (a `kill -9` of that one pid, not an OOM
+  kill of the unit or a `systemctl stop`), its handler keeps running. Orphan
+  reclaim may then start a second handler for the same job. The turn keys
+  above keep that from delivering twice, though the second handler may mark a
+  delivery the first is still making as unconfirmed. The transcription slot
+  keeps two transcribers from running at once. No fix was made.
+
+Verified with tests that failed before each fix (`tests/test_voice_durable.py`
+and `tests/test_voice_never_drops.py`). The verifier's end-to-end harness also
+ran against the branch: a real `work` daemon, the real handler and
+`linux_transcribe.py` with a stand-in `sherpa_onnx`, SIGKILLed at each point.
