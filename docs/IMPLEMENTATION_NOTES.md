@@ -3881,6 +3881,90 @@ still has a destination-host heavy slot, time and process limits, and the
 systemd memory cap where supported. The remote runner streams an end reason
 back to the invoking tool without ending the Herdr session.
 
+## Placement: `gate run` picks the machine (December 2026)
+
+Owner notes c593c6 and 95abb6 (Tooling ^pyz6) asked that the shared launcher,
+not the agent, choose where work runs, with the same rule on every machine.
+`gate run` of a heavy command without `--remote` now places the run itself,
+so an agent never picks a host and never retries with an offload flag.
+
+The rule, in order:
+
+1. **Here, when this host admits the run at once.** The local slot is taken
+   first, before anything else is checked. No other machine is asked, and the
+   worktree stays where it is. The event is `place` with `why: local_free`.
+2. **Eligibility.** The run may leave only when every part of it qualifies:
+   - the current directory is in a worktree of a tooling repo (`remote_repos`);
+   - it is a test run: `python3 -m unittest` or `-m pytest`, a `python3`
+     script in a `tests/` folder (such as `desk/tests/run.py`), `pytest`,
+     `node --test`, `npm test` or `npm run test*`, behind `cd`, `env`,
+     `timeout`, `nice`, variable assignments or `sh -c`, and piped through
+     `tail`, `head`, `grep`, `wc`, `sort`, `cut` or `tr` at most. A script
+     such as `python3 build.py`, `bash x.sh` or `make` may run anything, so it
+     stays here;
+   - it names no path outside the worktree: no absolute path except under
+     `/usr`, `/bin` and `/dev/null`, no `~` or `$HOME`, and no `..` that leaves
+     the tree. This keeps data where it lives;
+   - it writes no file (`>`, `>>`, `tee`). A run elsewhere would not bring the
+     file back;
+   - it uses no command substitution;
+   - a node run needs no packages: `node_modules` is not shipped, so a tracked
+     `package.json` with dependencies keeps `node` and `npm` runs here.
+
+   Credentials and network are out by construction: the destination's sandbox
+   has no network, no `HOME` and only a few files of `/etc`.
+3. **Destinations that qualify.** The candidates are `remote_order`, or every
+   connected machine. Each one's probe answer is reused for 30 s from
+   `~/.local/state/resource-gate/place-<machine>.rec` and asked again after
+   that. The probe now lists the tools the destination's sandbox has
+   (`tools`, from `PLACE_TOOLS` on `REMOTE_PATH`, plus `py:pytest` when its
+   `/usr` python3 imports pytest) and its CPU pressure avg60 (`psi_avg60`). A
+   destination qualifies when it has every tool the run needs and a free heavy
+   slot. A gate from before placement sends no `tools`, so it is `old_runner`
+   and takes only explicit `--remote` runs until it is updated.
+4. **Score.** The first by `remote_order` rank, then most free heavy slots
+   (a waiter counts as a used slot, so this is also the queue), then lowest CPU
+   pressure avg60, then most CPUs.
+5. **Dispatch with a slot.** The placed run asks the destination's gate for a
+   slot without `--wait`. If the destination is full by then, its gate
+   refuses before the command starts. The caller then prints none of the
+   destination's words, marks it full in its record and comes back here
+   (`why: remote_refused`).
+6. **Fallback: here, as before placement.** With `--wait` the run queues on
+   this host's gate; without it, the gate refuses with exit 75. The run is
+   never pushed to a machine that does not qualify.
+
+`--local` keeps one run here, and `"placement": "off"` in `config.json` turns
+placement off for the host. A destination's own `gate run` (the slot holder of
+a remote run) is never placed again. `gate run --remote auto|M` keeps its
+behavior, and its local fallback is not placed again.
+
+`gate where CMD` prints the decision for CMD now, the candidates' verdicts
+(`ok`, `no_slot`, `tool`, `old_runner`, `no_sandbox`, `unreachable`) and the
+fallback. It takes no slot, ships nothing and writes no metrics event. It
+does probe, so it refreshes the 30 s records.
+
+The metrics log gets one more event. `place` carries `run_id`, `decision`
+(`local` or `remote`), `why` (`local_free`, `local_busy`, `no_machine`,
+`remote_refused`, or the eligibility code: `not_a_test_run`, `path_outside`,
+`writes_file`, `shell`, `node_modules`, `not_a_tooling_repo`, `too_large`),
+`local` (this host's refusal reason codes), `target`, `candidates`,
+`probe_ms` and `fallback` (`queue`, `refuse` or `none`). A placed run's
+`remote` event has `pick: placed`. `gate metrics` adds a placement line,
+and submit-to-start and submit-to-end times for each group of runs:
+`unplaced` (no `place` event: before this change, or with placement off),
+`placed_local`, `placed_remote` and `explicit_remote`. The same log shows the
+times before and after the change. A remote run's start is its probe, upload,
+start and remote wait; a local run's start is its `admit` wait.
+
+When placement went in, 521 of the 1,208 `gate run` calls in hq-bot's
+transcripts over the last 24 h did not pass `--remote`. Replaying them through
+the rule gave these counts:
+185 qualify, 118 name a path outside the tree, 75 are not test runs, 64 ran
+outside a tooling worktree, 60 write a file, 10 are narrow and 9 use command
+substitution. 28 of the 118 are a leading `cd` to an absolute path inside the
+same tree, which a later change could turn into the run's directory.
+
 ## Gate metrics log and the avg60 spawn rule (December 2026)
 
 Each host's gate appends events to
