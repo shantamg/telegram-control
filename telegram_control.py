@@ -2834,6 +2834,36 @@ def install_skills_command(_: argparse.Namespace) -> None:
         print(f"- {name}")
 
 
+def register_group_command(args: argparse.Namespace) -> None:
+    """Record the private forum a project expects, or list what is registered."""
+    if args.list:
+        with DurableStore(args.db) as store:
+            registrations = store.forum_registrations()
+        print(json.dumps(registrations, ensure_ascii=False, indent=2))
+        return
+    if not args.name or not args.folder:
+        raise StoreError("Name the group (--name) and its folder (--folder), or pass --list.")
+    folder = str(Path(args.folder).expanduser())
+    if not Path(folder).is_absolute():
+        raise StoreError("The folder must be an absolute path or start with ~/.")
+    if not discovery.within_roots(folder, discovery.load_discovery_roots()):
+        raise StoreError("The folder is outside the discovery roots Telegram Control may bind.")
+    workspace, working_directory, git_repository_root = discovery.validate_agent_workspace(
+        folder, folder, discovery.exact_git_root(folder),
+    )
+    with DurableStore(args.db) as store:
+        registration = store.register_forum_project(
+            display_name=args.name,
+            project_path=workspace,
+            working_directory=working_directory,
+            git_repository_root=git_repository_root,
+            provider=args.provider,
+            chat_id=args.chat_id,
+            replace=bool(getattr(args, "replace", False)),
+        )
+    print(json.dumps(registration, ensure_ascii=False))
+
+
 def request_restart_command(args: argparse.Namespace) -> None:
     """Queue a restart for the supervisor to apply once the queues are quiet."""
     with open_store(args.db) as store:
@@ -3770,6 +3800,23 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     restart_parser.set_defaults(function=restart_command)
+
+    register_group_parser = subparsers.add_parser(
+        "register-group",
+        help="Record the folder a private forum binds to, so /bind proposes it for one tap.",
+    )
+    register_group_parser.add_argument("--name", help="The group's exact Telegram title.")
+    register_group_parser.add_argument("--folder", help="Its folder on this receiver.")
+    register_group_parser.add_argument("--provider", choices=("codex", "claude"))
+    register_group_parser.add_argument(
+        "--chat-id", type=int, help="The group's chat ID, when known; it then matches by ID, not title.",
+    )
+    register_group_parser.add_argument(
+        "--replace", action="store_true",
+        help="Change an existing unbound registration. A bound one needs its group removed first.",
+    )
+    register_group_parser.add_argument("--list", action="store_true", help="Print every registration.")
+    register_group_parser.set_defaults(function=register_group_command)
 
     request_restart_parser = subparsers.add_parser(
         "request-restart",

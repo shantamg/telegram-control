@@ -33,6 +33,7 @@ import voice_responses
 import voice_settings
 import workspace_catalog
 from durable_store import (
+    ForumRegistrationConflict,
     CallbackActionError,
     HerdrReceiptStage,
     DurableStore,
@@ -1281,6 +1282,8 @@ def send_forum_binding_prompt(
             }
             if setup.get("group_icon_path") is not None:
                 payload["group_icon_path"] = str(setup["group_icon_path"])
+            if setup.get("registration"):
+                payload["registration"] = dict(setup["registration"])
             action = store.create_callback_action(
                 operation_id=(
                     f"inbox:{job_id}:direct-bind-forum:{provider}"
@@ -1360,6 +1363,8 @@ def send_forum_binding_prompt(
         + (
             "This checkout was seeded by the Telegram Control installer.\n\n"
             if setup.get("install_seed")
+            else "This folder was registered for this group with register-group.\n\n"
+            if setup.get("registration")
             else ""
         )
         + (
@@ -1415,17 +1420,123 @@ def install_seeded_forum_setup(
     }
 
 
+def bot_was_added(message: dict) -> bool:
+    """A service message saying this bot just joined the chat."""
+    bot_username = os.environ.get("TELEGRAM_BOT_USERNAME", "").casefold()
+    members = message.get("new_chat_members")
+    return bool(bot_username) and isinstance(members, list) and any(
+        isinstance(member, dict)
+        and member.get("is_bot") is True
+        and str(member.get("username", "")).casefold() == bot_username
+        for member in members
+    )
+
+
+def registered_forum_setup(
+    *,
+    chat_id: int,
+    display_name: str,
+) -> Optional[dict]:
+    """The folder registered for this group with `register-group`, still valid, or None."""
+    database_path = os.environ.get("TELEGRAM_CONTROL_DB")
+    if not database_path:
+        return None
+    with DurableStore(Path(database_path)) as store:
+        registration = store.registered_project_for_forum(
+            chat_id=chat_id,
+            display_name=display_name,
+        )
+    if registration is None:
+        return None
+    try:
+        if not discovery.within_roots(
+            str(registration["project_path"]), discovery.load_discovery_roots()
+        ):
+            return None
+        workspace_root, working_directory, git_repository_root = (
+            discovery.validate_agent_workspace(
+                str(registration["project_path"]),
+                str(registration["working_directory"]),
+                registration.get("git_repository_root"),
+            )
+        )
+    except (KeyError, StoreError):
+        return None
+    return {
+        "project_path": workspace_root,
+        "working_directory": working_directory,
+        "git_repository_root": git_repository_root,
+        "requested_provider": registration.get("provider"),
+        # The snapshot the owner is shown; confirming binds only if it still holds.
+        "registration": registration,
+    }
+
+
+def refuse_registered_bind(
+    reason: str,
+    *,
+    chat_id: int,
+    callback_query_id: Optional[str],
+    already_authorized: bool,
+) -> None:
+    """Say plainly why a registered folder was not bound, then offer what holds now."""
+    if callback_query_id:
+        deliver_api_call(
+            "answerCallbackQuery",
+            {"callback_query_id": callback_query_id, "text": "Not bound."},
+            "callback-answer",
+        )
+    deliver_api_call(
+        "editMessageReplyMarkup",
+        {
+            "chat_id": chat_id,
+            "message_id": int(os.environ["TELEGRAM_MESSAGE_ID"]),
+            "reply_markup": {"inline_keyboard": []},
+        },
+        "forum-setup-clear",
+    )
+    send_message(f"❌ Nothing was bound. {reason}")
+    if not already_authorized:
+        forum_is_authorized_or_prompt()
+    elif not prompt_direct_forum_binding("/bind"):
+        send_message(workspace_question())
+
+
 def prompt_direct_forum_binding(text: str) -> bool:
-    """Complete an authorized forum's binding without the Control agent."""
-    if control_agent_enabled() or not awaiting_forum_workspace():
+    """Complete an authorized forum's binding without the Control agent.
+
+    With the Control agent enabled, only a bare /bind is handled here, and
+    only when the group has a registered folder; everything else is Control's.
+    """
+    if not awaiting_forum_workspace():
         return False
     command = addressed_command(text)
-    candidate_text = (
-        command[len("/bind") :].strip()
-        if command.lower().startswith("/bind")
-        else text
+    is_bind = command.lower().startswith("/bind")
+    candidate_text = command[len("/bind") :].strip() if is_bind else text
+    bare_bind = is_bind and not candidate_text.strip()
+    if control_agent_enabled() and not bare_bind:
+        return False
+    display_name = (
+        os.environ.get("TELEGRAM_CHAT_TITLE")
+        or f"Forum {os.environ.get('TELEGRAM_CHAT_ID', '')}"
+    ).strip()
+    registered = (
+        registered_forum_setup(
+            chat_id=int(os.environ.get("TELEGRAM_CHAT_ID", "0")),
+            display_name=display_name,
+        )
+        if bare_bind or not candidate_text.strip()
+        else None
     )
-    setup = proposed_forum_setup(candidate_text, require_intent=False)
+    if control_agent_enabled():
+        if registered is None:
+            return False
+        setup = registered
+    else:
+        setup = proposed_forum_setup(candidate_text, require_intent=False)
+        if setup is None and not candidate_text.strip():
+            # A bare /bind in a registered group proposes its registered folder.
+            setup = registered
     if setup is None:
         send_message(
             "I need an exact existing folder path before this group can start.\n\n"
@@ -1440,10 +1551,7 @@ def prompt_direct_forum_binding(text: str) -> bool:
         return True
     return send_forum_binding_prompt(
         setup,
-        display_name=(
-            os.environ.get("TELEGRAM_CHAT_TITLE")
-            or f"Forum {os.environ.get('TELEGRAM_CHAT_ID', '')}"
-        ).strip(),
+        display_name=display_name,
         already_authorized=True,
     )
 
@@ -1483,6 +1591,11 @@ def forum_is_authorized_or_prompt(text: Optional[str] = None) -> bool:
         setup = proposed_forum_setup(text) if text else None
         if setup is None:
             setup = install_seeded_forum_setup(
+                chat_id=chat_id,
+                display_name=display_name,
+            )
+        if setup is None:
+            setup = registered_forum_setup(
                 chat_id=chat_id,
                 display_name=display_name,
             )
@@ -3054,6 +3167,19 @@ def handle_callback(update: dict, callback_query: dict) -> None:
         )
         with DurableStore(Path(database_path)) as store:
             already_bound = store.resolve_forum_workspace(chat_id) is not None
+        registered = (
+            None
+            if already_bound
+            else registered_forum_setup(chat_id=chat_id, display_name=display_name)
+        )
+        if registered is not None:
+            send_message(f"✅ {display_name} is authorized.")
+            send_forum_binding_prompt(
+                registered,
+                display_name=display_name,
+                already_authorized=True,
+            )
+            return
         send_message(
             f"✅ {display_name} is authorized.\n\n"
             + (
@@ -3153,21 +3279,42 @@ def handle_callback(update: dict, callback_query: dict) -> None:
                     raise StoreError(
                         "The install-seeded Telegram group icon is invalid."
                     )
-        with DurableStore(Path(database_path)) as store:
-            workspace, _created = store.authorize_and_bind_forum_workspace(
-                chat_id=target_chat_id,
-                display_name=display_name,
-                project_path=workspace_root,
-                working_directory=working_directory,
-                git_repository_root=git_repository_root,
-                provider=str(action.payload["provider"]),
-                provider_config=provider_config,
-            )
-            if bool(action.payload.get("install_seed")):
-                store.mark_install_workspace_bound(
-                    chat_id=target_chat_id,
-                    project_path=workspace.project_path,
+        registration = action.payload.get("registration")
+        if registration is not None and not isinstance(registration, dict):
+            raise StoreError("Stored forum registration is invalid.")
+        try:
+            if registration is not None and not discovery.within_roots(
+                workspace_root, discovery.load_discovery_roots()
+            ):
+                raise ForumRegistrationConflict(
+                    f"The folder registered for {display_name} changed since "
+                    "it was offered: it is no longer inside the folders "
+                    "Telegram Control may bind."
                 )
+            with DurableStore(Path(database_path)) as store:
+                workspace, _created = store.authorize_and_bind_forum_workspace(
+                    chat_id=target_chat_id,
+                    display_name=display_name,
+                    project_path=workspace_root,
+                    working_directory=working_directory,
+                    git_repository_root=git_repository_root,
+                    provider=str(action.payload["provider"]),
+                    provider_config=provider_config,
+                    registration=registration,
+                )
+                if bool(action.payload.get("install_seed")):
+                    store.mark_install_workspace_bound(
+                        chat_id=target_chat_id,
+                        project_path=workspace.project_path,
+                    )
+        except ForumRegistrationConflict as exc:
+            refuse_registered_bind(
+                str(exc),
+                chat_id=chat_id,
+                callback_query_id=callback_query_id,
+                already_authorized=bool(action.payload.get("already_authorized")),
+            )
+            return
         if install_group_icon_path is not None:
             deliver_api_call(
                 "setChatPhoto",
@@ -6026,6 +6173,12 @@ def main() -> int:
             and handle_report_only_topic()
         ):
             return 0
+        elif message and bot_was_added(message):
+            # The owner added the bot: offer authorization now, prefilled
+            # with the registered folder when this group has one.
+            print(f"Added to a group by @{username}.", flush=True)
+            if os.environ.get("TELEGRAM_CHAT_TYPE") == "supergroup":
+                forum_is_authorized_or_prompt()
         elif message and isinstance(message.get("forum_topic_created"), dict):
             topic_name = str(message["forum_topic_created"].get("name", ""))
             print(f"Received new forum topic: {topic_name}", flush=True)

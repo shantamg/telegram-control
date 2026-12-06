@@ -72,6 +72,12 @@ result with:
 ./telegram_control.py status
 ```
 
+Other known groups can be registered the same way before they exist, so
+binding never needs a typed path:
+`./telegram_control.py register-group --name "<group title>" --folder <path>`
+(`--list` shows them). The owner still confirms each bind with one tap; see
+[docs/FLOW.md](docs/FLOW.md).
+
 For the human checkpoints, troubleshooting, and uninstall details, follow the
 [complete local-Mac setup guide](docs/getting-started/local-mac.md).
 

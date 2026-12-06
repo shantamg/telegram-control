@@ -4048,3 +4048,49 @@ Verified with `tests/test_resource_gate.py`, using fake PSI files, a fake
 
 The whole file passed locally and on mmc-bot. The full discover ran on mmc-bot through
 `gate run --remote auto --wait`; the only failures were the four known voice tests.
+
+## Registered groups: one-tap bind of a known folder (December 2026)
+
+The owner asked not to look up or type known folders when binding groups.
+`telegram_control.py register-group --name <title> --folder <path>` records a
+`forum_registration:<title>` row in `controller_state`; there is no schema
+change. The handler offers it through the existing confirmation card
+(`send_forum_binding_prompt`, the same path as the installer's seed). Four
+moments trigger it:
+
+- the owner's `new_chat_members` service message that adds the bot;
+- a first message in an unauthorized group;
+- the `authorize_forum` tap;
+- a bare `/bind`.
+
+A registration pinned to a chat ID matches only that chat. An unpinned one
+matches an exact title (case and spacing aside), unless its folder is another
+active group's workspace or no longer validates within the discovery roots.
+Anything else falls back to the typed path. The confirmed bind pins the
+registration to the chat ID (`mark_forum_registration_bound`). The owner's tap
+is still required.
+
+`my_chat_member` was considered and left out. Collecting it needs a new
+`inbox_jobs.kind`, which the column's CHECK constraint turns into a table
+rebuild: a mixed-version schema change for the running daemons. Every change
+here is handler-side or CLI-side and reaches no daemon code, so no restart is
+needed. The flow and its verification are in `docs/FLOW.md`.
+
+Review fixes (same month). The tap, not the prompt, is where a registration is
+claimed: `authorize_and_bind_forum_workspace(registration=<snapshot>)` re-reads
+the row inside its `BEGIN IMMEDIATE` and raises `ForumRegistrationConflict`
+(rolling back the authorization too) when it is pinned to another chat,
+changed since the card, or its folder is another active workspace. Two
+same-title groups prompted together therefore cannot both bind it; the handler
+also re-checks the discovery roots, says why nothing was bound, and re-offers
+whatever is valid now. `teardown_forum_workspace` clears any pin on the
+removed chat. `register-group` now needs `--replace` to change an existing
+unbound registration, and refuses names with control or bidi characters. A
+bare `/bind` offers a registered folder with the Control agent enabled too.
+Callback payloads now carry the registration snapshot (a dict) instead of its
+name; the branch was never merged, so no older payload exists.
+
+Verified: `tests/test_forum_registration.py`, 20 tests, all OK, each new test
+failing before its fix. The full suite
+has 742 tests; the same 4 voice/speech failures occur on `main` (732) under a
+temporary HOME without the speech runtime, and there are no new ones.
