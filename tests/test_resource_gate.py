@@ -593,6 +593,34 @@ class GateProcessTest(unittest.TestCase):
             holder.terminate()
             holder.communicate(timeout=10)
 
+    def test_account_launch_sends_only_profile_environment_to_core(self):
+        launch = self.capacity_launch()
+        home = Path(self.env["HOME"])
+        profile = home / ".config/ai-accounts/profiles/hfs.json"
+        profile.parent.mkdir(parents=True)
+        isolated = (home / "isolated-claude").resolve()
+        isolated.mkdir(mode=0o700)
+        profile.write_text(json.dumps({"label": "hfs", "claude": str(isolated), "codex": None}))
+        profile.chmod(0o600)
+        hc = home / ".local/bin/hc"
+        request = home / "request.json"
+        reply = json.dumps({"id": 1, "result": {"address": "t1", "first_message": {"sent": True}}})
+        hc.write_text('#!/bin/sh\n[ "$1" = connect ] || exit 4\n'
+                      f'cat > "$HOME/request.json"\nprintf "%s\\n" \'{reply}\'\n')
+        account = (*launch[:-2], "--account", "hfs", *launch[-2:], "Do work")
+        self.limits({**RELAXED, "min_mem_available_pct": 101})
+        self.assertEqual(self.gate(*account).returncode, gate.REFUSED)
+        self.assertFalse(request.exists())
+        self.limits(RELAXED)
+        allowed = self.gate(*account)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(json.loads(allowed.stdout)["address"], "t1")
+        sent = json.loads(request.read_text())
+        self.assertEqual(sent["method"], "terminal.run")
+        self.assertEqual(sent["params"]["env"],
+                         {"CLAUDE_CONFIG_DIR": str(isolated), "HERDR_AGENT_HOME": str(isolated)})
+        self.assertEqual(sent["params"]["argv"], ["claude", "Do work"])
+
     def test_capacity_launch_refuses_concurrent_launch_then_releases_lock(self):
         launch = self.capacity_launch()
         with subprocess.Popen([sys.executable, str(GATE), *launch, "hold-start"], env=self.env,

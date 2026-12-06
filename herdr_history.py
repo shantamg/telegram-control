@@ -29,13 +29,13 @@ def hc_command() -> str:
     return str(installed) if os.access(installed, os.X_OK) else "hc"
 
 
-def rpc(calls):
+def rpc(calls, timeout=20):
     request = "".join(
         json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
         for i, (method, params) in enumerate(calls, 1)
     )
     result = subprocess.run([hc_command(), "connect"], input=request, capture_output=True,
-                            text=True, timeout=20, check=True)
+                            text=True, timeout=timeout, check=True)
     replies = {}
     for line in result.stdout.splitlines():
         message = json.loads(line)

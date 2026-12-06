@@ -97,14 +97,22 @@ def resume(target, defer_foreign_parent=False):
             raise HistoryError(f"The original {kind} configuration directory is unavailable.")
         carried["agent.config_dir"] = config_dir
         environment[PROVIDER_HOME[kind]] = config_dir
-    if kind == "codex":
-        # The Codex wrapper would otherwise apply the directory's current binding.
+    if "desk.account" in labels:
+        carried["desk.account"] = labels["desk.account"]
+    if kind == "codex" or config_dir:
+        # The provider wrapper would otherwise apply the directory's current binding.
         environment[PINNED_HOME] = config_dir or ""
     template = old.get("template") or labels.get("agent.template")
     if template in {"codex-review", "codex-writer"}:
         carried["agent.template"] = template
+    argv = agent_command(kind, identity, template)
+    if kind == "claude" and config_dir:
+        launcher = Path.home() / ".local/bin/herdr-account"
+        if not os.access(launcher, os.X_OK):
+            raise HistoryError("Install herdr-account before resuming an isolated Claude session.")
+        argv = [str(launcher), kind, *argv]
     params = dict(
-        argv=agent_command(kind, identity, template), cwd=old["cwd"], name=old.get("name"),
+        argv=argv, cwd=old["cwd"], name=old.get("name"),
         labels={**carried, **layout, "agent.kind": kind, "agent.session": identity,
                 "agent.resumed_from": source},
         outlive_parent=not old.get("die_with_parent"), no_notify=not old.get("notify"),

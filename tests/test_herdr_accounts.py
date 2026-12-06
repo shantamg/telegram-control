@@ -3,6 +3,8 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -50,7 +52,7 @@ class BoundLaunchTest(unittest.TestCase):
     def save_profile(self, label, claude, codex):
         for home in (claude, codex):
             if home is not None:
-                home.mkdir()
+                home.mkdir(mode=0o700)
         path = ai_accounts._profile_path(label)
         path.parent.mkdir(parents=True, exist_ok=True)
         ai_accounts._write_private(path, json.dumps({
@@ -61,6 +63,39 @@ class BoundLaunchTest(unittest.TestCase):
     def launch(self, provider, argv, directory, environ=CREDENTIALS):
         with mock.patch.object(Path, "cwd", return_value=directory):
             return herdr_accounts.bound_launch(provider, argv, environ)
+
+    def test_named_launch_passes_account_home_to_core_without_touching_binding(self):
+        home = self.profile.codex
+        home.chmod(0o700)
+        reply = {"address": "t20", "first_message": {"sent": True}}
+        with mock.patch("herdr_history.rpc", return_value=[{"result": reply}]) as core:
+            self.assertEqual(herdr_accounts.launch_named(
+                "hfs", "codex", "task", "worker", str(self.bound), "t3", True), reply)
+        (method, params), = core.call_args.args[0]
+        self.assertEqual(method, "terminal.run")
+        self.assertEqual(params["env"], {"HERDR_AGENT_HOME": str(home), "CODEX_HOME": str(home)})
+        self.assertEqual(params["argv"], ["codex", "task"])
+        self.assertEqual(params["parent"], "t3")
+        self.assertEqual(params["labels"]["agent.config_dir"], str(home))
+        self.assertEqual(ai_accounts.project_profile(self.bound), self.profile)
+
+    def test_named_launch_refuses_invalid_home_before_core(self):
+        self.profile.codex.chmod(0o755)
+        with mock.patch("herdr_history.rpc") as core:
+            with self.assertRaisesRegex(ValueError, "0700"):
+                herdr_accounts.launch_named("hfs", "codex", "task", "worker", str(self.bound), None, False)
+        core.assert_not_called()
+
+    def test_status_does_not_accept_an_api_key_or_return_status_details(self):
+        self.profile.codex.chmod(0o700)
+        with mock.patch("shutil.which", return_value="/test/bin/codex"), \
+                mock.patch.dict(os.environ, {"OPENAI_API_KEY": "invented", "HC_TERMINAL_ID": "t1"}), \
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, b"", b"Logged in using an API key: invented")) as run:
+            status = herdr_accounts.named_status("hfs", "codex")
+        self.assertEqual(status, {"home": str(self.profile.codex), "signed_in": False})
+        self.assertNotIn("OPENAI_API_KEY", run.call_args.kwargs["env"])
+        self.assertNotIn("HC_TERMINAL_ID", run.call_args.kwargs["env"])
 
     def test_bound_claude_uses_profile_home_and_clears_inherited_credentials(self):
         argv, env = self.launch("claude", ["/usr/bin/python3", "trust.py", "claude"], self.bound / "src")
