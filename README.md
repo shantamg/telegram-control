@@ -286,7 +286,7 @@ policy. In particular:
 | Optional Control router | `router_contract.py`, `router_eval.py`, `discovery.py` |
 | Agent-scoped Telegram capabilities | `agent_telegram.py`, `skills/` |
 | Herdr topics across hosts: links, posts, relay, pull relay, topic icons | `herdr_telegram.py`, `relay_poll.py`, `topic_icons.py` (`deploy/telegram-relay-poll.service`), [hub cutover runbook](docs/guides/hub-cutover.md) |
-| Per-host admission gate for heavy agent work (`gate`). A lease, a wait marker and `gate status` hold only a command summary (`npm run test fp:0123456789`: the installed program, allowlisted subcommand words, a keyed fingerprint of the line), never the command text, which can hold a secret anywhere | `deploy/resource-gate.py`, installed by `deploy/herdr-host.py install`; `scripts/redact-gate-memory.py` cleans a `memory.jsonl` an earlier gate wrote |
+| Per-host admission gate for heavy agent work (`gate`). A lease, a wait marker and `gate status` hold only a command summary (`npm run test fp:0123456789`: the installed program, allowlisted subcommand words, a keyed fingerprint of the line), never the command text, which can hold a secret anywhere. Each host also keeps a metrics log of admissions, run ends, remote runs, spawn checks and a sample a minute, with no command text (`gate metrics`) | `deploy/resource-gate.py`, installed by `deploy/herdr-host.py install`; `scripts/redact-gate-memory.py` cleans a `memory.jsonl` an earlier gate wrote |
 | Default Telegram group artwork | `assets/telegram-control-group-icon.png` |
 | Tests and exact mechanism history | `tests/`, `docs/IMPLEMENTATION_NOTES.md` |
 
