@@ -15,10 +15,13 @@ load it too.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import socket
+import time
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 import helper_paths
 
@@ -114,3 +117,91 @@ def plain_reason(missing: list[Missing], machine: Optional[str] = None) -> str:
     named = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
     verb = "is" if len(labels) == 1 else "are"
     return f"the {named} {verb} missing on {machine}"
+
+
+# Peak memory of one transcription in 30-second pieces (linux_transcribe.py):
+# 1.45 GB on hq-bot for a 4.5-minute note, against 3.7 GB decoded whole. Plus
+# room for the machine's other work to grow while it runs. A transcription
+# waits for this much to be available before it starts; starting short is how
+# a voice note became a global out-of-memory kill on 2026-12-05.
+TRANSCRIPTION_MEMORY_MB = 2000
+# How long a voice note waits for memory before it is deferred to a retry.
+MEMORY_WAIT_SECONDS = 60
+# How long it waits for another transcription on this machine to finish.
+SLOT_WAIT_SECONDS = 15 * 60
+POLL_SECONDS = 2.0
+
+
+class TranscriptionDeferred(Exception):
+    """This machine cannot transcribe right now; the note is kept and retried.
+
+    `reason` is one clause for the owner, such as "hq-bot is short of memory".
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def available_memory_mb(meminfo: Path = Path("/proc/meminfo")) -> Optional[int]:
+    """MemAvailable in MB, or None where the kernel does not report it."""
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def transcription_lock_path() -> Path:
+    return helper_paths.SPEECH_RUNTIME_DIR / "transcription.lock"
+
+
+@contextlib.contextmanager
+def transcription_slot(
+    lock_path: Optional[Path] = None,
+    required_mb: int = TRANSCRIPTION_MEMORY_MB,
+    available: Optional[Callable[[], Optional[int]]] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    machine: Optional[str] = None,
+) -> Iterator[None]:
+    """Hold this machine's one transcription slot, with memory to run it.
+
+    One transcription at a time, machine-wide, through an advisory lock the
+    kernel releases if the holder dies. Once it holds the lock it waits up to
+    MEMORY_WAIT_SECONDS for `required_mb` to be available, then gives up with
+    TranscriptionDeferred instead of starting a job the machine cannot fit.
+    """
+    lock_path = transcription_lock_path() if lock_path is None else lock_path
+    available = available_memory_mb if available is None else available
+    machine = machine or machine_name()
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(lock_path, "a") as handle:
+        deadline = clock() + SLOT_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= deadline:
+                    raise TranscriptionDeferred(
+                        f"{machine} is still transcribing another voice note"
+                    ) from None
+                sleep(POLL_SECONDS)
+        try:
+            deadline = clock() + MEMORY_WAIT_SECONDS
+            while True:
+                free = available()
+                if free is None or free >= required_mb:
+                    break
+                if clock() >= deadline:
+                    raise TranscriptionDeferred(
+                        f"{machine} is short of memory ({free / 1024:.1f} GB free, "
+                        f"transcription needs {required_mb / 1024:.1f} GB)"
+                    )
+                sleep(POLL_SECONDS)
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)

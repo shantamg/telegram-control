@@ -40,10 +40,16 @@ CONTROL_SPEAKER = telegram_formatting.CONTROL_SPEAKER
 _LOCAL_AGENT_LEASE_OWNER = re.compile(
     r"(.+):([1-9][0-9]*):agent:[A-Za-z0-9_-]+"
 )
+_LOCAL_INBOX_LEASE_OWNER = re.compile(
+    r"(.+):([1-9][0-9]*):inbox:[A-Za-z0-9_-]+"
+)
 
 
-def _local_agent_lease_owner_is_gone(lease_owner: Optional[str]) -> bool:
-    """Prove that a standard single-Mac lease no longer has a worker process.
+def _local_lease_owner_is_gone(
+    lease_owner: Optional[str],
+    pattern: re.Pattern = _LOCAL_AGENT_LEASE_OWNER,
+) -> bool:
+    """Prove that a standard single-host lease no longer has a worker process.
 
     The hostname embedded in a lease is diagnostic, not stable identity: macOS
     can change it when the network changes while the controller is running.
@@ -51,7 +57,7 @@ def _local_agent_lease_owner_is_gone(lease_owner: Optional[str]) -> bool:
     authoritative liveness check even when that hostname has changed.
     """
 
-    match = _LOCAL_AGENT_LEASE_OWNER.fullmatch(str(lease_owner or ""))
+    match = pattern.fullmatch(str(lease_owner or ""))
     if match is None:
         return False
     try:
@@ -1851,6 +1857,26 @@ class DurableStore:
                 """,
                 (timestamp, timestamp),
             )
+            # A worker that died mid-job (an out-of-memory kill, a restart)
+            # leaves its lease to run out: up to twenty minutes in which the
+            # owner's receipt says nothing. Release it as soon as the owning
+            # process is provably gone. Every handler is keyed by its job, so
+            # running it again does not deliver twice.
+            for orphan in self.connection.execute(
+                "SELECT job_id, lease_owner FROM inbox_jobs WHERE state = 'leased'"
+            ).fetchall():
+                if _local_lease_owner_is_gone(
+                    orphan["lease_owner"], _LOCAL_INBOX_LEASE_OWNER
+                ):
+                    self.connection.execute(
+                        """
+                        UPDATE inbox_jobs
+                        SET state = 'queued', lease_owner = NULL,
+                            lease_expires_at = NULL, updated_at = ?
+                        WHERE job_id = ? AND state = 'leased' AND lease_owner = ?
+                        """,
+                        (timestamp, int(orphan["job_id"]), orphan["lease_owner"]),
+                    )
             row = self.connection.execute(
                 """
                 SELECT job_id
@@ -11349,7 +11375,7 @@ class DurableStore:
                 )
                 self.connection.execute("COMMIT")
                 return "cancelled"
-            if _local_agent_lease_owner_is_gone(row["lease_owner"]):
+            if _local_lease_owner_is_gone(row["lease_owner"]):
                 orphaned_owner = str(row["lease_owner"])
                 self.connection.execute(
                     """

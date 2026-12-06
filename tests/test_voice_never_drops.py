@@ -28,8 +28,8 @@ from durable_store import DurableStore
 
 MISSING_MODEL = [speech_runtime.Missing("speech model", "/speech/encoder.int8.onnx")]
 WAITING_TEXT = (
-    "I couldn't transcribe this voice note: the speech model is missing on hq-bot. "
-    "I've kept it and will transcribe it as soon as it's fixed."
+    "I couldn't transcribe this voice note yet: the speech model is missing on hq-bot. "
+    "I've kept it and will retry automatically every few minutes; there's nothing to resend."
 )
 
 
@@ -200,7 +200,12 @@ class HerdrVoiceWaitsForSpeechTests(unittest.TestCase):
             on_message, "convert_to_wav",
             side_effect=patches.get("convert", FileNotFoundError("venv/bin/python") if patches.get("missing", MISSING_MODEL) else None),
         ), patch.object(
-            on_message, "transcribe_wav", return_value=patches.get("transcript", "")
+            on_message, "transcribe_wav",
+            **(
+                {"side_effect": patches["transcribe"]}
+                if "transcribe" in patches
+                else {"return_value": patches.get("transcript", "")}
+            ),
         ):
             code = on_message.main()
         return code, hc, send

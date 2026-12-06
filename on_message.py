@@ -5435,17 +5435,26 @@ def convert_to_wav(source: Path, destination: Path) -> None:
 def transcribe_wav(wav_path: Path) -> str:
     if helper_paths.IS_LINUX:
         speech_dir = helper_paths.SPEECH_RUNTIME_DIR
-        result = subprocess.run(
-            [
-                str(speech_dir / "venv/bin/python"),
-                str(Path(__file__).with_name("linux_transcribe.py")),
-                str(speech_dir),
-                str(wav_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=TRANSCRIPTION_TIMEOUT_SECONDS,
-        )
+        with speech_runtime.transcription_slot():
+            result = subprocess.run(
+                [
+                    str(speech_dir / "venv/bin/python"),
+                    str(Path(__file__).with_name("linux_transcribe.py")),
+                    str(speech_dir),
+                    str(wav_path),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=TRANSCRIPTION_TIMEOUT_SECONDS,
+            )
+        if result.returncode < 0:
+            # Killed by a signal: on this host that is the kernel's
+            # out-of-memory killer, which the transcriber volunteers for.
+            raise speech_runtime.TranscriptionDeferred(
+                f"the transcriber on {speech_runtime.machine_name()} was stopped "
+                f"(signal {-result.returncode}), most likely for lack of memory"
+            )
         if result.returncode != 0:
             raise bridge.BridgeError("Server-side Parakeet transcription failed.")
         return result.stdout.strip()
@@ -5585,8 +5594,9 @@ class VoiceWaiting(Exception):
 
     def owner_text(self) -> str:
         return (
-            f"I couldn't transcribe this voice note: {self.reason}. "
-            "I've kept it and will transcribe it as soon as it's fixed."
+            f"I couldn't transcribe this voice note yet: {self.reason}. "
+            "I've kept it and will retry automatically every few minutes; "
+            "there's nothing to resend."
         )
 
 
@@ -5638,14 +5648,18 @@ def transcribe_voice_note(voice: dict) -> str:
             transcript = transcribe_wav(wav_path)
         except Exception as exc:
             print(f"Voice note waits for transcription: {exc!r}", file=sys.stderr, flush=True)
-            missing = (
-                speech_runtime.transcription_missing()
-                if helper_paths.IS_LINUX
-                else []
-            )
+            if isinstance(exc, speech_runtime.TranscriptionDeferred):
+                reason = exc.reason
+            else:
+                missing = (
+                    speech_runtime.transcription_missing()
+                    if helper_paths.IS_LINUX
+                    else []
+                )
+                reason = speech_runtime.plain_reason(missing)
             if kept is not None and source_path != kept:
                 keep_voice(source_path, kept)
-            raise VoiceWaiting(speech_runtime.plain_reason(missing)) from exc
+            raise VoiceWaiting(reason) from exc
     if kept is not None:
         kept.unlink(missing_ok=True)
     return transcript

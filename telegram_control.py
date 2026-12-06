@@ -287,8 +287,9 @@ def process_inbox_job(
             max_delay=300.0,
             terminal_failure_text=control_message(
                 "❌ I still couldn't transcribe this voice note after a week of "
-                "retries. Its audio is kept on the receiver; send it again once "
-                "the speech runtime is fixed."
+                f"retries. Its audio is kept on {speech_runtime.machine_name()}. "
+                "To try it again from the kept audio, run "
+                "`telegram_control.py retry inbox` there; or send the note again."
             ),
         )
         log_event(
