@@ -1515,7 +1515,7 @@ def forward_input(
     }
     if not reserve_state(store, key, state):
         raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
-    machine, separator, address = terminal.address.partition("/")
+    machine, separator, _ = terminal.address.partition("/")
     peer = relay_configuration()["peers"][machine] if separator else None
     script = peer["script"] if peer else str(SCRIPT)
     command = shlex.join(["/usr/bin/python3", script, "reply", f"{job_id}:{nonce}"])
@@ -1535,17 +1535,7 @@ def forward_input(
         "The reply command is scoped to this particular message."
     )
     try:
-        if peer:
-            result = relay_call(peer["ssh"], {
-                "action": "deliver",
-                "address": address,
-                "target_id": terminal.target_id.split("/", 1)[1],
-                "prompt": prompt,
-            })
-            if result.get("delivery") != "sent":
-                raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
-        else:
-            result = deliver_prompt(terminal, prompt)
+        result = deliver_to_terminal(terminal, prompt)
     except HerdrBusy:
         # Nothing reached the pane, so release the turn for the next attempt.
         store.connection.execute("DELETE FROM controller_state WHERE key = ?", (key,))
@@ -1569,6 +1559,40 @@ def forward_input(
         (status, key),
     )
     return status
+
+
+def deliver_to_terminal(terminal: Terminal, prompt: str) -> dict:
+    """Type a prompt into a local terminal or one on a relay peer."""
+    machine, separator, address = terminal.address.partition("/")
+    if not separator:
+        return deliver_prompt(terminal, prompt)
+    result = relay_call(relay_configuration()["peers"][machine]["ssh"], {
+        "action": "deliver",
+        "address": address,
+        "target_id": terminal.target_id.split("/", 1)[1],
+        "prompt": prompt,
+    })
+    if result.get("delivery") != "sent":
+        raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
+    return result
+
+
+def announce_waiting_voice(store: DurableStore, binding: SurfaceBinding, job_id: int, note: str) -> bool:
+    """Tell the linked agent, once, that a voice note waits for transcription.
+
+    Best effort: a busy or unreachable agent is tried again on the job's next
+    retry, and the transcript itself still arrives through forward_input.
+    """
+    key = f"herdr-voice-wait:{job_id}"
+    if read_state(store, key) is not None:
+        return True
+    try:
+        deliver_to_terminal(linked_terminal(binding), note)
+    except (StoreError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Waiting voice note not announced yet: {exc}", file=sys.stderr, flush=True)
+        return False
+    reserve_state(store, key, {"announced_at": time.time()})
+    return True
 
 
 def deliver_prompt(terminal: Terminal, prompt: str) -> dict:

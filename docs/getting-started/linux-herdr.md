@@ -14,6 +14,10 @@ named `venv` with `sherpa-onnx` and `piper-tts`. Put the four files from
 (`encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx` and `tokens.txt`)
 alongside a Piper voice model named `voice.onnx` and its `voice.onnx.json`.
 The configured voice speed applies to that model.
+`deploy/herdr-host.py check` exits 5 on a receiver missing any of these, and
+`telegram_control.py status` reports `"healthy": false` with the missing
+pieces under `speech_runtime`. A voice note that arrives while the runtime is
+missing is kept and transcribed once it is fixed.
 
 From the checkout, run `python3 telegram_bridge.py setup` to pair over hidden
 input, then `python3 telegram_control.py install-skills`. If the bot was already
