@@ -9,6 +9,7 @@ probe that reports a full machine.
 """
 
 import errno
+import io
 import importlib.util
 import json
 import os
@@ -257,6 +258,43 @@ class OrphanedInboxLeaseTests(unittest.TestCase):
         again = self.store.claim_job(f"{host}:{os.getpid()}:inbox:abcd1234", now=110)
         self.assertIsNotNone(again)
         self.assertEqual((again.job_id, again.attempts), (first.job_id, 2))
+
+    def test_a_worker_that_keeps_dying_is_backed_off_then_stopped(self):
+        # At-once reclaim is for the first death. A job that kills its worker
+        # every time must not crash-loop the daemon at full speed forever.
+        host = socket.gethostname()
+        dead = f"{host}:{self.dead_pid()}:inbox:c77b9766"
+        now = 100.0
+        self.store.claim_job(dead, now=now, lease_seconds=1200)
+        self.assertIsNotNone(self.store.claim_job(dead, now=now + 1, lease_seconds=1200))
+        waits = []
+        while True:
+            now += 1
+            claimed = self.store.claim_job(dead, now=now, lease_seconds=1200)
+            if claimed is not None:
+                continue
+            row = self.store.connection.execute(
+                "SELECT state, attempts, available_at FROM inbox_jobs"
+            ).fetchone()
+            if row["state"] == "dead":
+                break
+            waits.append(row["available_at"] - now)
+            now = row["available_at"]
+        self.assertTrue(waits and all(wait > 0 for wait in waits))
+        self.assertLessEqual(row["attempts"], 12)
+        failure = self.store.claim_outbox("sender")
+        self.assertIn("Processing stopped", failure.params["text"])
+
+    def test_an_unexpected_handler_error_is_retried_not_a_daemon_crash(self):
+        job = self.store.claim_job("worker", now=100)
+        with patch.object(
+            telegram_control.bridge, "process_update", side_effect=ValueError("boom")
+        ), patch("sys.stdout", io.StringIO()):
+            telegram_control.process_inbox_job(self.store, {}, job, "worker")
+        row = self.store.connection.execute(
+            "SELECT state, last_error FROM inbox_jobs"
+        ).fetchone()
+        self.assertEqual((row["state"], row["last_error"]), ("queued", "boom"))
 
     def test_a_live_worker_keeps_its_lease(self):
         host = socket.gethostname()

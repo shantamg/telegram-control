@@ -327,7 +327,10 @@ def process_inbox_job(
             state=state,
             error=str(exc),
         )
-    except (bridge.BridgeError, OSError) as exc:
+    except (bridge.BridgeError, OSError, ValueError, TypeError, KeyError) as exc:
+        # Anything the handler path raises is this job's failure, retried with
+        # backoff: escaping here would crash the daemon, and the orphaned
+        # lease would be claimed again at once.
         state = store.fail_job(job.job_id, worker_id, str(exc))
         log_event(
             "inbox_failed",

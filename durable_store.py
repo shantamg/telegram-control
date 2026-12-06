@@ -47,6 +47,21 @@ _LOCAL_INBOX_LEASE_OWNER = re.compile(
     r"(.+):([1-9][0-9]*):inbox:[A-Za-z0-9_-]+"
 )
 
+_ORPHANED_INBOX_ERROR = re.compile(
+    r"worker stopped while handling this job \(([0-9]+) in a row\)"
+)
+ORPHANED_INBOX_MAX_DEATHS = 5
+
+
+def _retry_delay(base_delay: float, attempts: int, max_delay: float = float("inf")) -> float:
+    """Exponential backoff that stays a float at any attempt count.
+
+    A raw 2 ** (attempts - 1) times a float overflows at attempt 1025, which a
+    week of voice-note retries reaches; the exponent is capped well before.
+    """
+
+    return min(max_delay, base_delay * 2.0 ** min(max(0, attempts - 1), 30))
+
 
 def _local_lease_owner_is_gone(
     lease_owner: Optional[str],
@@ -1864,21 +1879,23 @@ class DurableStore:
             # leaves its lease to run out: up to twenty minutes in which the
             # owner's receipt says nothing. Release it as soon as the owning
             # process is provably gone. Every handler is keyed by its job, so
-            # running it again does not deliver twice.
+            # running it again does not deliver twice. Only the first death
+            # is retried at once: a job that keeps killing its worker backs
+            # off and, after a few deaths in a row, stops with a clear notice.
             for orphan in self.connection.execute(
-                "SELECT job_id, lease_owner FROM inbox_jobs WHERE state = 'leased'"
+                """
+                SELECT job_id, lease_owner, last_error
+                FROM inbox_jobs WHERE state = 'leased'
+                """
             ).fetchall():
                 if _local_lease_owner_is_gone(
                     orphan["lease_owner"], _LOCAL_INBOX_LEASE_OWNER
                 ):
-                    self.connection.execute(
-                        """
-                        UPDATE inbox_jobs
-                        SET state = 'queued', lease_owner = NULL,
-                            lease_expires_at = NULL, updated_at = ?
-                        WHERE job_id = ? AND state = 'leased' AND lease_owner = ?
-                        """,
-                        (timestamp, int(orphan["job_id"]), orphan["lease_owner"]),
+                    self._release_orphaned_inbox_job(
+                        int(orphan["job_id"]),
+                        str(orphan["lease_owner"]),
+                        orphan["last_error"],
+                        timestamp,
                     )
             row = self.connection.execute(
                 """
@@ -1918,6 +1935,45 @@ class DurableStore:
             payload=json.loads(claimed["payload_json"]),
             attempts=int(claimed["attempts"]),
         )
+
+    def _release_orphaned_inbox_job(
+        self,
+        job_id: int,
+        lease_owner: str,
+        last_error: Optional[str],
+        timestamp: float,
+    ) -> None:
+        match = _ORPHANED_INBOX_ERROR.fullmatch(last_error or "")
+        deaths = int(match.group(1)) + 1 if match else 1
+        state = "dead" if deaths >= ORPHANED_INBOX_MAX_DEATHS else "queued"
+        delay = 0.0 if deaths == 1 else _retry_delay(5.0, deaths - 1, 300.0)
+        self.connection.execute(
+            """
+            UPDATE inbox_jobs
+            SET state = ?, available_at = ?, lease_owner = NULL,
+                lease_expires_at = NULL, last_error = ?, updated_at = ?
+            WHERE job_id = ? AND state = 'leased' AND lease_owner = ?
+            """,
+            (
+                state,
+                timestamp + delay,
+                f"worker stopped while handling this job ({deaths} in a row)",
+                timestamp,
+                job_id,
+                lease_owner,
+            ),
+        )
+        if state == "dead":
+            try:
+                self._enqueue_terminal_input_failure(
+                    job_id,
+                    f"{CONTROL_SPEAKER}\n\n❌ Processing stopped: the worker "
+                    "handling this message kept stopping. Please send it again.",
+                    timestamp,
+                )
+            except StoreError:
+                # A text message has no receipt to finish; it simply stops.
+                pass
 
     def complete_job(
         self, job_id: int, worker_id: str, now: Optional[float] = None
@@ -1961,7 +2017,7 @@ class DurableStore:
                 raise LeaseLostError(f"Inbox lease for job {job_id} is no longer owned.")
             attempts = int(row["attempts"])
             new_state = "dead" if attempts >= max_attempts else "queued"
-            delay = min(max_delay, base_delay * (2 ** max(0, attempts - 1)))
+            delay = _retry_delay(base_delay, attempts, max_delay)
             cursor = self.connection.execute(
                 """
                 UPDATE inbox_jobs
@@ -7515,7 +7571,7 @@ class DurableStore:
                 )
             attempts = int(row["attempts"])
             state = "dead" if attempts >= max_attempts else "queued"
-            delay = base_delay * (2 ** max(0, attempts - 1))
+            delay = _retry_delay(base_delay, attempts)
             final_text = (
                 f"{CONTROL_SPEAKER}\n\n"
                 "❌ I couldn’t safely interpret that request. Please try "
@@ -13006,7 +13062,7 @@ class DurableStore:
                 )
             attempts = int(row["attempts"])
             state = "dead" if attempts >= max_attempts else "queued"
-            delay = base_delay * (2 ** max(0, attempts - 1))
+            delay = _retry_delay(base_delay, attempts)
             self.connection.execute(
                 """
                 UPDATE agent_mailbox
@@ -13497,7 +13553,7 @@ class DurableStore:
                 )
             attempts = int(row["attempts"])
             new_state = "dead" if attempts >= max_attempts else "queued"
-            delay = min(max_delay, base_delay * (2 ** max(0, attempts - 1)))
+            delay = _retry_delay(base_delay, attempts, max_delay)
             cursor = self.connection.execute(
                 """
                 UPDATE outbox_messages

@@ -303,6 +303,37 @@ class WorkerKeepsWaitingJobsTests(unittest.TestCase):
                 now = row["available_at"] + 1
         self.assertEqual(self.store.status_counts()["outbox"], {})
 
+    def test_a_week_of_real_retries_ends_in_one_clear_give_up(self):
+        # The real attempt limit, not one patched down: past attempt 1024 an
+        # uncapped 60 * 2 ** (attempts - 1) overflows a float and the work
+        # daemon crashed in fail_job, so the give-up never fired.
+        self.store.ingest_update({"update_id": 5, "message": {
+            "message_id": 1, "chat": {"id": 123, "type": "private"}, "from": {"id": 123},
+            "voice": {"file_id": "f", "file_size": 10, "duration": 3},
+        }}, now=100)
+        now = 100.0
+        with patch.object(
+            telegram_control.bridge, "process_update",
+            side_effect=bridge.SpeechWaitingHandlerError("waiting for the speech runtime"),
+        ), patch("sys.stdout", io.StringIO()):
+            for attempt in range(1, telegram_control.SPEECH_WAIT_MAX_ATTEMPTS + 1):
+                job = self.store.claim_job("worker", now=now)
+                self.assertEqual(job.attempts, attempt)
+                telegram_control.process_inbox_job(self.store, {}, job, "worker")
+                row = self.store.connection.execute(
+                    "SELECT state, available_at, updated_at FROM inbox_jobs WHERE job_id = ?",
+                    (job.job_id,),
+                ).fetchone()
+                if attempt < telegram_control.SPEECH_WAIT_MAX_ATTEMPTS:
+                    self.assertEqual(row["state"], "queued")
+                    self.assertLessEqual(row["available_at"] - row["updated_at"], 300)
+                    now = row["available_at"]
+        self.assertEqual(row["state"], "dead")
+        self.assertGreater(now - 100.0, 6.9 * 86400)
+        failure = self.store.claim_outbox("sender")
+        self.assertIn("after a week of retries", failure.params["text"])
+        self.assertIn("telegram_control.py retry inbox", failure.params["text"])
+
 
 class GenericVoiceWaitTests(unittest.TestCase):
     """Outside Herdr topics the owner still gets the reason once."""
