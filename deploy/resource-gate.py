@@ -2129,7 +2129,8 @@ def spawn_attempt(attempt_of: str | None) -> tuple[int | None, float | None]:
 
 @quiet
 def log_spawn(outcome: str, attempt_of: str | None, snap: dict | None = None) -> None:
-    """One spawn event. Called with no gate lock held; its one `hc ls` (2 s at most) never delays another start."""
+    """One spawn event. Called with no gate lock held; its hc calls (`hc get` and `hc ls`, 4 s at most) never
+    delay another start."""
     attempt, since = spawn_attempt(attempt_of)
     live = agent_sessions()
     snap = snap or snapshot()

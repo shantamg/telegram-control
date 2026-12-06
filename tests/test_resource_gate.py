@@ -1193,6 +1193,16 @@ class MetricsLogTest(unittest.TestCase):
         return [json.loads(line) for path in sorted(self.state.glob("metrics-*.jsonl"))
                 for line in path.read_text().splitlines()]
 
+    def test_a_spawn_refusal_names_cpu_first_then_the_first_other_reason(self):
+        cpu, load = "CPU pressure 80% (limit 60%)", "load 30 on 8 CPUs (limit 16)"
+        memory, disk = "memory 5% available (limit 10%)", "disk 95% used (limit 90%)"
+        self.assertEqual(gate.spawn_refusal_outcome([cpu]), "refused_cpu")
+        self.assertEqual(gate.spawn_refusal_outcome([load]), "refused_cpu")
+        self.assertEqual(gate.spawn_refusal_outcome([memory, cpu]), "refused_cpu")
+        self.assertEqual(gate.spawn_refusal_outcome([memory, load]), "refused_cpu")
+        self.assertEqual(gate.spawn_refusal_outcome([memory]), "refused_memory")
+        self.assertEqual(gate.spawn_refusal_outcome([memory, disk]), "refused_disk")
+
     def test_every_event_carries_the_common_fields_in_a_private_monthly_file(self):
         gate.log_event("admit", pool="heavy", outcome="admitted")
         [path] = self.state.glob("metrics-*.jsonl")
