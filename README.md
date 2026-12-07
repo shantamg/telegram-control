@@ -324,3 +324,5 @@ consumer product. The durable core is extensively tested; new installations
 should still begin with a non-sensitive workspace.
 
 Use `hc run codex-review` for new Codex information or review sessions. For edits, create a linked Git worktree on a feature branch and run `hc run codex-writer` there. Both are installed by the Herdr host installer. The review shell uses read-only access and the writer uses workspace-write. External connectors keep their own permissions.
+
+<!-- merge-path check PR (rollout step 3, 2026-12-07); safe to close without merging -->
