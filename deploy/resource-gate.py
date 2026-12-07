@@ -3,7 +3,7 @@
 
 gate status                     host numbers, slot holders, waiters
 gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
-gate run --remote auto|M [--wait] [--time-limit MIN] CMD...
+gate run --remote auto|M [--wait] [--needs browser] [--time-limit MIN] CMD...
                                 ship this worktree to another machine and run CMD there, sandboxed, in its gate
 gate job NAME CMD...            start a long background job in a low-priority slot
 gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
@@ -1070,6 +1070,7 @@ REMOTE_TREE_FILES = 50_000
 REMOTE_MAX_STAGED = 16
 REMOTE_SPEC_BYTES = 16 << 10
 REMOTE_MAX_RUN_S = 4 * 3600
+REMOTE_BROWSER_ADDRESS_SPACE = 2 << 40  # Chromium reserves virtual space; MemoryMax still caps resident memory.
 REMOTE_WORKSPACE_BYTES = 768 << 20
 REMOTE_TMP = Path("/tmp")
 REMOTE_JOB_ROOT = REMOTE_TMP / ".gate"
@@ -1143,11 +1144,11 @@ def probe(machine: str) -> tuple[dict | None, str]:
     return found, ""
 
 
-def pick_machine(wanted: str) -> tuple[str | None, str, bool]:
+def pick_machine(wanted: str, prefer_browser: bool = False) -> tuple[str | None, str, bool]:
     """Return the machine, explanation and whether local fallback is allowed.
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
-    machine with the most free heavy slots."""
+    machine with the most free heavy slots. For browser jobs, try free hosts advertising Chromium first."""
     listed = settings()["remote_order"] if wanted == "auto" else []
     order = [m for m in listed if m != HOST]
     if listed and not order:
@@ -1162,6 +1163,13 @@ def pick_machine(wanted: str) -> tuple[str | None, str, bool]:
     usable = {m: info for m, (info, _why) in found.items() if info}
     if not usable:
         return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False
+    if prefer_browser:
+        usable = {m: info for m, info in usable.items() if type(info.get("browser")) is bool}
+        if not usable:
+            return None, "no destination advertises the browser profile", False
+        if wanted == "auto":
+            browsers = {m: info for m, info in usable.items() if info["browser"] and info["free"] > 0}
+            usable = browsers or usable
     if order:
         best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
         if best is None:
@@ -1229,7 +1237,7 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
     top, repo, payload = worktree_payload()
-    machine, note, local_fallback = pick_machine(args.remote)
+    machine, note, local_fallback = pick_machine(args.remote, prefer_browser=args.needs == "browser")
     if machine is None and (args.remote != "auto" or not local_fallback):
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
         return 1
@@ -1240,6 +1248,8 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
     spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
+    if args.needs:
+        spec["needs"] = args.needs
     spec_data = json.dumps(spec).encode()
     if len(spec_data) > REMOTE_SPEC_BYTES:
         sys.exit("gate run --remote: request is too large")
@@ -1302,8 +1312,14 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
 
 # The destination runs `remote-v2 OP RUN_ID ...` using its own installation.
 
+def playwright_cache() -> Path | None:
+    cache = HOME / ".cache/ms-playwright"
+    # A redirected cache must not expose an unrelated host directory.
+    return cache if cache.is_dir() and cache.resolve() == cache else None
+
+
 def sandbox_argv(work: Path, limits: tuple[int, int] | None = None) -> list[str] | None:
-    """bwrap, started with an empty environment, with only /usr, a few /etc files and the scratch dir, and no
+    """bwrap, started with an empty environment, with an allowlist of mounts and no
     network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible.
     limits (address-space bytes, processes) become the command's RLIMIT_AS and RLIMIT_NPROC: RLIMIT_NPROC counts
     the sandbox's own user namespace, so it is per run."""
@@ -1326,8 +1342,12 @@ def sandbox_argv(work: Path, limits: tuple[int, int] | None = None) -> list[str]
     # required (not -try), since RLIMIT_NPROC would otherwise count every process of the user on the host.
     root = REMOTE_JOB_ROOT
     argv += ["--size", str(REMOTE_WORKSPACE_BYTES), "--tmpfs", str(REMOTE_TMP),
-             "--dir", str(root), "--ro-bind", str(work / "tree"), str(root / "input"),
-             "--remount-ro", "/", "--remount-ro", "/dev", "--remount-ro", "/proc", "--chdir", str(root),
+             "--dir", str(root), "--ro-bind", str(work / "tree"), str(root / "input")]
+    cache = playwright_cache()
+    if cache is not None:
+        argv += ["--ro-bind", str(cache), str(cache)]
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache)
+    argv += ["--remount-ro", "/", "--remount-ro", "/dev", "--remount-ro", "/proc", "--chdir", str(root),
              "--unshare-user", "--disable-userns", "--unshare-ipc", "--unshare-pid",
              "--unshare-net", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv"]
     for key, value in env.items():
@@ -1537,7 +1557,10 @@ def remote_job(base: Path) -> int:
     holder = int((base / "held").read_text())
     if OFF.exists() or not alive(holder) or (base / "release").exists():
         raise ValueError("remote job has no active resource admission")
-    sandbox = sandbox_argv(work, (memory_bytes(cfg["remote_memory_max"]), int(cfg["remote_tasks_max"])))
+    address_space = memory_bytes(cfg["remote_memory_max"])
+    if spec.get("needs") == "browser":
+        address_space = max(address_space, REMOTE_BROWSER_ADDRESS_SPACE)
+    sandbox = sandbox_argv(work, (address_space, int(cfg["remote_tasks_max"])))
     if sandbox is None:
         raise ValueError("no bwrap on this host")
     argv = [*sandbox, "/bin/sh", "-c", SNAPSHOT, "sh", str(REMOTE_JOB_ROOT), spec["cwd"], spec["command"]]
@@ -1696,8 +1719,16 @@ def remote_probe() -> int:
     busy = len([l for l in held if l["pool"] in ("heavy", "wait:heavy")])
     free = 0 if overloads(snapshot(), cfg, "heavy") else max(0, int(cfg["heavy_slots"]) - busy)
     problem = remote_support_problem()
+    cache = playwright_cache()
+    browser = cache is not None and any(
+        binary.is_file() and os.access(binary, os.X_OK)
+        for pattern in ("chromium-*/chrome-linux*/chrome",
+                        "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell")
+        for binary in cache.glob(pattern)
+    )
     print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]),
-                      "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True}))
+                      "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True,
+                      "browser": browser}))
     return 0
 
 
@@ -1736,8 +1767,11 @@ def read_remote_spec() -> dict:
     if len(raw) > REMOTE_SPEC_BYTES:
         raise ValueError("request is too large")
     spec = json.loads(raw)
-    if not isinstance(spec, dict) or set(spec) != {"repo", "command", "cwd", "wait", "limit_s", "name", "source"}:
+    fields = {"repo", "command", "cwd", "wait", "limit_s", "name", "source"}
+    if not isinstance(spec, dict) or set(spec) - {"needs"} != fields:
         raise ValueError("invalid request fields")
+    if "needs" in spec and spec["needs"] != "browser":
+        raise ValueError("invalid request field needs")
     for key in ("repo", "command", "cwd", "name", "source"):
         if not isinstance(spec[key], str) or not spec[key] or "\0" in spec[key]:
             raise ValueError(f"invalid request field {key}")
@@ -2026,6 +2060,8 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--remote", metavar="auto|MACHINE")
+    p.add_argument("--needs", choices=["browser"],
+                   help="use the remote browser profile and prefer free hosts with cached Chromium in auto mode")
     p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # always refused, with the reason
     p.add_argument("--time-limit", type=float, metavar="MINUTES", default=settings()["remote_time_limit_minutes"],
                    help="with --remote: end the command after this long")
