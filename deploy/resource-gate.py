@@ -2,7 +2,10 @@
 """Admit heavy agent work only while this host has room, and say who holds it when it does not.
 
 gate status                     host numbers, slot holders, waiters
-gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
+gate run [--wait] [--local] CMD...
+                                run CMD while holding a slot (one argument runs in a shell); a test run this
+                                host cannot start now goes to a machine that qualifies and has a free slot
+gate where CMD...               where `gate run CMD` would run now, and why; starts nothing
 gate run --remote auto|M [--wait] [--time-limit MIN] CMD...
                                 ship this worktree to another machine and run CMD there, sandboxed, in its gate
 gate job NAME CMD...            start a long background job in a low-priority slot
@@ -86,6 +89,9 @@ DEFAULTS = {
     "long_hold_minutes": 30,
     "remote_time_limit_minutes": 30,
     "remote_order": [],  # machines `gate run --remote auto` tries in turn; empty: the one with most free slots
+    # "auto": `gate run` of a test run this host cannot admit at once goes to a machine that qualifies (placement);
+    # "off": it waits or is refused here, as before placement.
+    "placement": "auto",
     "remote_memory_max": "2G",  # systemd MemoryMax and TasksMax of a remote run on this host
     "remote_tasks_max": 512,
     "wait_poll_s": 5,  # how often `gate run --wait` looks again
@@ -119,6 +125,10 @@ def settings() -> dict:
             print(f"gate: {key} {cfg[key]!r} in {CONFIG / 'config.json'} must be a number above 0 and at most 100; "
                   f"using {DEFAULTS[key]}.", file=sys.stderr)
             cfg[key] = DEFAULTS[key]
+    if cfg["placement"] not in ("auto", "off"):
+        print(f"gate: placement {cfg['placement']!r} in {CONFIG / 'config.json'} must be auto or off; using auto.",
+              file=sys.stderr)
+        cfg["placement"] = "auto"
     if cfg["spawn_pressure_window"] not in ("avg10", "avg60"):
         print(f"gate: spawn_pressure_window {cfg['spawn_pressure_window']!r} in {CONFIG / 'config.json'} must be "
               f"avg10 or avg60; using {DEFAULTS['spawn_pressure_window']}.", file=sys.stderr)
@@ -419,7 +429,7 @@ def refusal(pool: str, reasons: list[str], command: str, cfg: dict) -> str:
     if holders:
         lines.append(f"  3. Ask a holder whether it is nearly done:  hc send {holders[0]} \"<question>\"")
     if pool in ("heavy", "narrow"):
-        lines.append(f"  4. In a tooling repo, run it on an idle machine instead:  gate run --remote auto --wait {quoted}")
+        lines.append(f"  4. See why it was not placed on another machine:  gate where {quoted}")
     else:
         lines.append("  4. If your task may run on another host, check it first:  hc exec --on <machine> gate status")
     lines.append(f"Kill switch for an emergency, operator only:  gate off \"reason\"   (limits live in {CONFIG}/config.json)")
@@ -883,6 +893,15 @@ def run(args: argparse.Namespace) -> int:
     except (OSError, ValueError, KeyError):
         pass
     fd, reasons = admit(pool, record, cfg)
+    # A remote run's own slot (GATE_REMOTE_COMMAND) is never placed again.
+    placing = pool == "heavy" and not getattr(args, "local", False) and cfg["placement"] == "auto" and "GATE_REMOTE_COMMAND" not in os.environ
+    if fd is None and placing:
+        code = place_run(args, command, text, record, reasons)
+        if code is not None:
+            return code
+        fd, reasons = admit(pool, record, cfg)
+    elif placing:
+        log_place(run_id, {"decision": "local", "why": "local_free"}, [], "none")
     if fd is None and not args.wait:
         log_admit(pool, "refused", record, reasons, cfg, fp)
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
@@ -1274,52 +1293,83 @@ def tree_files(top: Path, prefix: str = "") -> list[str]:
     return files
 
 
-def worktree_payload() -> tuple[Path, str, bytes]:
-    """(top, repo, tar.gz of the working tree): HEAD plus uncommitted changes and new files, without ignored files."""
+class Unplaceable(Exception):
+    """Why a run stays on this host: `code` for the metrics log, the message for the caller."""
+
+    def __init__(self, code: str, why: str):
+        super().__init__(why)
+        self.code = code
+
+
+def tooling_worktree() -> tuple[Path, str]:
+    """(top, repo) of the git worktree around the current directory, if it is one of the tooling repos."""
     try:
         top = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True, stderr=subprocess.DEVNULL).strip())
         urls = subprocess.check_output(["git", "-C", str(top), "remote", "-v"], text=True).split()
-        files = tree_files(top)
     except (OSError, subprocess.CalledProcessError):
-        sys.exit("gate run --remote: run it inside a git worktree of a tooling repo")
+        raise Unplaceable("not_a_tooling_repo", "gate run --remote: run it inside a git worktree of a tooling repo")
     allowed = settings().get("remote_repos", REMOTE_REPOS)
     names = {re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]) for url in urls}
     repo = next((name for name in allowed if name in names), None)
     if repo is None:
-        sys.exit(f"gate run --remote: only for the tooling repos ({', '.join(allowed)}); {top} is none of them")
+        raise Unplaceable("not_a_tooling_repo",
+                          f"gate run --remote: only for the tooling repos ({', '.join(allowed)}); {top} is none of them")
+    return top, repo
+
+
+def worktree_payload() -> tuple[Path, str, bytes]:
+    """(top, repo, tar.gz of the working tree): HEAD plus uncommitted changes and new files, without ignored files.
+    Raises Unplaceable when the tree cannot be shipped."""
+    top, repo = tooling_worktree()
+    try:
+        files = tree_files(top)
+    except (OSError, subprocess.CalledProcessError):
+        raise Unplaceable("not_a_tooling_repo", "gate run --remote: run it inside a git worktree of a tooling repo")
     buffer = io.BytesIO()
     if len(files) > REMOTE_TREE_FILES:
-        sys.exit("gate run --remote: too many files to ship")
+        raise Unplaceable("too_large", "gate run --remote: too many files to ship")
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         expanded = 0
         for name in files:
             member = tar.gettarinfo(str(top / name), arcname=name)
             if member is None or not (member.isfile() or member.issym()):
-                sys.exit(f"gate run --remote: unsupported archive entry {name}")
+                raise Unplaceable("too_large", f"gate run --remote: unsupported archive entry {name}")
             expanded += member.size
             if expanded > REMOTE_EXPANDED_BYTES:
-                sys.exit("gate run --remote: working tree is too large to ship")
+                raise Unplaceable("too_large", "gate run --remote: working tree is too large to ship")
             if member.isfile():
                 with (top / name).open("rb") as stream:
                     tar.addfile(member, stream)
             else:
                 tar.addfile(member)
             if buffer.tell() > REMOTE_TREE_BYTES:
-                sys.exit("gate run --remote: compressed working tree is too large to ship")
+                raise Unplaceable("too_large", "gate run --remote: compressed working tree is too large to ship")
     if buffer.tell() > REMOTE_TREE_BYTES:
-        sys.exit("gate run --remote: compressed working tree is too large to ship")
+        raise Unplaceable("too_large", "gate run --remote: compressed working tree is too large to ship")
     return top, repo, buffer.getvalue()
 
 
-def run_remote(args: argparse.Namespace, command: list[str]) -> int:
+def run_remote(args: argparse.Namespace, command: list[str], placed: dict | None = None) -> int | None:
+    """Run on another machine and return the command's exit code. `placed` is placement's choice
+    ({"target", "note", "run_id", "probe_ms"}): its run takes the destination's slot only if one is free at once,
+    and None comes back, with nothing printed of the destination's refusal, when it was not."""
     text = command[0] if len(command) == 1 else shlex.join(command)
     if args.net:  # bwrap --share-net would share the host's network, EC2 metadata service and role credentials included
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
-    top, repo, payload = worktree_payload()
-    run_id, asked = new_run_id(), time.monotonic()
-    machine, note, local_fallback, pick = pick_machine(args.remote)
-    times = {"probe_ms": round(1000 * (time.monotonic() - asked)), "upload_kb": len(payload) // 1024}
+    try:
+        top, repo, payload = worktree_payload()
+    except Unplaceable as exc:
+        if placed:
+            raise
+        sys.exit(str(exc))
+    if placed:
+        run_id, machine, note, local_fallback, pick = placed["run_id"], placed["target"], placed["note"], False, "placed"
+        times = {"probe_ms": placed["probe_ms"], "upload_kb": len(payload) // 1024}
+    else:
+        run_id, asked = new_run_id(), time.monotonic()
+        machine, note, local_fallback, pick = pick_machine(args.remote)
+        times = {"probe_ms": round(1000 * (time.monotonic() - asked)), "upload_kb": len(payload) // 1024}
     remote_event = lambda target, **fields: log_event("remote", run_id=run_id, target=target, pick=pick, **times,
                                                       **fields)
     if machine is None and (args.remote != "auto" or not local_fallback):
@@ -1330,10 +1380,10 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         pick = "local_fallback"
         remote_event("local", path_error="none")
         print(f"gate: no remote run ({note}); running on {HOST}'s gate instead.", file=sys.stderr)
-        args.remote = None
+        args.remote, args.local = None, True  # --remote auto already looked elsewhere
         os.environ["GATE_RUN_ID"] = run_id
         return run(args)
-    spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
+    spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait and not placed,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
     spec_data = json.dumps(spec).encode()
     if len(spec_data) > REMOTE_SPEC_BYTES:
@@ -1365,6 +1415,7 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
             remote_side(machine, run_id, "clean")
         return 1
     offset, failures, code, stopped_at, pause, held_at, path_error = 0, 0, None, None, 0.2, None, "none"
+    early = b""  # placed: the destination's words before its slot is held, shown only if it does not refuse
     try:
         while code is None:
             if stop and stopped_at is None:
@@ -1387,10 +1438,21 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
             if held_at is None and state.get("held"):  # older destinations do not say; then remote_wait_s is null
                 held_at = time.monotonic()
             data = base64.b64decode(state["data"])
-            sys.stdout.buffer.write(data)
-            sys.stdout.flush()
             offset = state["next"]
             code = state["code"]
+            if placed and held_at is None:
+                early += data
+                if code == REFUSED and not stop:  # its gate refused before the command started
+                    path_error = "refused"
+                    return None
+                if code is None:
+                    data = b""
+                else:
+                    data, early = early, b""
+            elif early:
+                data, early = early + data, b""
+            sys.stdout.buffer.write(data)
+            sys.stdout.flush()
             if code is None and stopped_at is not None and time.time() - stopped_at > 30:
                 code = 128 + stop[0]
             if code is None and not data:
@@ -1407,9 +1469,285 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         ended = time.monotonic()
         remote_event(machine, remote_wait_s=round(held_at - mark, 1) if held_at else None,
                      run_s=round(ended - (held_at or mark), 1), exit=code, path_error=path_error)
-        log_event("end", run_id=run_id, placement=f"remote:{machine}", exit=code,
-                  run_s=round(ended - (held_at or mark), 1), cpu_s=None, mem_peak_mb=None, oom=None)
+        if not (placed and path_error == "refused"):  # a refused placement runs, and ends, here instead
+            log_event("end", run_id=run_id, placement=f"remote:{machine}", exit=code,
+                      run_s=round(ended - (held_at or mark), 1), cpu_s=None, mem_peak_mb=None, oom=None)
         remote_side(machine, run_id, "clean")
+
+
+# ---------------------------------------------------------------- placement
+
+# `gate run` of a heavy command without --remote places the run: here when this host admits it at once; else on
+# the best machine that qualifies, whose gate must grant a slot at once; else here, queued (--wait) or refused.
+# The rule and its reasons: docs/IMPLEMENTATION_NOTES.md, "Placement".
+PLACE_RECORD_S = 30  # a destination's probe answer is reused for this long, from STATE/place-<machine>.rec
+# Programs a placed run may need. A destination's probe lists those its sandbox has, on REMOTE_PATH; "py:pytest"
+# means its /usr python3 imports pytest.
+# Filters read only their input; a pipe of test output through them is common.
+OUTPUT_FILTERS = ("tail", "head", "grep", "wc", "sort", "cut", "tr")
+PLACE_TOOLS = ("sh", "bash", "env", "timeout", "nice", "python3", "python", "pytest", "node", "npm", *OUTPUT_FILTERS)
+PLACE_PY_MODULES = ("pytest",)
+PLACE_PREFIXES = {"env", "timeout", "nice"}
+SHELL_BUILTINS = frozenset({"cd", "true", "false", "echo", "printf", "test", "[", "exit", ":", "export", "set", "unset"})
+WRITES = {">", ">>", ">|", "&>", "&>>"}
+SANDBOX_PATHS = ("/dev/null", "/usr/", "/bin/")  # absolute paths the sandbox shows as they are here
+
+
+def test_run_needs(argv: list[str]) -> set[str] | None:
+    """The tools a test run needs, or None when argv is not a test run: python3 -m unittest|pytest, a python3
+    script in a tests/ folder (desk/tests/run.py), pytest, node --test, npm test or npm run test*. Another script
+    (python3 x.py, bash x.sh, make) is not one: it may run anything, and need what the sandbox lacks."""
+    head, rest = os.path.basename(argv[0]), argv[1:]
+    positional = [a for a in rest if not a.startswith("-")]
+    if re.fullmatch(r"python3?", head) and rest[:1] == ["-m"] and rest[1:2] in (["unittest"], ["pytest"]):
+        return {head, *(["py:pytest"] if rest[1] == "pytest" else [])}
+    if re.fullmatch(r"python3?", head) and positional and re.search(r"(^|/)tests?/[^/]+\.py$", positional[0]) \
+            and rest.index(positional[0]) == len([a for a in rest[:rest.index(positional[0])] if a.startswith("-")]):
+        return {head}
+    if head == "pytest":
+        return {"pytest"}
+    if head == "node" and "--test" in rest:
+        return {"node"}
+    if head == "npm" and (positional[:1] in (["test"], ["t"]) or
+                          positional[:1] == ["run"] and positional[1:2] and positional[1].startswith("test")):
+        return {"npm", "node"}
+    return None
+
+
+def argv_needs(argv: list[str], top: Path, cwd: Path) -> tuple[set[str], bool]:
+    """(tools, whether it is a test run) of one simple command; raises Unplaceable when it must run here."""
+    for at, word in enumerate(argv):
+        if word in WRITES and argv[at + 1:at + 2] != ["/dev/null"]:
+            raise Unplaceable("writes_file", "it writes a file, which a run elsewhere would not bring back")
+        if word.startswith("~") or "$HOME" in word or "${HOME}" in word:
+            raise Unplaceable("path_outside", "it names the home directory")
+        path = word.split("=", 1)[-1]
+        if path.startswith("/") and not path.startswith(SANDBOX_PATHS):
+            raise Unplaceable("path_outside", f"it names {path}, outside the worktree that would be shipped")
+        if ".." in Path(path).parts and not (cwd / path).resolve().is_relative_to(top):
+            raise Unplaceable("path_outside", f"it names {path}, outside the worktree that would be shipped")
+    needs: set[str] = set()
+    while argv and (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0]) or os.path.basename(argv[0]) in PLACE_PREFIXES):
+        head = os.path.basename(argv[0])
+        if head in PLACE_PREFIXES:
+            needs.add(head)
+            argv = skip_flags(argv[1:], PREFIXES[head])
+            argv = argv[1:] if head == "timeout" else argv
+        else:
+            argv = argv[1:]
+    if not argv or argv[0] in SHELL_BUILTINS:
+        return needs, False
+    head, rest = os.path.basename(argv[0]), argv[1:]
+    if head in ("sh", "bash"):
+        flag = next((i for i, a in enumerate(rest) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), None)
+        script = [a for a in rest[flag + 1:] if a != "--"][:1] if flag is not None else []
+        if not script:
+            raise Unplaceable("not_a_test_run", f"it runs a {head} script, which may need what the sandbox lacks")
+        inner, tests = command_needs(script[0], top, cwd)
+        return needs | inner | {head}, tests
+    if head in OUTPUT_FILTERS:
+        return needs | {head}, False
+    tools = test_run_needs(argv)
+    if tools is None:
+        raise Unplaceable("not_a_test_run", f"{head} is not a test runner that placement ships (python3 -m unittest "
+                          "or pytest, pytest, node --test, npm test)")
+    return needs | tools, True
+
+
+def command_needs(command: str, top: Path, cwd: Path) -> tuple[set[str], bool]:
+    if SUBSTITUTION.search(command) or "<(" in command:
+        raise Unplaceable("shell", "it uses command substitution")
+    needs, tests = set(), False
+    for argv in segments(command):
+        more, test = argv_needs(argv, top, cwd)
+        needs, tests = needs | more, tests or test
+    return needs, tests
+
+
+def placement_needs(command: str, top: Path, cwd: Path) -> set[str]:
+    """The tools a sandboxed run of `command` from cwd needs on a destination. Raises Unplaceable when it must run
+    here: it is not a test run, names a path outside the shipped tree, writes a file, or uses node packages
+    (node_modules is not shipped)."""
+    needs, tests = command_needs(command, top, cwd)
+    if not tests:
+        raise Unplaceable("not_a_test_run", "it starts no test run")
+    if needs & {"node", "npm"}:
+        listed = subprocess.run(["git", "-C", str(top), "ls-files", "-z", "--", "package.json", "*/package.json"],
+                                capture_output=True).stdout.decode(errors="replace").split("\0")
+        for name in filter(None, listed):
+            try:
+                found = json.loads((top / name).read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(found, dict) and (found.get("dependencies") or found.get("devDependencies")):
+                raise Unplaceable("node_modules", f"{name} has dependencies, and node_modules is not shipped")
+    return needs
+
+
+def place_tools() -> list[str]:
+    """What a placed run finds in this host's sandbox, for the probe."""
+    found = [tool for tool in PLACE_TOOLS if shutil.which(tool, path=REMOTE_PATH)]
+    python = shutil.which("python3", path=REMOTE_PATH)
+    for module in PLACE_PY_MODULES if python else ():
+        check = f"import importlib.util, sys; sys.exit(importlib.util.find_spec({module!r}) is None)"
+        try:
+            if subprocess.run(["env", "-i", f"PATH={REMOTE_PATH}", python, "-I", "-c", check],
+                              capture_output=True, timeout=10).returncode == 0:
+                found.append(f"py:{module}")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return found
+
+
+def place_record(machine: str) -> tuple[dict | None, str, float | None]:
+    """(probe answer, why there is none, its age in seconds when it came from a record under PLACE_RECORD_S old)."""
+    path = STATE / f"place-{re.sub(r'[^A-Za-z0-9_.-]', '_', machine)}.rec"  # not *.json: leases() reads those
+    try:
+        saved = json.loads(path.read_text())
+        age = time.time() - saved["ts"]
+        if 0 <= age < PLACE_RECORD_S:
+            return saved["info"], saved["why"], round(age, 1)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    info, why = probe(machine)
+    try:
+        write_json(path, {"ts": time.time(), "info": info, "why": why})
+    except OSError:
+        pass
+    return info, why, None
+
+
+def mark_full(machine: str) -> None:
+    """A destination refused: record it full, so callers in the next PLACE_RECORD_S seconds skip it."""
+    path = STATE / f"place-{re.sub(r'[^A-Za-z0-9_.-]', '_', machine)}.rec"
+    try:
+        saved = json.loads(path.read_text())
+        write_json(path, {**saved, "ts": time.time(), "info": {**saved["info"], "free": 0}})
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def verdict(info: dict | None, why: str, needs: set[str]) -> str:
+    if info is None:
+        return "unreachable" if why.startswith("exit ") else "no_sandbox"
+    if not isinstance(info.get("tools"), list):
+        return "old_runner"  # a gate from before placement: `gate run --remote` only
+    if needs - set(info["tools"]):
+        return "tool"
+    return "ok" if info["free"] > 0 else "no_slot"
+
+
+def placement(text: str, local: list[str]) -> dict:
+    """Where `gate run TEXT` goes when this host refused it for `local` reasons ([] when it admits it at once).
+
+    Returns {decision: local|remote, why, target, note, candidates: {machine: ok|no_slot|tool|old_runner|
+    no_sandbox|unreachable}, probe_ms, message}. The rule: eligibility (a tooling repo's test run that names no path
+    outside the worktree, writes no file and needs no node packages; a destination whose sandbox has the tools),
+    then score (remote_order rank, most free slots, lowest CPU pressure avg60, most CPUs), then fallback (here)."""
+    if not local:
+        return {"decision": "local", "why": "local_free", "message": f"{HOST} has a free slot now"}
+    try:
+        top, _repo = tooling_worktree()
+        needs = placement_needs(text, top, Path.cwd())
+    except Unplaceable as exc:
+        return {"decision": "local", "why": exc.code, "message": str(exc).removeprefix("gate run --remote: ")}
+    asked = time.monotonic()
+    order = [m for m in settings()["remote_order"] if m != HOST]
+    candidates = order or machines() or []
+    with ThreadPoolExecutor(max(1, len(candidates))) as pool:
+        found = dict(zip(candidates, pool.map(place_record, candidates)))
+    probe_ms = round(1000 * (time.monotonic() - asked))
+    verdicts = {m: verdict(info, why, needs) for m, (info, why, _age) in found.items()}
+    usable = {m: found[m][0] for m, v in verdicts.items() if v == "ok"}
+    if not usable:
+        listed = ", ".join(f"{m} {v}" for m, v in verdicts.items()) or "no other machine is connected"
+        return {"decision": "local", "why": "no_machine", "candidates": verdicts, "probe_ms": probe_ms,
+                "message": f"no other machine qualifies ({listed})"}
+    rank = {m: i for i, m in enumerate(order)}
+    best = min(usable, key=lambda m: (rank.get(m, 0), -usable[m]["free"], usable[m].get("psi_avg60") or 0,
+                                      -usable[m]["cpus"], m))
+    info = usable[best]
+    note = f"{best}: {info['free']} free heavy slot(s) of {info['heavy_slots']}, {info['cpus']} CPUs"
+    return {"decision": "remote", "why": "local_busy", "target": best, "note": note, "candidates": verdicts,
+            "probe_ms": probe_ms, "message": f"{HOST} has no room ({'; '.join(local)}); {note}"}
+
+
+def log_place(run_id: str, choice: dict, local: list[str], fallback: str) -> None:
+    quiet(log_event)("place", run_id=run_id, decision=choice["decision"], why=choice["why"],
+                     local=reason_codes(local), target=choice.get("target"), candidates=choice.get("candidates"),
+                     probe_ms=choice.get("probe_ms"), fallback=fallback)
+
+
+def place_run(args: argparse.Namespace, command: list[str], text: str, record: dict,
+              local: list[str]) -> int | None:
+    """Run on another machine when placement picks one and its gate grants a slot at once; None: run here."""
+    choice = placement(text, local)
+    fallback = "queue" if args.wait else "refuse"
+    if choice["decision"] == "local":
+        log_place(record["run_id"], choice, local, fallback)
+        print(f"gate: stays on {HOST}: {choice['message']}.", file=sys.stderr)
+        return None
+    log_place(record["run_id"], choice, local, "none")
+    print(f"gate: placed on {choice['target']}, because {HOST} has no room ({'; '.join(local)}).", file=sys.stderr)
+    handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    try:
+        code = run_remote(args, command, placed={**choice, "run_id": record["run_id"]})
+    except Unplaceable as exc:
+        code, choice = None, {"decision": "local", "why": exc.code}
+    else:
+        if code is not None:
+            return code
+        mark_full(choice["target"])
+        choice = {"decision": "local", "why": "remote_refused", "target": choice["target"]}
+    finally:
+        for signum, handler in handlers.items():  # run_remote's handlers would swallow a stop while queued here
+            signal.signal(signum, handler)
+    log_place(record["run_id"], choice, local, fallback)
+    print(f"gate: {choice.get('target') or 'the other machine'} could not take it after all ({choice['why']}); "
+          f"back to {HOST}'s gate.", file=sys.stderr)
+    return None
+
+
+def local_reasons(pool: str, cfg: dict) -> list[str]:
+    """Why this host would not admit a run of `pool` now, without taking a slot (as the hook asks)."""
+    reasons = overloads(snapshot(), cfg, pool)
+    key = POOLS[pool]["slots"]
+    if key and not reasons and len(leases_in(pool)) >= int(cfg[key]):
+        reasons = [f"all {cfg[key]} {pool} slots are in use"]
+    return reasons or (queue_reasons(pool, os.getpid(), cfg) if key else [])
+
+
+def where(args: argparse.Namespace) -> int:
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        sys.exit("gate where: give a command")
+    text = command[0] if len(command) == 1 else shlex.join(command)
+    cfg = settings()
+    pool = "narrow" if classify(text) == "narrow" else "heavy"
+    local = local_reasons(pool, cfg)
+    if OFF.exists():
+        choice = {"decision": "local", "why": "off", "message": f"the gate is off on {HOST}"}
+    elif cfg["placement"] == "off":
+        choice = {"decision": "local", "why": "placement_off", "message": f"placement is off in {CONFIG / 'config.json'}"}
+    elif pool != "heavy":
+        choice = {"decision": "local", "why": "narrow", "message": "a narrow run (one test file) stays here"}
+    else:
+        choice = placement(text, local)
+    if choice["decision"] == "local" and local:
+        choice["fallback"] = "queue with --wait, else refuse"
+    if args.json:
+        print(json.dumps({"host": HOST, "pool": pool, "local": local, **choice}, indent=2))
+        return 0
+    lines = [f"{'Runs on ' + choice['target'] if choice['decision'] == 'remote' else 'Runs here, on ' + HOST}: "
+             f"{choice['message']}."]
+    if local:
+        lines.append(f"{HOST} now: {'; '.join(local)}.")
+    for machine, said in (choice.get("candidates") or {}).items():
+        lines.append(f"  {machine}: {said}")
+    if choice.get("fallback"):
+        lines.append(f"Here: {choice['fallback']}.")
+    print("\n".join(lines))
+    return 0
 
 
 # The destination runs `remote-v2 OP RUN_ID ...` using its own installation.
@@ -1818,8 +2156,10 @@ def remote_probe() -> int:
     busy = len([l for l in held if l["pool"] in ("heavy", "wait:heavy")])
     free = 0 if overloads(snapshot(), cfg, "heavy") else max(0, int(cfg["heavy_slots"]) - busy)
     problem = remote_support_problem()
+    snap = snapshot()
     print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]),
-                      "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True}))
+                      "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True,
+                      "tools": place_tools() if not problem else [], "psi_avg60": snap["cpu_pressure_avg60_pct"]}))
     return 0
 
 
@@ -2219,10 +2559,50 @@ def heavy_busy_by_hour(samples: list[dict]) -> dict:
     return {hour: round(sum(v) / len(v), 1) for hour, v in sorted(hours.items())}
 
 
+def number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def run_times(events: list[dict]) -> dict:
+    """Heavy runs submitted on this host, by run_id, grouped by how they were placed: placed_local and
+    placed_remote (placement decided), explicit_remote (--remote), unplaced (no place event: before placement, or
+    with it off). start_s is submit to the command starting, finish_s submit to its end."""
+    runs: dict = {}
+    theirs = {e.get("run_id") for e in events if e.get("source")}  # runs this host took for another one
+    for e in events:
+        if e.get("run_id") and e["run_id"] not in theirs:
+            runs.setdefault(e["run_id"], {}).setdefault(e.get("ev"), []).append(e)
+    groups: dict = {}
+    for evs in runs.values():
+        places, remotes, ends = evs.get("place", []), evs.get("remote", []), evs.get("end", [])
+        admitted = [a for a in evs.get("admit", []) if a.get("pool") == "heavy" and a.get("outcome") == "admitted"]
+        shipped = [r for r in remotes if r.get("target") not in (None, "local") and r.get("path_error") != "refused"]
+        if places:
+            group = "placed_" + str(places[-1].get("decision"))
+        elif shipped:
+            group = "explicit_remote"
+        elif admitted:
+            group = "unplaced"
+        else:
+            continue
+        if shipped and group != "placed_local":
+            parts = [(shipped[-1].get("probe_ms") or 0) / 1000, *(shipped[-1].get(k) for k in
+                                                                  ("upload_s", "start_s", "remote_wait_s"))]
+            start = round(sum(parts), 1) if all(number(x) for x in parts) else None
+        else:
+            start = admitted[-1].get("wait_s") if admitted else None
+        run_s = ends[-1].get("run_s") if ends else None
+        found = groups.setdefault(group, {"start_s": [], "finish_s": []})
+        found["start_s"].append(start)
+        found["finish_s"].append(round(start + run_s, 1) if number(start) and number(run_s) else None)
+    return {group: {key: spread(values) for key, values in found.items()} for group, found in sorted(groups.items())}
+
+
 def metrics_summary(events: list[dict], days: bool = True) -> dict:
     """Aggregates of the events; with days, also `by_day`: the same aggregates per UTC day."""
     by = lambda ev: [e for e in events if e.get("ev") == ev]
     admits, ends, remotes, spawns, samples = by("admit"), by("end"), by("remote"), by("spawn"), by("sample")
+    places = by("place")
     pools = sorted({e.get("pool") for e in admits if e.get("pool")})
     refused = [e for e in admits if e.get("outcome") != "admitted"]
     return {
@@ -2245,6 +2625,9 @@ def metrics_summary(events: list[dict], days: bool = True) -> dict:
                    "path_error": tally(e.get("path_error") for e in remotes),
                    "upload_s": spread([e.get("upload_s") for e in remotes]),
                    "remote_wait_s": spread([e.get("remote_wait_s") for e in remotes])},
+        "place": {"decision": tally(e.get("decision") for e in places), "why": tally(e.get("why") for e in places),
+                  "fallback": tally(e.get("fallback") for e in places if e.get("decision") == "local"),
+                  "runs": run_times(events)},
         "spawn": {"outcomes": tally(e.get("outcome") for e in spawns),
                   "retried": len([e for e in spawns if (e.get("attempt") or 1) > 1]),
                   "since_first_s_started": spread([e.get("since_first_s") for e in spawns
@@ -2296,6 +2679,11 @@ def metrics(args: argparse.Namespace) -> int:
     remote = summary["remote"]
     lines.append(f"Remote: targets {show(remote['target'])}; picks {show(remote['pick'])}; "
                  f"path errors {show(remote['path_error'])}; remote_wait_s {num(remote['remote_wait_s'])}")
+    place = summary["place"]
+    lines.append(f"Placement: {show(place['decision'])}; why {show(place['why'])}; "
+                 f"fallback here {show(place['fallback'])}")
+    for group, times in place["runs"].items():
+        lines.append(f"  {group}: submit to start, s: {num(times['start_s'])}; to end, s: {num(times['finish_s'])}")
     spawn = summary["spawn"]
     lines.append(f"Spawns: {show(spawn['outcomes'])}; retried {spawn['retried']}; "
                  f"first try to start, s: {num(spawn['since_first_s_started'])}")
@@ -2569,11 +2957,16 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--remote", metavar="auto|MACHINE")
+    p.add_argument("--local", action="store_true", help="run here even when another machine could start it sooner")
     p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # always refused, with the reason
     p.add_argument("--time-limit", type=float, metavar="MINUTES", default=settings()["remote_time_limit_minutes"],
                    help="with --remote: end the command after this long")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
+    p = sub.add_parser("where", help="where `gate run CMD` would run now, and why; starts nothing")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p.set_defaults(func=where)
     p = sub.add_parser("remote-v2")  # internal destination protocol for `gate run --remote`
     p.add_argument("op", choices=["probe", "prepare", "upload", "start", "exec", "hold", "job", "poll", "stop", "clean"])
     p.add_argument("run_id")

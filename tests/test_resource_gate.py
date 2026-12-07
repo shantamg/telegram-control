@@ -1956,5 +1956,196 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(out.stdout.splitlines()[2], Path("/proc/self/cgroup").read_text().strip())  # no cgroup namespace
 
 
+class PlacementNeedsTest(unittest.TestCase):
+    """Which commands placement may send elsewhere, and what they need there."""
+
+    def setUp(self):
+        self.top = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.top)
+        subprocess.run(["git", "-C", str(self.top), "init", "-q"], check=True)
+        (self.top / "desk").mkdir()
+
+    def needs(self, command: str, cwd: Path | None = None):
+        try:
+            return gate.placement_needs(command, self.top, cwd or self.top)
+        except gate.Unplaceable as exc:
+            return exc.code
+
+    def test_test_runs_qualify_with_the_tools_they_need(self):
+        cases = {
+            "python3 -m unittest discover -s tests": {"python3"},
+            "cd desk && python3 -m pytest -q": {"python3", "py:pytest"},
+            "CI=1 timeout 600 python3 -m unittest 2>&1 | tail -40": {"timeout", "python3", "tail"},
+            "python3 -m unittest >/dev/null": {"python3"},
+            "bash -c 'cd desk && pytest -x'": {"bash", "pytest"},
+            "cd desk && python3 tests/run.py -q test_status": {"python3"},
+            "node --test": {"node"},
+            "npm test": {"npm", "node"},
+        }
+        for command, wanted in cases.items():
+            self.assertEqual(self.needs(command), wanted, command)
+
+    def test_anything_else_stays_here_with_its_reason(self):
+        cases = {
+            "echo hi": "not_a_test_run",
+            "python3 build.py": "not_a_test_run",
+            "python3 -c 'import x' tests/a.py": "not_a_test_run",
+            "make test": "not_a_test_run",
+            "bash run-tests.sh": "not_a_test_run",
+            "python3 -m unittest > out.txt": "writes_file",
+            "python3 -m unittest | tee out.txt": "not_a_test_run",
+            "cd /home/ubuntu/other && pytest": "path_outside",
+            "pytest --rootdir=/srv/app": "path_outside",
+            "pytest ~/x": "path_outside",
+            "cd .. && pytest": "path_outside",
+            "python3 -m unittest $(ls tests)": "shell",
+        }
+        for command, wanted in cases.items():
+            self.assertEqual(self.needs(command), wanted, command)
+        self.assertEqual(self.needs("cd .. && pytest", cwd=self.top / "desk"), {"pytest"})  # still inside the tree
+
+    def test_node_runs_stay_here_when_the_tree_needs_node_modules(self):
+        (self.top / "package.json").write_text(json.dumps({"devDependencies": {"jest": "1"}}))
+        subprocess.run(["git", "-C", str(self.top), "add", "package.json"], check=True)
+        self.assertEqual(self.needs("npm test"), "node_modules")
+        self.assertEqual(self.needs("python3 -m unittest"), {"python3"})
+
+
+class PlacementTest(unittest.TestCase):
+    """`gate run` without --remote: here when this host admits it, else a machine that qualifies, else here."""
+
+    setUp, home, gate, leftovers = RemoteRunTest.setUp, RemoteRunTest.home, RemoteRunTest.gate, RemoteRunTest.leftovers
+
+    def busy_here(self, **extra):
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "min_mem_available_pct": 101, **extra}))  # every run refused here
+
+    def calls(self) -> list[str]:
+        trace = self.root / "calls.jsonl"
+        return [json.loads(row)["argv"][4] for row in trace.read_text().splitlines()] if trace.exists() else []
+
+    def places(self) -> list[dict]:
+        return [e for e in metric_lines(self.local) if e["ev"] == "place"]
+
+    def setUp_test_file(self):
+        (self.repo / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n"
+                                              "    def test_ok(self):\n        print('ran-the-test')\n")
+
+    def test_a_free_local_slot_runs_here_without_asking_any_machine(self):
+        self.setUp_test_file()
+        done = self.gate("python3 -m unittest -q test_ok")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("ran-the-test", done.stdout)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([(p["decision"], p["why"]) for p in self.places()], [("local", "local_free")])
+
+    def test_a_busy_host_places_a_test_run_on_the_freest_machine_that_qualifies(self):
+        self.setUp_test_file()
+        self.busy_here()
+        done = self.gate("python3 -m unittest -q test_ok 2>&1 | tail -5")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("placed on bot-b, because caller-box has no room (memory ", done.stderr)
+        self.assertIn("ran-the-test", done.stdout)
+        place = self.places()[-1]
+        self.assertEqual((place["decision"], place["why"], place["target"], place["local"]),
+                         ("remote", "local_busy", "bot-b", ["memory"]))
+        self.assertEqual(place["candidates"], {"bot-a": "ok", "bot-b": "ok"})
+        logged = metric_lines(self.local)
+        self.assertIn(("remote", "placed", "bot-b"), [(e["ev"], e.get("pick"), e.get("target")) for e in logged])
+        self.assertIn(("end", "remote:bot-b", 0), [(e["ev"], e.get("placement"), e.get("exit")) for e in logged])
+        self.assertEqual(len({e["run_id"] for e in logged}), 1)
+        self.assertEqual(self.leftovers("bot-b"), [])
+        # The answers are kept for PLACE_RECORD_S: the next placement in that time asks no machine.
+        before = len([c for c in self.calls() if c == "probe"])
+        self.gate("python3 -m unittest -q test_ok")
+        self.assertEqual(len([c for c in self.calls() if c == "probe"]), before)
+
+    def test_a_command_that_does_not_qualify_waits_or_is_refused_here_as_before(self):
+        self.busy_here()
+        done = self.gate("python3 -c 'print(1)'")
+        self.assertEqual((done.returncode, done.stdout), (gate.REFUSED, ""))
+        self.assertIn("stays on caller-box: python3 is not a test runner", done.stderr)
+        self.assertIn("heavy work refused on caller-box", done.stderr)
+        self.assertEqual(self.calls(), [])  # eligibility is decided here, before any machine is asked
+        self.assertEqual([(p["decision"], p["why"], p["fallback"]) for p in self.places()],
+                         [("local", "not_a_test_run", "refuse")])
+
+    def test_no_machine_with_the_tools_or_a_new_runner_means_here(self):
+        self.busy_here()
+        old = {"protocol": 2, "host": "bot-a", "cpus": 2, "heavy_slots": 1, "free": 1, "sandbox": True,
+               "bounded_writes": True}  # a gate from before placement: no tool list
+        (self.bots["bot-a"] / ".local/bin/gate").write_text("#!/bin/sh\necho '" + json.dumps(old) + "'\n")
+        state = self.local / ".local/state/resource-gate"
+        state.mkdir(parents=True, exist_ok=True)
+        lacking = {**old, "host": "bot-b", "tools": ["sh", "python3"], "psi_avg60": 0}
+        (state / "place-bot-b.rec").write_text(json.dumps({"ts": time.time(), "info": lacking, "why": ""}))
+        done = self.gate("python3 -m pytest -q")
+        self.assertEqual(done.returncode, gate.REFUSED, done.stderr)
+        self.assertIn("stays on caller-box: no other machine qualifies (bot-a old_runner, bot-b tool)", done.stderr)
+        self.assertEqual(self.places()[-1]["candidates"], {"bot-a": "old_runner", "bot-b": "tool"})
+
+    def test_a_machine_that_refuses_at_dispatch_sends_the_run_back_here_silently(self):
+        self.setUp_test_file()
+        self.busy_here()
+        bot = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        bot.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "min_mem_available_pct": 101}))  # its gate refuses now
+        state = self.local / ".local/state/resource-gate"
+        state.mkdir(parents=True, exist_ok=True)
+        stale = {"protocol": 2, "host": "bot-a", "cpus": 2, "heavy_slots": 1, "free": 1, "sandbox": True,
+                 "bounded_writes": True, "tools": list(gate.PLACE_TOOLS), "psi_avg60": 0}
+        (state / "place-bot-a.rec").write_text(json.dumps({"ts": time.time(), "info": stale, "why": ""}))
+        done = self.gate("python3 -m unittest -q test_ok", FAKE_HC_MACHINES="bot-a")
+        self.assertEqual((done.returncode, done.stdout), (gate.REFUSED, ""))  # the bot's refusal text is not shown
+        self.assertIn("bot-a could not take it after all (remote_refused); back to caller-box's gate", done.stderr)
+        self.assertEqual([(p["decision"], p["why"]) for p in self.places()],
+                         [("remote", "local_busy"), ("local", "remote_refused")])
+        self.assertNotIn("end", [e["ev"] for e in metric_lines(self.local)])  # it never ran
+        self.assertEqual(json.loads((state / "place-bot-a.rec").read_text())["info"]["free"], 0)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_local_flag_and_placement_off_keep_the_run_here(self):
+        self.busy_here()
+        done = self.gate("--local", "python3 -m unittest")
+        self.assertEqual(done.returncode, gate.REFUSED)
+        self.busy_here(placement="off")
+        done = self.gate("python3 -m unittest")
+        self.assertEqual(done.returncode, gate.REFUSED)
+        self.assertEqual((self.calls(), self.places()), ([], []))
+
+    def test_where_prints_the_decision_and_starts_nothing(self):
+        self.busy_here()
+        done = subprocess.run([sys.executable, str(GATE), "where", "--json", "python3 -m unittest"], cwd=self.repo,
+                              env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        said = json.loads(done.stdout)
+        self.assertEqual((said["decision"], said["target"], said["why"]), ("remote", "bot-b", "local_busy"))
+        self.assertEqual(set(self.calls()), {"probe"})
+        self.assertEqual(metric_lines(self.local), [])
+        done = subprocess.run([sys.executable, str(GATE), "where", "echo hi"], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertIn("Runs here, on caller-box: it starts no test run.", done.stdout)
+        self.assertIn("Here: queue with --wait, else refuse.", done.stdout)
+
+
+class RunTimesTest(unittest.TestCase):
+    def test_runs_are_timed_from_submit_and_grouped_by_placement(self):
+        ev = lambda ev, run, **f: {"ev": ev, "run_id": run, **f}
+        events = [
+            ev("admit", "a", pool="heavy", outcome="admitted", wait_s=300), ev("end", "a", run_s=60),  # before
+            ev("place", "b", decision="local"), ev("admit", "b", pool="heavy", outcome="admitted", wait_s=0),
+            ev("end", "b", run_s=60),
+            ev("place", "c", decision="remote"), ev("remote", "c", target="bot", probe_ms=1000, upload_s=2,
+                                                       start_s=1, remote_wait_s=1, path_error="none"),
+            ev("end", "c", run_s=50),
+            ev("admit", "d", pool="heavy", outcome="admitted", wait_s=0), ev("end", "d", source="other-host"),
+        ]
+        times = gate.run_times(events)
+        self.assertEqual(set(times), {"unplaced", "placed_local", "placed_remote"})
+        self.assertEqual((times["unplaced"]["start_s"]["p50"], times["unplaced"]["finish_s"]["p50"]), (300, 360))
+        self.assertEqual((times["placed_remote"]["start_s"]["p50"], times["placed_remote"]["finish_s"]["p50"]), (5.0, 55.0))
+        self.assertEqual(times["placed_local"]["finish_s"]["n"], 1)
+
+
+
 if __name__ == "__main__":
     unittest.main()
