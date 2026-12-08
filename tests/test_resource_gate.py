@@ -1011,6 +1011,17 @@ if on in os.environ.get("FAKE_HC_DOWN", "").split(","):
     sys.exit("hc: machine is not connected")
 home = os.path.join(os.environ["FAKE_HC_ROOT"], "m", on)
 env = {**os.environ, "HOME": home}
+if args[5:7] == ["probe", "-"] and on == os.environ.get("FAKE_HC_OPENS"):
+    first = os.path.join(home, "first-probe")
+    try:
+        with open(first, "x"):
+            pass
+    except FileExistsError:
+        pass
+    else:
+        print(json.dumps({"protocol": 2, "sandbox": True, "bounded_writes": True,
+                          "free": 0, "heavy_slots": 1, "cpus": 8}))
+        sys.exit(0)
 with open(os.path.join(os.environ["FAKE_HC_ROOT"], "calls.jsonl"), "a") as trace:
     trace.write(json.dumps({"argv": args[1:], "stdin": piped}) + "\n")
 sys.exit(subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL).returncode)
@@ -1245,7 +1256,32 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("running on bot-b:", done.stderr)  # bot-a's only slot is held
         down = self.gate("--remote", "auto", "echo local", FAKE_HC_DOWN="bot-b")
         self.assertEqual((down.returncode, down.stdout), (1, ""))
-        self.assertIn("no free heavy slot on bot-a, bot-b", down.stderr)
+        self.assertIn("bot-a: no free heavy slot (0 of 1): 1 of 1 heavy slots held", down.stderr)
+        self.assertIn("bot-b: exit 1: hc: machine is not connected", down.stderr)
+
+    def test_auto_ignores_stale_wait_markers_when_counting_free_slots(self):
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "remote_order": ["bot-a"]}))
+        state = self.bots["bot-a"] / ".local/state/resource-gate"
+        state.mkdir(parents=True)
+        pid = os.getpid()
+        marker = state / f"wait-{pid}.json"
+        marker.write_text(json.dumps({"pool": "wait:heavy", "pid": pid, "started": 1}))
+        os.utime(marker, (1, 1))
+        done = self.gate("--remote", "auto", "echo ran")
+        self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+        self.assertIn("running on bot-a:", done.stderr)
+
+    def test_auto_wait_checks_again_when_a_remote_slot_opens(self):
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "remote_order": ["bot-a"],
+                                      "heavy_slots": 1, "min_mem_available_pct": 101,
+                                      "wait_poll_s": 0.1}))
+        done = self.gate("--remote", "auto", "--wait", "--max-wait", "2", "--pool", "heavy",
+                         "echo ran", FAKE_HC_OPENS="bot-a")
+        self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+        self.assertIn("running on bot-a:", done.stderr)
+        self.assertIn("bot-a: no free heavy slot", done.stderr)
 
     def test_the_command_sees_a_clean_environment(self):
         done = self.gate("--remote", "bot-a", "--", "env")

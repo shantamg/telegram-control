@@ -34,6 +34,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable
 
 HOME = Path.home()
 STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resource-gate"
@@ -815,6 +816,11 @@ def run(args: argparse.Namespace) -> int:
         return 1
     if args.remote:
         return run_remote(args, command)
+    return run_local(args, command)
+
+
+def run_local(args: argparse.Namespace, command: list[str],
+              retry_remote: Callable[[], Callable[[], int] | None] | None = None) -> int:
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
     if OFF.exists() or held_by_ancestor():
@@ -835,7 +841,9 @@ def run(args: argparse.Namespace) -> int:
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
         return REFUSED
     if fd is None:
-        fd = wait_for(pool, record, cfg, reasons, args.max_wait, text)
+        fd = wait_for(pool, record, cfg, reasons, args.max_wait, text, retry_remote)
+        if callable(fd):
+            return fd()
         if fd is None:
             return REFUSED
     marker.unlink(missing_ok=True)
@@ -887,7 +895,8 @@ def install_slices() -> list[str]:
 
 
 def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None,
-             command: str) -> int | None:
+             command: str,
+             retry_remote: Callable[[], Callable[[], int] | None] | None = None) -> int | Callable[[], int] | None:
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
@@ -907,6 +916,10 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
                 return fd
+            if retry_remote and (deadline is None or time.time() < deadline):
+                ready = retry_remote()
+                if ready is not None and (deadline is None or time.time() < deadline):
+                    return ready
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
@@ -1095,20 +1108,21 @@ SANDBOX_ETC = ["passwd", "group", "hosts", "resolv.conf", "nsswitch.conf", "loca
                "alternatives", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "os-release", "mime.types"]
 
 
-def hc_exec(machine: str, argv: list[str], stdin: bytes | None = None, timeout: int = 60) -> subprocess.CompletedProcess:
+def hc_exec(machine: str, argv: list[str], stdin: bytes | None = None, timeout: int = 60,
+            *, grace: int = 30) -> subprocess.CompletedProcess:
     command = [hc_command(), "exec", "--on", machine, "--timeout", str(timeout), *(["-i"] if stdin is not None else []), "--", *argv]
     try:
-        return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout + 30,
+        return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout + grace,
                               stdin=None if stdin is not None else subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(command, 255, b"", str(exc).encode())
 
 
 def remote_side(machine: str, run_id: str, op: str, *args: str, data: bytes | None = None,
-                timeout: int = 60) -> subprocess.CompletedProcess:
+                timeout: int = 60, grace: int = 30) -> subprocess.CompletedProcess:
     """Invoke the destination's installed gate. Keep the transport shell static."""
     return hc_exec(machine, ["sh", "-c", 'exec "$HOME/.local/bin/gate" remote-v2 "$@"',
-                             "sh", op, run_id, *args], data, timeout)
+                             "sh", op, run_id, *args], data, timeout, grace=grace)
 
 
 def installed_remote_command(op: str, run_id: str, *args: str) -> list[str]:
@@ -1125,9 +1139,9 @@ def machines() -> list[str] | None:
         return None
 
 
-def probe(machine: str) -> tuple[dict | None, str]:
+def probe(machine: str, quick: bool = False) -> tuple[dict | None, str]:
     """(free heavy slots and CPUs, "") or (None, why the machine cannot take a sandboxed run)."""
-    done = remote_side(machine, "-", "probe", timeout=30)
+    done = remote_side(machine, "-", "probe", timeout=3 if quick else 30, grace=0 if quick else 30)
     why = done.stderr.decode(errors="replace").strip().splitlines()
     try:
         found = json.loads(done.stdout.decode().strip().splitlines()[-1])
@@ -1144,7 +1158,7 @@ def probe(machine: str) -> tuple[dict | None, str]:
     return found, ""
 
 
-def pick_machine(wanted: str, prefer_browser: bool = False) -> tuple[str | None, str, bool]:
+def pick_machine(wanted: str, prefer_browser: bool = False, *, quick: bool = False) -> tuple[str | None, str, bool]:
     """Return the machine, explanation and whether local fallback is allowed.
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
@@ -1159,7 +1173,7 @@ def pick_machine(wanted: str, prefer_browser: bool = False) -> tuple[str | None,
     if not candidates:
         return None, "no other machine is connected", True
     with ThreadPoolExecutor(len(candidates)) as pool:
-        found = dict(zip(candidates, pool.map(probe, candidates)))
+        found = dict(zip(candidates, pool.map(lambda m: probe(m, quick), candidates)))
     usable = {m: info for m, (info, _why) in found.items() if info}
     if not usable:
         return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False
@@ -1173,7 +1187,16 @@ def pick_machine(wanted: str, prefer_browser: bool = False) -> tuple[str | None,
     if order:
         best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
         if best is None:
-            return None, f"no free heavy slot on {', '.join(order)} (remote_order), or unreachable", len(usable) == len(candidates)
+            notes = []
+            for m, (info, why) in found.items():
+                if m in usable:
+                    why = f"no free heavy slot (0 of {info['heavy_slots']})"
+                    if isinstance(info.get("unavailable"), str) and info["unavailable"]:
+                        why += f": {info['unavailable']}"
+                elif info:
+                    why = "does not advertise the browser profile"
+                notes.append(f"{m}: {why}")
+            return None, "; ".join(notes), len(usable) == len(candidates)
     else:
         best = max(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]))
     selected = usable[best]
@@ -1236,15 +1259,29 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     if args.net:  # bwrap --share-net would share the host's network, EC2 metadata service and role credentials included
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
-    top, repo, payload = worktree_payload()
+    workspace = worktree_payload()
     machine, note, local_fallback = pick_machine(args.remote, prefer_browser=args.needs == "browser")
     if machine is None and (args.remote != "auto" or not local_fallback):
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
         return 1
     if machine is None:
-        print(f"gate: no remote run ({note}); running on {HOST}'s gate instead.", file=sys.stderr)
-        args.remote = None
-        return run(args)
+        def retry_remote() -> Callable[[], int] | None:
+            target, detail, _ = pick_machine("auto", prefer_browser=args.needs == "browser", quick=True)
+            if target is None:
+                return None
+            return lambda: ship_remote(args, text, workspace, target, detail)
+
+        retry = retry_remote if args.wait and any(m != HOST for m in settings()["remote_order"]) else None
+        fallback = (f"trying {HOST}'s gate and rechecking remotes while queued"
+                    if retry else f"running on {HOST}'s gate instead")
+        print(f"gate: no remote run ({note}); {fallback}.", file=sys.stderr)
+        return run_local(args, command, retry)
+    return ship_remote(args, text, workspace, machine, note)
+
+
+def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str, bytes],
+                machine: str, note: str) -> int:
+    top, repo, payload = workspace
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
     spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
@@ -1716,8 +1753,13 @@ def remote_support_problem() -> str:
 def remote_probe() -> int:
     cfg = settings()
     held = leases()
-    busy = len([l for l in held if l["pool"] in ("heavy", "wait:heavy")])
-    free = 0 if overloads(snapshot(), cfg, "heavy") else max(0, int(cfg["heavy_slots"]) - busy)
+    active = sum(l["pool"] == "heavy" for l in held)
+    waiting = sum(l["pool"] == "wait:heavy" and polling(l["pid"], cfg) for l in held)
+    reasons = overloads(snapshot(), cfg, "heavy")
+    slots = int(cfg["heavy_slots"])
+    free = 0 if reasons else max(0, slots - active - waiting)
+    if not free:
+        reasons.append(f"{active} of {slots} heavy slots held, {waiting} active heavy waiters")
     problem = remote_support_problem()
     cache = playwright_cache()
     browser = cache is not None and any(
@@ -1726,9 +1768,9 @@ def remote_probe() -> int:
                         "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell")
         for binary in cache.glob(pattern)
     )
-    print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]),
+    print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": slots,
                       "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True,
-                      "browser": browser}))
+                      "browser": browser, "unavailable": "; ".join(reasons)}))
     return 0
 
 
