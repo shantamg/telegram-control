@@ -111,6 +111,21 @@ class HerdrSpawnTest(unittest.TestCase):
             self.assertEqual(argv[-7:], ["--model", "fable", "--effort", "high", "--", "claude", "Do work"])
             self.assertFalse((folder / "hc.json").exists())
 
+    def test_read_scope_uses_gate_even_without_an_account_or_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            binary = folder / "home/.local/bin"
+            binary.mkdir(parents=True)
+            for tool in ("hc", "gate"):
+                (binary / tool).write_text(self.STUB)
+                (binary / tool).chmod(0o755)
+            root = str(folder / "new desk")
+            result = self.run_spawn(folder, "", "--agent", "claude", "--allow-read", root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            argv = json.loads((folder / "gate.json").read_text())
+            self.assertEqual(argv[-5:], ["--allow-read", root, "--", "claude", "Do work"])
+            self.assertFalse((folder / "hc.json").exists())
+
     def test_plain_launch_asks_the_account_launcher_first(self):
         for verdict in (0, 2):
             with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as directory:

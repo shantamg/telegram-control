@@ -40,7 +40,9 @@ class UnattendedClaudeTest(unittest.TestCase):
             desk = Path(temp).resolve() / "new desk"
             desk.mkdir()
             (desk / "DESK.md").write_text("# New desk")
-            argv = herdr_accounts.unattended_claude(self.TEMPLATE, str(desk))
+            base = herdr_accounts.unattended_claude(self.TEMPLATE)
+            argv = herdr_accounts.unattended_claude(base, str(desk))
+            self.assertEqual(herdr_accounts.unattended_claude(argv, str(desk)), argv)
         self.assertEqual(argv.count("--settings"), 1)
         self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {
             "skillOverrides": {"auto-mode-setup": "off"},

@@ -669,6 +669,28 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("--effort for claude", refused.stderr)
 
+    def test_capacity_launch_passes_one_claude_desk_read_root(self):
+        launch = self.capacity_launch()
+        self.account_host()
+        home = Path(self.env["HOME"]).resolve()
+        root = home / "desks" / "other"
+        hc = home / ".local/bin/hc"
+        request = home / "request.json"
+        reply = json.dumps({"id": 1, "result": {"address": "t1"}})
+        hc.write_text("#!/bin/sh\n[ \"$1\" = connect ] || exit 4\n"
+                      f"cat > \"$HOME/request.json\"\nprintf '%s\\n' '{reply}'\n")
+        for agent, scope in (("codex", root), ("claude", root.with_name("oth*"))):
+            denied = self.gate(*launch[:-2], "--allow-read", str(scope), "--", agent, "Do work")
+            self.assertEqual(denied.returncode, 2, denied.stderr)
+            self.assertIn("--allow-read", denied.stderr)
+            self.assertFalse(request.exists())
+        allowed = self.gate(*launch[:-2], "--allow-read", str(root), *launch[-2:], "Do work")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        sent = json.loads(request.read_text())
+        self.assertEqual(sent["method"], "terminal.run")
+        self.assertEqual(sent["params"]["argv"], ["claude", "Do work"])
+        self.assertEqual(sent["params"]["env"], {"HERDR_AGENT_ALLOW_READ": str(root)})
+
     def test_launch_spawn_refuses_personal_at_a_cut_over_desk(self):
         launch = self.capacity_launch()
         self.account_host(signed_in=False)
