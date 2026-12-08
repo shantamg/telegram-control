@@ -35,6 +35,27 @@ class UnattendedClaudeTest(unittest.TestCase):
         self.assertEqual(herdr_accounts.unattended_claude(["codex", "claude-task"]), ["codex", "claude-task"])
 
 
+    def test_desk_read_is_the_only_permission_added(self):
+        with tempfile.TemporaryDirectory() as temp:
+            desk = Path(temp).resolve() / "new desk"
+            desk.mkdir()
+            (desk / "DESK.md").write_text("# New desk")
+            argv = herdr_accounts.unattended_claude(self.TEMPLATE, str(desk))
+        self.assertEqual(argv.count("--settings"), 1)
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {
+            "skillOverrides": {"auto-mode-setup": "off"},
+            "permissions": {"allow": [f"Read(/{desk}/**)"]},
+        })
+
+    def test_glob_in_desk_name_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            desk = Path(temp).resolve() / "desk*"
+            desk.mkdir()
+            (desk / "DESK.md").write_text("# New desk")
+            with self.assertRaises(ValueError):
+                herdr_accounts.unattended_claude(self.TEMPLATE, str(desk))
+
+
 class BoundLaunchTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
