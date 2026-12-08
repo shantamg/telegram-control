@@ -963,6 +963,25 @@ def check_spawn(args: argparse.Namespace) -> int:
     return 0
 
 
+def account_support():
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "herdr_accounts.py").is_file():
+        root = HOME / ".local/share/telegram-control/app"
+    sys.path.insert(0, str(root))
+    import herdr_accounts
+    return herdr_accounts
+
+
+def account_status(args):
+    try:
+        status = account_support().named_status(args.account, args.agent)
+    except (ValueError, OSError, ImportError, subprocess.SubprocessError) as exc:
+        print(f"gate account-status: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(status))
+    return 0
+
+
 def launch_spawn(args: argparse.Namespace) -> int:
     """Serialize local capacity checks through the end of terminal startup."""
     if not re.fullmatch(r"[a-z0-9_-]{1,32}", args.name) or args.name.startswith("-"):
@@ -991,11 +1010,24 @@ def launch_spawn(args: argparse.Namespace) -> int:
             print(refusal("spawn", reasons, "", cfg), file=sys.stderr)
             return REFUSED
         try:
-            code = subprocess.run(argv, timeout=150).returncode
+            if args.account:
+                launch = account_support().launch_named
+                parent = os.environ.get("HC_TERMINAL_ID") or None
+                print(json.dumps(launch(args.account, args.agent, args.task, args.name,
+                                        args.cwd, parent, args.outlive_parent)))
+                code = 0
+            else:
+                accounts = account_support()
+                environ = {k: v for k, v in os.environ.items() if k != accounts.PINNED_HOME}
+                accounts.check_launch(args.agent, Path(args.cwd), environ)
+                code = subprocess.run(argv, timeout=150).returncode
         except subprocess.TimeoutExpired:
             print(f"gate: launch timed out on {HOST}; check Herdr for the terminal before retrying.",
                   file=sys.stderr)
             return 124
+        except (ValueError, OSError, ImportError, subprocess.SubprocessError) as exc:
+            print(f"gate launch-spawn: {exc}", file=sys.stderr)
+            return 2
         return 128 - code if code < 0 else code
 
 
@@ -2128,7 +2160,12 @@ def main() -> int:
     p.add_argument("--outlive-parent", action="store_true")
     p.add_argument("agent", choices=["claude", "codex"])
     p.add_argument("task")
+    p.add_argument("--account")
     p.set_defaults(func=launch_spawn)
+    p = sub.add_parser("account-status", help="query the CLI sign-in status for a named profile")
+    p.add_argument("account")
+    p.add_argument("agent", choices=("claude", "codex"))
+    p.set_defaults(func=account_status)
     p = sub.add_parser("wait")
     p.add_argument("what", choices=["spawn"])
     p.set_defaults(func=wait_spawn)

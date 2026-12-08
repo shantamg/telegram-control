@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from herdr_history import ADDRESS, HistoryError, PLACEMENT_LABELS, PROVIDER_HOME, SESSION_ID
 from herdr_history import hc_command, result, rpc
-from herdr_accounts import PINNED_HOME, unattended_claude
+from herdr_accounts import PINNED_HOME, launch_profile, unattended_claude
 
 
 def core(method, **params):
@@ -21,14 +21,22 @@ def core(method, **params):
 
 
 def agent_command(kind, identity, template):
-    wrapper = Path.home() / ".local/bin" / kind
-    binary = str(wrapper) if os.access(wrapper, os.X_OK) else shutil.which(kind)
-    if not binary:
-        raise HistoryError(f"Install the {kind} CLI on this machine first.")
+    """The resume command, started through the account launcher like every Herdr agent.
+
+    Claude goes through herdr-account; the installed Codex wrapper hands itself to
+    the same launcher. Either applies the pinned home and the desk's account policy.
+    """
+    local = Path.home() / ".local/bin"
+    launcher = local / ("herdr-account" if kind == "claude" else "codex")
+    if not os.access(launcher, os.X_OK):
+        raise HistoryError(f"Install the Herdr launchers (deploy/herdr-host.py install): {launcher} is missing.")
     role_args = [f"--herdr-{template[6:]}"] if kind == "codex" and template in {"codex-review", "codex-writer"} else []
     if kind == "claude":
-        return unattended_claude([binary, "--resume", identity])
-    return [binary, *role_args, "resume", identity]
+        binary = str(local / kind) if os.access(local / kind, os.X_OK) else shutil.which(kind)
+        if not binary:
+            raise HistoryError("Install the claude CLI on this machine first.")
+        return [str(launcher), kind, *unattended_claude([binary, "--resume", identity])]
+    return [str(launcher), *role_args, "resume", identity]
 
 
 def saved_layout(labels):
@@ -97,9 +105,12 @@ def resume(target, defer_foreign_parent=False):
             raise HistoryError(f"The original {kind} configuration directory is unavailable.")
         carried["agent.config_dir"] = config_dir
         environment[PROVIDER_HOME[kind]] = config_dir
-    if kind == "codex":
-        # The Codex wrapper would otherwise apply the directory's current binding.
-        environment[PINNED_HOME] = config_dir or ""
+    if "desk.account" in labels:
+        carried["desk.account"] = labels["desk.account"]
+    # The launcher would otherwise apply the directory's current binding.
+    environment[PINNED_HOME] = config_dir or ""
+    # Refuse here, before a terminal exists, what the launcher would refuse at exec.
+    launch_profile(kind, Path(old["cwd"]), environment)
     template = old.get("template") or labels.get("agent.template")
     if template in {"codex-review", "codex-writer"}:
         carried["agent.template"] = template
