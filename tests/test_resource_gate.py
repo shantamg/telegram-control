@@ -1015,7 +1015,7 @@ fi
         self.env.update(PATH=f"{bindir}:{self.env['PATH']}", JOB_MESSAGES=str(self.events),
                         JOB_MISSING=str(self.missing))
 
-    def supervised(self, seconds):
+    def supervised(self, seconds, *, leader_exits=False):
         loader = (
             "import importlib.util, sys; "
             f"s = importlib.util.spec_from_file_location('gate', {str(GATE)!r}); "
@@ -1031,7 +1031,7 @@ fi
             f"    pathlib.Path({str(self.ready)!r}).touch()\n"
             "    time.sleep(4)\n"
             f"    pathlib.Path({str(self.survived)!r}).touch()\n"
-            "else: time.sleep(4)\n"
+            + ("" if leader_exits else "else: time.sleep(4)\n")
         )
         proc = subprocess.Popen([sys.executable, "-c", loader, "run", "--wait", "--pool", "job",
                                  "--job-lifetime", str(seconds), "--name", "poller", "--",
@@ -1045,9 +1045,9 @@ fi
             time.sleep(0.01)
         return proc
 
-    def assert_stopped(self, proc, code, reason):
+    def assert_stopped(self, proc, code, reason, *, term_count=2):
         self.assertEqual(proc.wait(timeout=4), code)
-        self.assertEqual(len(list(self.term.parent.glob("term*"))), 2)
+        self.assertEqual(len(list(self.term.parent.glob("term*"))), term_count)
         self.assertIn(f"send t9z gate job poller: {reason}", self.events.read_text())
         self.assertEqual(json.loads(self.gate("status", "--json").stdout)["leases"], [])
         self.assertFalse(self.survived.exists())
@@ -1055,6 +1055,10 @@ fi
     def test_job_lifetime_terminates_group_and_releases_lease(self):
         proc = self.supervised(1)
         self.assert_stopped(proc, 124, "maximum lifetime expired")
+
+    def test_job_lifetime_outlasts_the_original_command(self):
+        proc = self.supervised(1, leader_exits=True)
+        self.assert_stopped(proc, 124, "maximum lifetime expired", term_count=1)
 
     def test_status_requests_shutdown_when_holder_disappears(self):
         proc = self.supervised(20)

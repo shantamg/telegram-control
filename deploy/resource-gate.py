@@ -930,7 +930,8 @@ def supervise_job(argv, env, record, deadline):
     if time.monotonic() >= deadline:
         tell_job_holder(record, "maximum lifetime expired")
         return 124
-    child = subprocess.Popen(argv, env=env, start_new_session=True)
+    runner = [sys.executable, str(Path(__file__).resolve()), "job-command", *argv]
+    child = subprocess.Popen(runner, env=env, start_new_session=True)
     while True:
         # Leave the leader unreaped during shutdown so its group ID cannot
         # be reused before the final signal.
@@ -955,6 +956,28 @@ def supervise_job(argv, env, record, deadline):
             return 128 - code if code < 0 else code
         except subprocess.TimeoutExpired:
             continue
+
+
+
+def job_command(argv):
+    """Lead the job's group until the command and its group members have exited."""
+    leader = os.getpid()
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda _number, _frame: None)
+    code = subprocess.call(argv)
+    while True:
+        # The process listing runs in its own group. Ignore zombies, which
+        # already exited and may wait indefinitely for their parent to reap.
+        try:
+            listing = subprocess.run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True,
+                                     text=True, timeout=3, check=True, start_new_session=True)
+        except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            time.sleep(0.2)
+            continue  # keep the group alive for the supervisor's deadline
+        if not any(len(fields) == 3 and fields[0] != str(leader) and fields[1] == str(leader)
+                   and not fields[2].startswith("Z") for fields in map(str.split, listing.stdout.splitlines())):
+            return 128 - code if code < 0 else code
+        time.sleep(0.2)
 
 
 # Heavy work runs below the agents and Herdr, so they keep the CPU under contention.
@@ -2251,6 +2274,10 @@ def uninstall(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["job-command"]:
+        if os.getpgrp() != os.getpid() or len(sys.argv) < 3:
+            return 2
+        return job_command(sys.argv[2:])
     parser = argparse.ArgumentParser(prog="gate", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("run")
