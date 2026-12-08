@@ -3646,19 +3646,24 @@ and runs CMD there, in that host's own gate:
   (default: workflow-desks, telegram-control, resource-guard, herdr-flow,
   limits-dashboard); anything else exits 1 before contacting a machine.
 - **Which machine:** `auto` probes every connected `hc machine` in parallel
-  and picks the most free heavy slots (slots minus holders and waiters, 0 when
-  overloaded), then the most CPUs. A machine without a working sandbox or an
-  installed gate is unusable. With `remote_order` set in the gate config (a
+  and picks the most free heavy slots (slots minus holders and waiters with
+  fresh heartbeats, 0 when overloaded), then the most CPUs. A machine without a
+  working sandbox or an installed gate is unusable. With `remote_order` set in the gate config (a
   list of machines; empty by default, because the repo names no machine),
   `auto` instead takes the first listed machine with a free heavy slot and
-  otherwise runs on the local gate; a `remote_order` naming only this machine
-  means no remote machine. hq-bot sets `["mmc-bot", "lovely-bot"]`:
+  otherwise tries the local gate. It reports each destination's refusal or
+  lack of capacity. With `--wait`, a caller queued locally checks the listed
+  machines again on each poll and leaves the local queue if one has a free
+  slot. A `remote_order` naming only this machine means no remote machine.
+  hq-bot sets `["mmc-bot", "lovely-bot"]`:
   the desk suite took 124 s on mmc-bot (m7i) against 321 s on lovely-bot
   (t3a). With no connected destination, or when every configured destination
   validates but is busy, `auto` can use the local gate. If destination checks
   fail and no compatible destination can take the job, it refuses. A named
   machine always refuses on failure. A host names itself by its desk machine
   name (`~/.config/desk/machine`) or its hostname.
+  The fake-transport tests cover a remote slot opening during a local wait,
+  a stale waiter on a destination, and separate busy and unreachable messages.
 - **Browser jobs:** `--needs browser` with `--remote auto` first considers
   compatible hosts with both a free heavy slot and an executable Chromium or
   Chromium headless shell in their Playwright cache. It ranks those hosts by
