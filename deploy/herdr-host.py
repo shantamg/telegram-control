@@ -320,6 +320,16 @@ def terminal_path(home: Path) -> dict:
             "local_bin": local_bin, "server_path": path}
 
 
+def speech_findings(home: Path, *, receiver: bool) -> dict | None:
+    """The receiver transcribes voice notes, so its speech runtime must be whole.
+    A peer never transcribes, so it is not checked."""
+    if not receiver or sys.platform == "darwin":
+        return None
+    sys.path.insert(0, str(ROOT))
+    import speech_runtime
+    return speech_runtime.report(speech_runtime.linux_speech_dir(home))
+
+
 def check(host: Path) -> dict:
     _, deploy, bridge = base_paths(host)
     settings = bridge / "herdr-relay.json"
@@ -346,6 +356,9 @@ def check(host: Path) -> dict:
         handler = Path(settings["handler_path"])
         info["incoming_handler"] = str(handler)
         tools["incoming_handler"] = handler == app / "on_message.py" and handler.is_file()
+    speech = speech_findings(host, receiver=settings is not None)
+    if speech is not None:
+        info["speech"] = speech
     if relay.get("hub"):
         info["hub"] = relay["hub"]
     if relay.get("peers"):
@@ -399,6 +412,11 @@ def main() -> int:
               "Agents started through the Herdr launcher add it; plain shells do not. "
               "Start the hc server from a login shell to fix it at the source.", file=sys.stderr)
         return 4
+    if not result.get("speech", {}).get("ok", True):
+        print("This receiver's speech runtime is incomplete. Missing: "
+              + "; ".join(result["speech"]["missing"]), file=sys.stderr)
+        if args.command == "check":
+            return 5
     return 0
 
 

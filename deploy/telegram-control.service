@@ -11,6 +11,10 @@ ExecStartPre=/usr/bin/test -s %h/.config/telegram-bridge/bot-token
 ExecStart=/usr/bin/python3 %h/.local/share/telegram-control/app/telegram_control.py run --agent-workers 1
 Restart=always
 RestartSec=5
+# The kernel may kill one process here when the machine runs out of memory:
+# the voice transcriber volunteers for it (oom_score_adj 1000). Keep the rest
+# of the service running; the default, stop, ends every turn in flight.
+OOMPolicy=continue
 UMask=0077
 
 [Install]

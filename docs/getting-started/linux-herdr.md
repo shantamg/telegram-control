@@ -14,6 +14,10 @@ named `venv` with `sherpa-onnx` and `piper-tts`. Put the four files from
 (`encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx` and `tokens.txt`)
 alongside a Piper voice model named `voice.onnx` and its `voice.onnx.json`.
 The configured voice speed applies to that model.
+`deploy/herdr-host.py check` exits 5 on a receiver missing any of these, and
+`telegram_control.py status` reports `"healthy": false` with the missing
+pieces under `speech_runtime`. A voice note that arrives while the runtime is
+missing is kept and transcribed once it is fixed.
 
 From the checkout, run `python3 telegram_bridge.py setup` to pair over hidden
 input, then `python3 telegram_control.py install-skills`. If the bot was already
@@ -29,6 +33,11 @@ old receiver drains and stops.
 Copy `deploy/telegram-control.service` to `~/.config/systemd/user/`, then run
 `systemctl --user daemon-reload` and
 `systemctl --user enable --now telegram-control.service` on the sole receiver.
+The unit sets `OOMPolicy=continue`: if the machine runs out of memory, the
+kernel takes the voice transcriber (it volunteers with `oom_score_adj` 1000)
+and the rest of the service keeps running; the note is retried. An older copy
+of the unit lacks that line, and there an out-of-memory kill stops the whole
+service and every turn in flight.
 Authorize a private forum with the bot as a topics admin and bind it to the
 project's folder on the receiver. For a local agent in that folder, ask it to
 continue in Telegram or to send a voice note. The helper returns the topic link.

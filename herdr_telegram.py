@@ -1494,9 +1494,16 @@ def forward_input(
     key = f"herdr-turn:{job_id}"
     previous = read_state(store, key)
     if previous is not None:
+        # A handler stopped mid-turn left this turn reserved. Resume it from
+        # what is known: delivered, never typed, or possibly typed.
         if previous.get("delivery_status"):
             return previous["delivery_status"]
-        raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
+        if previous.get("reply_queued"):
+            return "Delivered to Herdr."
+        if previous.get("phase") != "reserved":
+            raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
+        # Nothing reached the pane: release the turn and deliver it now.
+        store.connection.execute("DELETE FROM controller_state WHERE key = ?", (key,))
     if (
         store.resolve_surface_binding_by_id(binding.binding_id) != binding
         or store.resolve_forum_workspace(binding.chat_id) is None
@@ -1512,10 +1519,14 @@ def forward_input(
         "voice": voice,
         "message_id": message_id,
         "created_at": time.time(),
+        "text": text,
+        # "reserved" until just before the pane is typed into; then
+        # "delivering", whose outcome a stopped handler cannot know.
+        "phase": "reserved",
     }
     if not reserve_state(store, key, state):
         raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
-    machine, separator, address = terminal.address.partition("/")
+    machine, separator, _ = terminal.address.partition("/")
     peer = relay_configuration()["peers"][machine] if separator else None
     script = peer["script"] if peer else str(SCRIPT)
     command = shlex.join(["/usr/bin/python3", script, "reply", f"{job_id}:{nonce}"])
@@ -1534,18 +1545,9 @@ def forward_input(
         "Then give the same reply normally here. Never include the reply command or ticket in your answer. "
         "The reply command is scoped to this particular message."
     )
+    write_state(store, key, {**state, "phase": "delivering"})
     try:
-        if peer:
-            result = relay_call(peer["ssh"], {
-                "action": "deliver",
-                "address": address,
-                "target_id": terminal.target_id.split("/", 1)[1],
-                "prompt": prompt,
-            })
-            if result.get("delivery") != "sent":
-                raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
-        else:
-            result = deliver_prompt(terminal, prompt)
+        result = deliver_to_terminal(terminal, prompt)
     except HerdrBusy:
         # Nothing reached the pane, so release the turn for the next attempt.
         store.connection.execute("DELETE FROM controller_state WHERE key = ?", (key,))
@@ -1569,6 +1571,60 @@ def forward_input(
         (status, key),
     )
     return status
+
+
+def deliver_to_terminal(terminal: Terminal, prompt: str) -> dict:
+    """Type a prompt into a local terminal or one on a relay peer."""
+    machine, separator, address = terminal.address.partition("/")
+    if not separator:
+        return deliver_prompt(terminal, prompt)
+    result = relay_call(relay_configuration()["peers"][machine]["ssh"], {
+        "action": "deliver",
+        "address": address,
+        "target_id": terminal.target_id.split("/", 1)[1],
+        "prompt": prompt,
+    })
+    if result.get("delivery") != "sent":
+        raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
+    return result
+
+
+def announce_waiting_voice(
+    store: DurableStore,
+    binding: SurfaceBinding,
+    job_id: int,
+    note: str,
+    key_prefix: str = "herdr-voice-wait",
+) -> bool:
+    """Tell the linked agent, once per key, about a voice note's transcription.
+
+    Best effort: a busy or unreachable agent is tried again on the job's next
+    retry, and the transcript itself still arrives through forward_input.
+    """
+    key = f"{key_prefix}:{job_id}"
+    if read_state(store, key) is not None:
+        return True
+    try:
+        deliver_to_terminal(linked_terminal(binding), note)
+    except (StoreError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Waiting voice note not announced yet: {exc}", file=sys.stderr, flush=True)
+        return False
+    reserve_state(store, key, {"announced_at": time.time()})
+    return True
+
+
+def announce_voice_given_up(store: DurableStore, payload: dict, job_id: int, note: str) -> bool:
+    """Tell a Herdr topic's agent that its voice note will not be retried."""
+    message = payload.get("message") or {}
+    try:
+        chat_id = int((message.get("chat") or {})["id"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    thread = message.get("message_thread_id")
+    binding = store.resolve_surface_binding(chat_id, int(thread) if thread is not None else None)
+    if binding is None or binding.target_type != TARGET_TYPE:
+        return False
+    return announce_waiting_voice(store, binding, job_id, note, key_prefix="herdr-voice-gave-up")
 
 
 def deliver_prompt(terminal: Terminal, prompt: str) -> dict:

@@ -35,6 +35,7 @@ import herdr_photos
 import provider_adapters
 import provider_defaults
 import router_contract
+import speech_runtime
 import telegram_bridge as bridge
 import telegram_formatting
 import telegram_help
@@ -109,6 +110,10 @@ def control_message(text: str) -> str:
 def handoff_message(project_name: str, text: str) -> str:
     """Render a visible Control → project handoff."""
     return f"{CONTROL_SPEAKER} → {project_name}\n\n{text}"
+
+
+# About a week of retries at the five-minute ceiling.
+SPEECH_WAIT_MAX_ATTEMPTS = 2016
 
 
 def log_event(kind: str, **details: Any) -> None:
@@ -270,6 +275,40 @@ def process_inbox_job(
             attempts=job.attempts,
             state=state,
         )
+    except bridge.SpeechWaitingHandlerError as exc:
+        # The handler kept the audio and told the owner and the lead. Retry
+        # every few minutes for a week so a fixed runtime delivers it.
+        state = store.fail_job(
+            job.job_id,
+            worker_id,
+            str(exc),
+            max_attempts=SPEECH_WAIT_MAX_ATTEMPTS,
+            base_delay=60.0,
+            max_delay=300.0,
+            terminal_failure_text=control_message(
+                "❌ I still couldn't transcribe this voice note after a week of "
+                f"retries. To try again, run `telegram_control.py retry inbox` "
+                f"on {speech_runtime.machine_name()}, or send the note again."
+            ),
+        )
+        if state == "dead":
+            duration = int(((job.payload.get("message") or {}).get("voice") or {}).get("duration") or 0)
+            herdr_telegram.announce_voice_given_up(
+                store,
+                job.payload,
+                job.job_id,
+                f"[Telegram Control] I gave up transcribing the user's {duration}-second "
+                "voice note in this topic after a week of retries, so its transcript "
+                "will not reach you. The user has been told. To try again, run "
+                f"`telegram_control.py retry inbox` on {speech_runtime.machine_name()}.",
+            )
+        log_event(
+            "inbox_speech_waiting",
+            job_id=job.job_id,
+            update_id=job.update_id,
+            attempts=job.attempts,
+            state=state,
+        )
     except bridge.RetryableHandlerError as exc:
         state = store.fail_job(
             job.job_id,
@@ -288,7 +327,10 @@ def process_inbox_job(
             state=state,
             error=str(exc),
         )
-    except (bridge.BridgeError, OSError) as exc:
+    except (bridge.BridgeError, OSError, ValueError, TypeError, KeyError) as exc:
+        # Anything the handler path raises is this job's failure, retried with
+        # backoff: escaping here would crash the daemon, and the orphaned
+        # lease would be claimed again at once.
         state = store.fail_job(job.job_id, worker_id, str(exc))
         log_event(
             "inbox_failed",
@@ -2324,6 +2366,7 @@ def run_command(args: argparse.Namespace) -> None:
             )
         for command in commands:
             processes.append(_spawn_supervisor_child(command))
+        check_speech_runtime_at_startup()
         log_event(
             "supervisor_started",
             child_pids=[process.pid for process in processes],
@@ -3224,13 +3267,36 @@ def init_command(args: argparse.Namespace) -> None:
         print(f"Polling offset: {store.poll_offset()}")
 
 
+def check_speech_runtime_at_startup() -> bool:
+    """Log, at controller start, a Linux receiver that cannot handle voice."""
+    if not helper_paths.IS_LINUX:
+        return True
+    report = speech_runtime.report()
+    if not report["ok"]:
+        log_event("speech_runtime_unhealthy", **report)
+    return report["ok"]
+
+
 def status_command(args: argparse.Namespace) -> None:
-    domain = f"gui/{os.getuid()}"
-    launch_result = bridge.launchctl(
-        "print",
-        f"{domain}/{bridge.LAUNCH_AGENT_LABEL}",
-        check=False,
-    )
+    problems: list[str] = []
+    speech = None
+    if helper_paths.IS_LINUX:
+        # systemd runs the Linux receiver; launchd exists only on macOS.
+        launch_loaded = None
+        speech = speech_runtime.report()
+        # Spoken replies are optional, as doctor says; voice notes are not.
+        missing_for_notes = speech_runtime.transcription_missing()
+        if missing_for_notes:
+            problems.append(
+                "voice notes cannot be transcribed: "
+                + "; ".join(str(piece) for piece in missing_for_notes)
+            )
+    else:
+        launch_loaded = bridge.launchctl(
+            "print",
+            f"gui/{os.getuid()}/{bridge.LAUNCH_AGENT_LABEL}",
+            check=False,
+        ).returncode == 0
     with open_store(args.db) as store:
         router_metrics = store.router_session_metrics()
         status = {
@@ -3239,7 +3305,7 @@ def status_command(args: argparse.Namespace) -> None:
             "poll_offset": store.poll_offset(),
             "launch_agent": {
                 "configured_mode": configured_launch_agent_mode(),
-                "loaded": launch_result.returncode == 0,
+                "loaded": launch_loaded,
             },
             "router_session": {
                 "persisted": router_metrics["provider_session_id"] is not None,
@@ -3257,6 +3323,12 @@ def status_command(args: argparse.Namespace) -> None:
                 **pending_restart,
                 "blocked_by": store.leased_work_counts(),
             }
+    if status["quick_check"] != "ok":
+        problems.append(f"SQLite quick_check returned: {status['quick_check']}")
+    if speech is not None:
+        status["speech_runtime"] = speech
+    status["problems"] = problems
+    status["healthy"] = not problems
     print(json.dumps(status, indent=2, sort_keys=True))
 
 
@@ -3619,6 +3691,12 @@ def doctor_command(args: argparse.Namespace) -> None:
         notices.append(
             "Interactive console takeover and detached workers need tmux."
         )
+
+    if sys.platform.startswith("linux"):
+        for piece in speech_runtime.transcription_missing():
+            problems.append(f"Voice notes cannot be transcribed: missing {piece}.")
+        for piece in speech_runtime.synthesis_missing():
+            notices.append(f"Spoken replies need {piece}.")
 
     try:
         with open_store(args.db) as store:
