@@ -110,13 +110,36 @@ def desk_of(directory: Path):
             or (best([(d, t) for d, t in links if _main_checkout(t) == main]) if main else None))
 
 
+def policy_path():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "desk/accounts.json"
+
+
+def labelled_desk(environ: Mapping[str, str]):
+    """Use Core's desk label when a Herdr process runs outside its desk checkout."""
+    terminal = environ.get("HC_TERMINAL_ID")
+    if not terminal or not policy_path().is_file():
+        return None
+    from herdr_history import ADDRESS, HistoryError, result, rpc
+
+    if not ADDRESS.fullmatch(terminal):
+        raise AccountRefused("cannot verify the Herdr terminal's desk label")
+    try:
+        row = result(rpc([("terminal.get", {"terminal": terminal})], timeout=5)[0])
+        path = (row.get("labels") or {}).get("desk")
+    except (HistoryError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        raise AccountRefused("cannot verify the Herdr terminal's desk label") from exc
+    if isinstance(path, str) and Path(path).is_absolute():
+        return Path(path)
+    return None
+
+
 def cutover_policy(directory: Path):
     """(desk name, allowed accounts) when the directory's desk is cut over; otherwise None.
 
     Reads ~/.config/desk/accounts.json, the file `desk` keeps the policy in. A file
     that exists but cannot be read refuses every launch at any desk: it fails closed.
     """
-    path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "desk/accounts.json"
+    path = policy_path()
     try:
         config = json.loads(path.read_text())
     except FileNotFoundError:
@@ -165,7 +188,7 @@ def check_account(provider: str, directory: Path, profile) -> None:
         "and check desk accounts status.")
 
 
-def launch_profile(provider: str, directory: Path, environ: Mapping[str, str]):
+def launch_profile(provider: str, directory: Path, environ: Mapping[str, str], labelled=None):
     """The profile a launch in directory runs on, after the desk's account policy allows it.
 
     Every Herdr agent launch passes here: herdr-account and the Codex wrapper at
@@ -183,19 +206,24 @@ def launch_profile(provider: str, directory: Path, environ: Mapping[str, str]):
         except ai_accounts.AccountError as exc:
             raise ValueError(f"could not apply this workspace's ai-accounts profile. {exc}") from exc
     check_account(provider, directory, profile)
+    if labelled is not None and desk_of(directory) != labelled:
+        check_account(provider, labelled, profile)
     return profile
 
 
-def bound_launch(provider: str, argv: list[str], environ: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
+def bound_launch(provider: str, argv: list[str], environ: Mapping[str, str], *, carry_pin=False) -> tuple[list[str], dict[str, str]]:
     """Return the command and environment to exec; unbound launches outside a cut-over desk are unchanged."""
     environ = dict(environ)
-    profile = launch_profile(provider, ai_accounts._launch_directory(provider, argv[1:]), environ)
+    directory = ai_accounts._launch_directory(provider, argv[1:])
+    profile = launch_profile(provider, directory, environ, labelled=labelled_desk(environ))
     environ.pop(PINNED_HOME, None)
     if profile is None:
         return argv, environ
     environ = profile.environment(provider, environ)
     for key in PROVIDER_OVERRIDES:
         environ.pop(key, None)
+    if carry_pin and (home := getattr(profile, provider)) is not None:
+        environ[PINNED_HOME] = str(home)
     if provider == "codex":
         lead = 2 if argv[1:2] and argv[1] in CODEX_ROLE_FLAGS else 1
         argv = [*argv[:lead], *profile.codex_options(), *argv[lead:]]

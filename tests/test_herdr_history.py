@@ -48,6 +48,19 @@ class HistoryRecorderTest(unittest.TestCase):
             self.assertIsNone(history.live_session_id(row))
 
 
+    def test_labels_an_observed_default_home_with_the_exact_session(self):
+        row = {"address": "t3", "state": "live", "labels": {}}
+        default = (Path.home() / ".codex").resolve()
+        with patch.object(history, "rpc", side_effect=[
+            [{"result": {"terminals": [row]}}, {"result": {"value": {}}}],
+            [{"result": {}}],
+        ]) as rpc, patch.object(history, "live_session_id", return_value=("codex", CODEX_ID, default)):
+            history.record_sessions()
+        labels = rpc.call_args.args[0][0][1]["labels"]
+        self.assertEqual(labels["agent.config_dir"], str(default))
+        self.assertEqual(labels["agent.personal_home"], CODEX_ID)
+
+
 @unittest.skipUnless(HC, "Herdr Core is required for the isolated integration test")
 class IsolatedHistoryTest(unittest.TestCase):
     def setUp(self):
