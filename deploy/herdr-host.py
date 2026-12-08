@@ -25,11 +25,11 @@ LOCAL_CODEX_PATHS = (
 )
 
 
-def write_file(destination: Path, data: bytes, mode: int) -> None:
+def write_file(destination: Path, data: bytes, mode: int, *, replace_link: bool = False) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.is_symlink():
+    if destination.is_symlink() and not replace_link:
         raise ValueError(f"Expected a real file at {destination}")
-    if destination.is_file() and destination.read_bytes() == data:
+    if not destination.is_symlink() and destination.is_file() and destination.read_bytes() == data:
         destination.chmod(mode)
         return
     fd, staged = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
@@ -154,6 +154,16 @@ def install(home: Path) -> dict:
     )):
         raise ValueError(f"Review the existing custom Codex launcher at {wrapper}.")
 
+    claude_wrapper = binary / "claude"
+    claude_cli = home / ".local/share/herdr-tools/bin/claude"
+    legacy_claude_link = claude_wrapper.is_symlink() and claude_wrapper.readlink() in (
+        claude_cli, Path(os.path.relpath(claude_cli, binary)),
+    )
+    if (claude_wrapper.exists() or claude_wrapper.is_symlink()) and not legacy_claude_link and (
+        claude_wrapper.is_symlink() or b"# Herdr managed Claude launcher" not in claude_wrapper.read_bytes()
+    ):
+        raise ValueError(f"Review the existing custom Claude launcher at {claude_wrapper}.")
+
     app = deploy / "app"
     if app.exists() and not app.is_symlink() and app.resolve() != ROOT:
         raise ValueError(f"{app} is a real installation. Move it to a versioned release first.")
@@ -179,6 +189,14 @@ def install(home: Path) -> dict:
     guard = 'if [ -n "${HC_TERMINAL_ID:-}" ]; then'
     dispatch = launcher("codex").splitlines()[1]
     write_file(wrapper, codex_wrapper.replace(guard, guard + "\n    " + dispatch).encode(), 0o755)
+    claude_dispatch = launcher("claude").splitlines()[1]
+    claude_script = (
+        '#!/bin/sh\n# Herdr managed Claude launcher\n'
+        'if [ -n "${HC_TERMINAL_ID:-}" ]; then\n    ' + claude_dispatch + '\nfi\n'
+        + 'exec ' + shlex.quote(str(claude_cli)) + ' "$@"\n'
+    )
+    # Replace only the known old CLI link, without touching its target.
+    write_file(claude_wrapper, claude_script.encode(), 0o755, replace_link=legacy_claude_link)
     template = (ROOT / "deploy/herdr-codex-template.md").read_text()
     write_file(
         config / "herdr-core/templates/codex.md",
@@ -297,10 +315,9 @@ def skill_findings(home: Path) -> dict:
 
 
 def terminal_path(home: Path) -> dict:
-    """Report whether the hc server, whose environment every terminal inherits,
-    has ~/.local/bin on PATH. A server started over a non-login ssh has not.
+    """Check whether the Core server resolves both providers through the installed wrappers.
 
-    Read-only, and never raises: an unreachable server is reported unchecked.
+    An unreachable server is reported unchecked.
     """
     local_bin = str(home / ".local/bin")
     hc = home / ".local/bin/hc"
@@ -308,16 +325,18 @@ def terminal_path(home: Path) -> dict:
         return {"ok": True, "checked": False}
     try:
         # hc exec runs in the server's environment, not the caller's.
-        result = subprocess.run([str(hc), "exec", "/usr/bin/env"], stdin=subprocess.DEVNULL,
+        command = 'printf "%s\\n" "$PATH" "$(command -v claude)" "$(command -v codex)"'
+        result = subprocess.run([str(hc), "exec", "--", "sh", "-c", command], stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return {"ok": True, "checked": False}
-    path = next((line[len("PATH="):] for line in result.stdout.splitlines()
-                 if line.startswith("PATH=")), None)
-    if result.returncode or path is None:
+    lines = result.stdout.splitlines()
+    if result.returncode or len(lines) != 3:
         return {"ok": True, "checked": False}
-    return {"ok": local_bin in path.split(os.pathsep), "checked": True,
-            "local_bin": local_bin, "server_path": path}
+    path, claude, codex = lines
+    providers = {"claude": claude, "codex": codex}
+    return {"ok": all(value == str(Path(local_bin) / provider) for provider, value in providers.items()),
+            "checked": True, "local_bin": local_bin, "server_path": path, "providers": providers}
 
 
 def check(host: Path) -> dict:
@@ -329,7 +348,7 @@ def check(host: Path) -> dict:
     local_bin = host / ".local/bin"
     tools = {
         name: (local_bin / name).is_file() and os.access(local_bin / name, os.X_OK)
-        for name in ("hc", *SESSION_COMMANDS, "herdr-telegram", "herdr-account", "codex", "gate")
+        for name in ("hc", *SESSION_COMMANDS, "herdr-telegram", "herdr-account", "claude", "codex", "gate")
     }
     app = deploy / "app"
     info = {"checkout": str(app.resolve()), "tools": tools}
@@ -395,9 +414,9 @@ def main() -> int:
         ), file=sys.stderr)
         return 3
     if args.command == "check" and not result.get("terminal_path", {}).get("ok", True):
-        print(f"Terminals the hc server starts lack {result['terminal_path']['local_bin']} on PATH. "
-              "Agents started through the Herdr launcher add it; plain shells do not. "
-              "Start the hc server from a login shell to fix it at the source.", file=sys.stderr)
+        print(f"Terminals the hc server starts do not resolve both providers through "
+              f"{result['terminal_path']['local_bin']}. Start the hc server with that directory "
+              "first on PATH.", file=sys.stderr)
         return 4
     return 0
 

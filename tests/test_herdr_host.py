@@ -65,6 +65,47 @@ class HerdrHostInstallTest(unittest.TestCase):
                 self.assertEqual(shlex.split(commands["codex-writer"]), [wrapper, "--herdr-writer"])
                 self.assertNotIn('"', commands["codex-review"])
 
+    def test_bare_provider_names_use_policy_through_installed_wrappers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            self.install_codex_templates(home)
+            cli_dir = home / ".local/share/herdr-tools/bin"
+            (cli_dir / "claude").write_text("#!/bin/sh\nprintf 'claude started\\n'\n")
+            (cli_dir / "claude").chmod(0o755)
+            deploy = home / ".local/share/telegram-control"
+            (deploy / ".last-update-check").touch()
+            bin_dir = home / ".local/bin"
+            tooling, other = home / "desks/tooling", home / "desks/other"
+            for cwd in (tooling, other):
+                cwd.mkdir(parents=True)
+                (cwd / "DESK.md").touch()
+            policy = home / ".config/desk/accounts.json"
+            policy.parent.mkdir(parents=True)
+            policy.write_text(json.dumps({"desks": {"tooling": {
+                "accounts": ["hfs", "lovely"], "cutover": True,
+            }}}))
+            hc = bin_dir / "hc"
+            reply = shlex.quote(json.dumps({"id": 1, "result": {"labels": {}}}))
+            hc.write_text(f"#!/bin/sh\nprintf '%s\\n' {reply}\n")
+            env = {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin", "HC_TERMINAL_ID": "t3"}
+            for provider, expected in (("claude", "claude started"), ("codex", "--no-daemon")):
+                with self.subTest(provider=provider):
+                    for cwd in (tooling, other):
+                        result = subprocess.run(["sh", "-c", f"exec {provider}"], env=env, cwd=cwd,
+                                                capture_output=True, text=True, timeout=15)
+                        if cwd == tooling:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertIn("only on hfs or lovely", result.stderr)
+                            self.assertNotIn(expected, result.stdout)
+                        else:
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertIn(expected, result.stdout)
+            reply = shlex.quote(json.dumps({"id": 1, "result": {"labels": {"desk": str(tooling)}}}))
+            hc.write_text(f"#!/bin/sh\nprintf '%s\\n' {reply}\n")
+            result = subprocess.run(["codex"], env=env, cwd=other, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("only on hfs or lovely", result.stderr)
+
     def test_template_command_runs_through_sh(self):
         with tempfile.TemporaryDirectory(prefix="dir with 'quote\" #: ") as directory:
             program = Path(directory) / "echo args"
@@ -340,13 +381,13 @@ class HerdrHostTerminalPathTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             local_bin = str(home / ".local/bin")
-            self.fake_hc(home, '[ "$1 $2" = "exec /usr/bin/env" ] || exit 9\n'
-                               "echo HOME=/x; echo PATH=/usr/local/bin:/usr/bin:/bin")
+            self.fake_hc(home, "printf '%s\\n' /usr/local/bin:/usr/bin:/bin /usr/local/bin/claude /usr/bin/codex")
             self.assertEqual(herdr_host.terminal_path(home), {
                 "ok": False, "checked": True, "local_bin": local_bin,
                 "server_path": "/usr/local/bin:/usr/bin:/bin",
+                "providers": {"claude": "/usr/local/bin/claude", "codex": "/usr/bin/codex"},
             })
-            self.fake_hc(home, f"echo PATH={local_bin}:/usr/bin:/bin")
+            self.fake_hc(home, f"printf '%s\\n' {local_bin}:/usr/bin:/bin {local_bin}/claude {local_bin}/codex")
             self.assertTrue(herdr_host.terminal_path(home)["ok"])
 
     def test_missing_or_unreachable_server_is_unchecked_not_failed(self):
@@ -368,7 +409,7 @@ class HerdrHostTerminalPathTest(unittest.TestCase):
                     patch.object(sys, "argv", ["herdr-host.py", "check", "--home", str(home)]), \
                     patch("sys.stdout"), patch("sys.stderr") as stderr:
                 self.assertEqual(herdr_host.main(), 4)
-            self.assertIn("lack " + str(home / ".local/bin"), "".join(
+            self.assertIn("through " + str(home / ".local/bin"), "".join(
                 call.args[0] for call in stderr.write.call_args_list))
             with patch.object(herdr_host, "install", return_value=info), \
                     patch.object(sys, "argv", ["herdr-host.py", "install", "--home", str(home)]), \
