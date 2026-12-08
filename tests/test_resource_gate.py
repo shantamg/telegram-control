@@ -983,6 +983,92 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
 
 
+class BackgroundJobTest(unittest.TestCase):
+    # Exercise the real supervisor and process group with a short grace in scratch state.
+    limits = GateProcessTest.limits
+    gate = GateProcessTest.gate
+    tearDown = GateProcessTest.tearDown
+
+    def setUp(self):
+        GateProcessTest.setUp(self)
+        root = Path(self.directory.name)
+        bindir = root / "bin"
+        bindir.mkdir()
+        self.events = root / "messages"
+        self.missing = root / "missing"
+        self.ready = root / "ready"
+        self.term = root / "term"
+        self.survived = root / "survived"
+        fake = bindir / "hc"
+        fake.write_text(r"""#!/bin/sh
+if [ "$1" = get ]; then
+    if [ -f "$JOB_MISSING" ]; then
+        printf '%s\n' '{"error":{"kind":"not_found"}}' >&2
+        exit 3
+    fi
+    printf '{}\n'
+else
+    printf '%s\n' "$*" >> "$JOB_MESSAGES"
+fi
+""")
+        fake.chmod(0o755)
+        self.env.update(PATH=f"{bindir}:{self.env['PATH']}", JOB_MESSAGES=str(self.events),
+                        JOB_MISSING=str(self.missing))
+
+    def supervised(self, seconds):
+        loader = (
+            "import importlib.util, sys; "
+            f"s = importlib.util.spec_from_file_location('gate', {str(GATE)!r}); "
+            "g = importlib.util.module_from_spec(s); s.loader.exec_module(g); "
+            "g.JOB_STOP_GRACE = 0.2; sys.exit(g.main())"
+        )
+        program = (
+            "import os, pathlib, signal, time\n"
+            "def on_term(*_):\n"
+            f"    pathlib.Path({str(self.term)!r} + str(os.getpid())).touch()\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "if os.fork() == 0:\n"
+            f"    pathlib.Path({str(self.ready)!r}).touch()\n"
+            "    time.sleep(4)\n"
+            f"    pathlib.Path({str(self.survived)!r}).touch()\n"
+            "else: time.sleep(4)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", loader, "run", "--wait", "--pool", "job",
+                                 "--job-lifetime", str(seconds), "--name", "poller", "--",
+                                 sys.executable, "-c", program], env=self.env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait, 8)
+        deadline = time.monotonic() + 3
+        while not self.ready.exists():
+            self.assertIsNone(proc.poll())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        return proc
+
+    def assert_stopped(self, proc, code, reason):
+        self.assertEqual(proc.wait(timeout=4), code)
+        self.assertEqual(len(list(self.term.parent.glob("term*"))), 2)
+        self.assertIn(f"send t9z gate job poller: {reason}", self.events.read_text())
+        self.assertEqual(json.loads(self.gate("status", "--json").stdout)["leases"], [])
+        self.assertFalse(self.survived.exists())
+
+    def test_job_lifetime_terminates_group_and_releases_lease(self):
+        proc = self.supervised(1)
+        self.assert_stopped(proc, 124, "maximum lifetime expired")
+
+    def test_status_requests_shutdown_when_holder_disappears(self):
+        proc = self.supervised(20)
+        self.missing.touch()
+        self.assertEqual(self.gate("status", "--json").returncode, 0)
+        self.assert_stopped(proc, 143, "the holder terminal closed")
+
+    def test_acquire_requests_shutdown_when_holder_disappears(self):
+        proc = self.supervised(20)
+        self.missing.touch()
+        self.assertEqual(self.gate("run", "--pool", "narrow", "--", "true").returncode, 0)
+        self.assert_stopped(proc, 143, "the holder terminal closed")
+
+
 class CodexTrustTest(unittest.TestCase):
     """`gate install` records Codex's approval of the gate's own hook, so a new Codex home runs the gate at once."""
 
