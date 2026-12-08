@@ -647,6 +647,28 @@ class GateProcessTest(unittest.TestCase):
                          {"CLAUDE_CONFIG_DIR": str(isolated), "HERDR_AGENT_HOME": str(isolated)})
         self.assertEqual(sent["params"]["argv"], ["claude", "Do work"])
 
+    def test_capacity_launch_passes_model_options_without_changing_account(self):
+        launch = self.capacity_launch()
+        isolated = self.account_host()
+        home = Path(self.env["HOME"])
+        reply = json.dumps({"id": 1, "result": {"address": "t1", "first_message": {"sent": True}}})
+        hc = home / ".local/bin/hc"
+        hc.write_text('#!/bin/sh\n[ "$1" = connect ] || exit 4\n'
+                      'cat > "$HOME/request.json"\n'
+                      f"printf '%s\\n' '{reply}'\n")
+        opts = ("--model", "fable", "--effort", "high")
+        for account in ((), ("--account", "hfs")):
+            result = self.gate(*launch[:-2], *opts, *account, *launch[-2:], "Do work")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            params = json.loads((home / "request.json").read_text())["params"]
+            self.assertEqual(params["argv"], ["claude", "Do work"])
+            self.assertEqual(params["env"]["HERDR_AGENT_MODEL"], "fable")
+            self.assertEqual(params["env"]["HERDR_AGENT_EFFORT"], "high")
+            self.assertEqual(params["env"].get("HERDR_AGENT_HOME"), str(isolated) if account else None)
+        refused = self.gate(*launch[:-2], "--effort", "ultra", *launch[-2:], "Do work")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--effort for claude", refused.stderr)
+
     def test_launch_spawn_refuses_personal_at_a_cut_over_desk(self):
         launch = self.capacity_launch()
         self.account_host(signed_in=False)

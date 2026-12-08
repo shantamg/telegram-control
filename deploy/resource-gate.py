@@ -997,11 +997,12 @@ def launch_spawn(args: argparse.Namespace) -> int:
             print(refusal("spawn", reasons, "", cfg), file=sys.stderr)
             return REFUSED
         try:
-            if args.account:
+            if args.account or args.model is not None or args.effort is not None:
                 launch = account_support().launch_named
                 parent = os.environ.get("HC_TERMINAL_ID") or None
                 print(json.dumps(launch(args.account, args.agent, args.task, args.name,
-                                        args.cwd, parent, args.outlive_parent)))
+                                        args.cwd, parent, args.outlive_parent,
+                                        model=args.model, effort=args.effort)))
                 code = 0
             else:
                 accounts = account_support()
@@ -2083,6 +2084,8 @@ def main() -> int:
     p.add_argument("agent", choices=["claude", "codex"])
     p.add_argument("task")
     p.add_argument("--account")
+    p.add_argument("--model")
+    p.add_argument("--effort")
     p.set_defaults(func=launch_spawn)
     p = sub.add_parser("account-status", help="query the CLI sign-in status for a named profile")
     p.add_argument("account")
