@@ -68,7 +68,19 @@ if [ "$require_capacity" = 1 ] || [ -n "$account" ]; then
 else
   # The desk's account policy: refuse now what the launcher would refuse at exec.
   account_check="$HOME/.local/bin/herdr-account"
-  if [ -z "$on" ] && [ -x "$account_check" ]; then
+  if [ -n "$on" ]; then
+    if ! "$hc" exec --on "$on" --cwd "$cwd" --timeout 30 -- sh -c '
+      check="$HOME/.local/bin/herdr-account"
+      if [ ! -x "$check" ]; then
+        echo "herdr-spawn: herdr-account is unavailable on the destination" >&2
+        exit 127
+      fi
+      exec "$check" --check "$1" "$PWD"
+    ' sh "$agent" >/dev/null; then
+      echo "herdr-spawn: destination account preflight failed on $on; no terminal started" >&2
+      exit 2
+    fi
+  elif [ -x "$account_check" ]; then
     "$account_check" --check "$agent" "$cwd" || exit 2
   fi
   if [ -x "$gate" ]; then
