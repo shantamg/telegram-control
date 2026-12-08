@@ -3629,7 +3629,7 @@ hq-bot has one heavy slot, and test runs queued on it for most of a busy day,
 while mmc-bot (8 CPUs, 4 heavy slots) and lovely-bot (8 CPUs, 2) sat idle. The
 owner allowed agents to run tests on other machines.
 
-`gate run --remote auto|<machine> [--wait] [--time-limit MIN] CMD`, run
+`gate run --remote auto|<machine> [--wait] [--needs browser] [--time-limit MIN] CMD`, run
 inside a git worktree, ships the working tree to another machine over `hc exec`
 and runs CMD there, in that host's own gate:
 
@@ -3646,19 +3646,35 @@ and runs CMD there, in that host's own gate:
   (default: workflow-desks, telegram-control, resource-guard, herdr-flow,
   limits-dashboard); anything else exits 1 before contacting a machine.
 - **Which machine:** `auto` probes every connected `hc machine` in parallel
-  and picks the most free heavy slots (slots minus holders and waiters, 0 when
-  overloaded), then the most CPUs. A machine without a working sandbox or an
-  installed gate is unusable. With `remote_order` set in the gate config (a
+  and picks the most free heavy slots (slots minus holders and waiters with
+  fresh heartbeats, 0 when overloaded), then the most CPUs. A machine without a
+  working sandbox or an installed gate is unusable. With `remote_order` set in the gate config (a
   list of machines; empty by default, because the repo names no machine),
   `auto` instead takes the first listed machine with a free heavy slot and
-  otherwise runs on the local gate; a `remote_order` naming only this machine
-  means no remote machine. hq-bot sets `["mmc-bot", "lovely-bot"]`:
+  otherwise tries the local gate. It reports each destination's refusal or
+  lack of capacity. With `--wait`, a caller queued locally checks the listed
+  machines again on each poll and leaves the local queue if one has a free
+  slot. A `remote_order` naming only this machine means no remote machine.
+  hq-bot sets `["mmc-bot", "lovely-bot"]`:
   the desk suite took 124 s on mmc-bot (m7i) against 321 s on lovely-bot
   (t3a). With no connected destination, or when every configured destination
   validates but is busy, `auto` can use the local gate. If destination checks
   fail and no compatible destination can take the job, it refuses. A named
   machine always refuses on failure. A host names itself by its desk machine
   name (`~/.config/desk/machine`) or its hostname.
+  The fake-transport tests cover a remote slot opening during a local wait,
+  a stale waiter on a destination, and separate busy and unreachable messages.
+- **Browser jobs:** `--needs browser` with `--remote auto` first considers
+  compatible hosts with both a free heavy slot and an executable Chromium or
+  Chromium headless shell in their Playwright cache. It ranks those hosts by
+  the usual rules, including `remote_order`. If none qualify, the usual host
+  selection applies among runners that support the browser profile. Older
+  probes omit the browser field and cannot take a browser-profile request.
+  With a named destination, `--needs browser` uses the profile without changing
+  host selection. The probe does not check the browser revision
+  against the job's Playwright version. Bring the Playwright package with the
+  worktree and use a compatible cached browser. Local admission and the
+  standalone browser capture scripts' 4,718,592 kB memory floor are unchanged.
 - **Use the installed destination runner.** Each call invokes
   `~/.local/bin/gate remote-v2` through the existing authenticated `hc exec`
   connection. The probe verifies protocol 2, an enabled gate, Linux systemd
@@ -3706,7 +3722,11 @@ and runs CMD there, in that host's own gate:
   otherwise it would count every process of the user on the host: on
   mmc-bot, `prlimit --nproc=512 node -e ...` outside a sandbox aborts on its
   first thread. `RLIMIT_AS` counts reserved address space, not use; node 24
-  (WebAssembly included) runs under 2 GB there.
+  can start under 2 GB there, but large virtual reservations can fail.
+  `--needs browser` gives the remote job at least 2 TiB of virtual address
+  space so Chromium can reserve space for V8. It does not change the unit's
+  physical `MemoryMax`, swap cap, or process cap. Ordinary remote jobs still
+  use the configured `remote_memory_max` for `RLIMIT_AS`.
 - **Output and exit code:** `hc exec` buffers output and stops at 600 s, so
   the caller polls (`remote-v2 poll <offset>`, 0.2–1 s) and prints the log as
   it grows. The supervisor captures stdout and stderr through pipes and
@@ -3747,9 +3767,16 @@ resolves outside `/usr` (mmc-bot: `/usr/local/bin/node` links to
 parent of its `bin`) is bound read-only, never the rest of `/opt`; on mmc-bot
 it holds node, npm, corepack, pnpm, agent-browser and Claude Code, owned by
 `ubuntu`, and no credentials (npm's own `.npmrc` is empty). lovely-bot's node
-is `/usr/bin/node`. Nothing else of `/home`, `/etc`, `/run` or `/var` exists
-inside. The staged tree is a read-only mount at `/tmp/.gate/input`. The sandbox
+is `/usr/bin/node`. When the destination's `~/.cache/ms-playwright` directory
+exists at its normal path (not redirected by a symlink), the sandbox binds
+just that directory read-only at the same path and sets
+`PLAYWRIGHT_BROWSERS_PATH` to it. No other host-home files are mounted, and
+the job's `HOME` is still scratch space. If the directory is absent or
+redirected, the mount and environment variable are both omitted. Nothing
+else of `/home`, `/etc`, `/run` or `/var` exists inside. The staged tree is a
+read-only mount at `/tmp/.gate/input`. The sandbox
 copies it to `/tmp/.gate/tree` before initializing Git and running the command.
+
 The worktree, Git data, HOME, and temporary files share one
 768 MiB tmpfs mounted at `/tmp`. Temporary paths resolve directly under
 `/tmp`, as they do outside the sandbox. The namespace root is read-only and nested user namespaces
@@ -3763,6 +3790,14 @@ locally if a test needs it"): `--share-net` would share the host's network
 namespace, and with it the EC2 metadata service and the instance role's
 credentials. `gate run --net` without `--remote` is refused too, rather than
 ignored.
+
+Before this change, the deployed Gate selected mmc-bot for
+`gate run --remote auto --wait` with a scratch Playwright script. The launch
+failed because the sandbox could not see the cached Chromium headless shell,
+even though a read-only host check found it. The regression tests cover host
+selection and the mount arguments. After deployment, rerun the invented-HTML
+screenshot with `--needs browser`. Require a remote host, a successful
+Chromium launch under the existing resource limits, and valid PNG output.
 
 Probed read-only on mmc-bot and lovely-bot (Ubuntu 24.04, kernel 7.0,
 systemd 255), as the unprivileged `ubuntu` user through `hc exec`:

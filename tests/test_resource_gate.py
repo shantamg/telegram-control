@@ -1089,6 +1089,17 @@ if on in os.environ.get("FAKE_HC_DOWN", "").split(","):
     sys.exit("hc: machine is not connected")
 home = os.path.join(os.environ["FAKE_HC_ROOT"], "m", on)
 env = {**os.environ, "HOME": home}
+if args[5:7] == ["probe", "-"] and on == os.environ.get("FAKE_HC_OPENS"):
+    first = os.path.join(home, "first-probe")
+    try:
+        with open(first, "x"):
+            pass
+    except FileExistsError:
+        pass
+    else:
+        print(json.dumps({"protocol": 2, "sandbox": True, "bounded_writes": True,
+                          "free": 0, "heavy_slots": 1, "cpus": 8}))
+        sys.exit(0)
 with open(os.path.join(os.environ["FAKE_HC_ROOT"], "calls.jsonl"), "a") as trace:
     trace.write(json.dumps({"argv": args[1:], "stdin": piped}) + "\n")
 sys.exit(subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL).returncode)
@@ -1114,6 +1125,8 @@ def sandbox(work, limits=None):
     gate.REMOTE_JOB_ROOT = work
     (work / "tree").rename(work / "input")
     env = {"PATH": gate.REMOTE_PATH, "HOME": str(work / "home"), "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+    if config.get("test_show_as_limit"):
+        env["TEST_AS_LIMIT"] = str(limits[0])
     return ["env", "-i", *(f"{key}={value}" for key, value in env.items()),
             "sh", "-c", 'cd "$1" && shift && exec "$@"', "sh", str(work)]
 
@@ -1268,6 +1281,42 @@ class RemoteRunTest(unittest.TestCase):
         self.assertNotIn("should-not-run", done.stdout)
         self.assertEqual(self.leftovers("bot-a"), [])
 
+    def test_browser_request_prefers_a_free_chromium_host(self):
+        browser = self.bots["bot-a"] / (
+            ".cache/ms-playwright/chromium_headless_shell-1208/chrome-headless-shell-linux64/chrome-headless-shell"
+        )
+        browser.parent.mkdir(parents=True)
+        browser.touch(mode=0o755)
+        config = self.local / ".config/resource-gate/config.json"
+        for order in ([], ["bot-b", "bot-a"]):
+            with self.subTest(order=order):
+                config.write_text(json.dumps({**RELAXED, "remote_order": order}))
+                plain = self.gate("--remote", "auto", "echo plain")
+                self.assertEqual(plain.returncode, 0, plain.stderr)
+                self.assertIn("bot-b:", plain.stderr)
+                browser_job = self.gate("--remote", "auto", "--needs", "browser", "echo browser")
+                self.assertEqual(browser_job.returncode, 0, browser_job.stderr)
+                self.assertIn("bot-a:", browser_job.stderr)
+
+    def test_only_remote_browser_jobs_get_a_larger_address_space(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "test_show_as_limit": True}))
+        for options, expected in (([], str(2 << 30)), (["--needs", "browser"], str(2 << 40))):
+            with self.subTest(options=options):
+                done = self.gate("--remote", "bot-a", *options, 'printf "%s" "$TEST_AS_LIMIT"')
+                self.assertEqual((done.returncode, done.stdout), (0, expected), done.stderr)
+
+    def test_browser_profile_refuses_old_runner_before_staging(self):
+        old = self.bots["bot-a"] / ".local/bin/gate"
+        probe = {"protocol": 2, "host": "bot-a", "cpus": 2, "heavy_slots": 1, "free": 1, "sandbox": True,
+                 "bounded_writes": True}
+        old.write_text("#!/bin/sh\necho '" + json.dumps(probe) + "'\n")
+        done = self.gate("--remote", "bot-a", "--needs", "browser", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("no destination advertises the browser profile", done.stderr)
+        calls = [json.loads(row) for row in (self.root / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual([call["argv"][4] for call in calls], ["probe"])
+
     def test_remote_order_takes_the_first_machine_with_a_free_slot_then_the_local_gate(self):
         config = self.local / ".config/resource-gate/config.json"
         config.write_text(json.dumps({**RELAXED, "remote_order": ["bot-a", "bot-b"]}))
@@ -1285,7 +1334,32 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("running on bot-b:", done.stderr)  # bot-a's only slot is held
         down = self.gate("--remote", "auto", "echo local", FAKE_HC_DOWN="bot-b")
         self.assertEqual((down.returncode, down.stdout), (1, ""))
-        self.assertIn("no free heavy slot on bot-a, bot-b", down.stderr)
+        self.assertIn("bot-a: no free heavy slot (0 of 1): 1 of 1 heavy slots held", down.stderr)
+        self.assertIn("bot-b: exit 1: hc: machine is not connected", down.stderr)
+
+    def test_auto_ignores_stale_wait_markers_when_counting_free_slots(self):
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "remote_order": ["bot-a"]}))
+        state = self.bots["bot-a"] / ".local/state/resource-gate"
+        state.mkdir(parents=True)
+        pid = os.getpid()
+        marker = state / f"wait-{pid}.json"
+        marker.write_text(json.dumps({"pool": "wait:heavy", "pid": pid, "started": 1}))
+        os.utime(marker, (1, 1))
+        done = self.gate("--remote", "auto", "echo ran")
+        self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+        self.assertIn("running on bot-a:", done.stderr)
+
+    def test_auto_wait_checks_again_when_a_remote_slot_opens(self):
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "remote_order": ["bot-a"],
+                                      "heavy_slots": 1, "min_mem_available_pct": 101,
+                                      "wait_poll_s": 0.1}))
+        done = self.gate("--remote", "auto", "--wait", "--max-wait", "2", "--pool", "heavy",
+                         "echo ran", FAKE_HC_OPENS="bot-a")
+        self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+        self.assertIn("running on bot-a:", done.stderr)
+        self.assertIn("bot-a: no free heavy slot", done.stderr)
 
     def test_the_command_sees_a_clean_environment(self):
         done = self.gate("--remote", "bot-a", "--", "env")
@@ -1428,6 +1502,7 @@ class RemoteRunTest(unittest.TestCase):
 
 
 class SandboxTest(unittest.TestCase):
+    @unittest.mock.patch.object(gate, "HOME", Path("/nonexistent"))
     def test_bwrap_shows_only_usr_some_of_etc_and_the_scratch_dir(self):
         work = Path("/scratch/run")
         with unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"), \
@@ -1454,6 +1529,26 @@ class SandboxTest(unittest.TestCase):
                 unittest.mock.patch.dict(os.environ, {"GATE_REMOTE_SANDBOX": "bwrap"}):
             limited = gate.sandbox_argv(work, (gate.memory_bytes("2G"), 512))
         self.assertEqual(limited[len(argv):], ["--", "prlimit", f"--as={2 << 30}", "--nproc=512", "--"])
+
+    def test_playwright_cache_is_the_only_host_home_mount_and_is_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(gate, "HOME", Path(tmp).resolve()), \
+                unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bwrap"):
+            work = Path("/scratch/run")
+            before = gate.sandbox_argv(work)
+            cache = gate.HOME / ".cache/ms-playwright"
+            cache.parent.mkdir()
+            cache.symlink_to(gate.HOME, target_is_directory=True)
+            self.assertEqual(gate.sandbox_argv(work), before)
+            cache.rename(cache.with_name("symlink-fixture"))
+            cache.mkdir()
+            argv = gate.sandbox_argv(work)
+            cache = str(cache)
+            added = [arg for arg in argv if arg not in before]
+            self.assertEqual(added, [cache, cache, "PLAYWRIGHT_BROWSERS_PATH", cache])
+            self.assertIn(["--ro-bind", cache, cache], [argv[i:i + 3] for i in range(len(argv))])
+            self.assertIn(["--setenv", "PLAYWRIGHT_BROWSERS_PATH", cache],
+                          [argv[i:i + 3] for i in range(len(argv))])
 
     def test_a_node_linked_from_outside_usr_shows_only_its_own_install(self):
         root = Path(tempfile.mkdtemp()).resolve()
@@ -1515,13 +1610,25 @@ class SandboxTest(unittest.TestCase):
     @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and not gate.sandbox_problem(), "needs a working bwrap")
     def test_bwrap_hides_home_and_network(self):
         with tempfile.TemporaryDirectory() as directory:
-            work = Path(directory)
+            work = Path(directory).resolve()
             (work / "tree").mkdir()
-            script = ("import os, socket\nprint(os.path.exists(%r))\nprint(repr(open('/proc/1/environ').read()))\n"
-                      "try:\n    socket.create_connection(('1.1.1.1', 53), 2)\nexcept OSError:\n    print('offline')") % str(Path.home())
-            out = subprocess.run([*gate.sandbox_argv(work), "python3", "-c", script],
-                                 capture_output=True, text=True, timeout=20)
-        self.assertEqual((out.returncode, out.stdout), (0, "False\n''\noffline\n"), out.stderr)
+            host_home = work / "host-home"
+            cache = host_home / ".cache/ms-playwright"
+            cache.mkdir(parents=True)
+            (cache / "fixture").touch()
+            private = host_home / "private-fixture"
+            private.touch()
+            script = ("import errno, os, socket\nprint(os.path.exists(%r))\n"
+                      "cache = os.environ['PLAYWRIGHT_BROWSERS_PATH']\n"
+                      "print(os.path.isfile(cache + '/fixture'))\n"
+                      "try:\n    open(cache + '/new', 'w').close()\n"
+                      "except OSError as exc:\n    assert exc.errno == errno.EROFS\n    print('read-only')\n"
+                      "print(repr(open('/proc/1/environ').read()))\n"
+                      "try:\n    socket.create_connection(('1.1.1.1', 53), 2)\nexcept OSError:\n    print('offline')") % str(private)
+            with unittest.mock.patch.object(gate, "HOME", host_home):
+                out = subprocess.run([*gate.sandbox_argv(work), "python3", "-c", script],
+                                     capture_output=True, text=True, timeout=20)
+        self.assertEqual((out.returncode, out.stdout), (0, "False\nTrue\nread-only\n''\noffline\n"), out.stderr)
 
     @unittest.skipUnless(gate.LINUX and shutil.which("bwrap") and not gate.sandbox_problem(), "needs a working bwrap")
     def test_bwrap_limits_processes_and_address_space_and_shows_the_cgroup(self):
