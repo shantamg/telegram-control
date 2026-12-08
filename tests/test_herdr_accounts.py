@@ -106,6 +106,64 @@ class BoundLaunchTest(unittest.TestCase):
         self.assertEqual(params["labels"]["agent.config_dir"], str(home))
         self.assertEqual(ai_accounts.project_profile(self.bound), self.profile)
 
+    def test_explicit_options_cross_core_without_replacing_the_profile_or_task(self):
+        for provider, model, effort, flags in (
+            ("claude", "fable", "high", ["--model", "fable", "--effort", "high"]),
+            ("codex", "gpt-6.2-astra", "xhigh", ["-m", "gpt-6.2-astra", "-c", 'model_reasoning_effort="xhigh"']),
+        ):
+            with self.subTest(provider=provider):
+                home = str(self.profile.home(provider))
+                reply = {"address": "t20", "first_message": {"sent": True}}
+                with mock.patch("herdr_history.rpc", return_value=[{"result": reply}]) as core:
+                    herdr_accounts.launch_named("hfs", provider, "task", "worker", str(self.bound),
+                                                None, False, model=model, effort=effort)
+                (method, params), = core.call_args.args[0]
+                self.assertEqual(method, "terminal.run")
+                self.assertEqual(params["argv"], [provider, "task"])
+                self.assertEqual(params["labels"]["agent.model"], model)
+                self.assertEqual(params["labels"]["agent.effort"], effort)
+                argv, env = self.launch(provider, [provider, "task"], self.bound, params["env"])
+                self.assertEqual(argv[-len(flags)-1:], [*flags, "task"])
+                self.assertEqual(env[ai_accounts.HOME_VARIABLE[provider]], home)
+                self.assertNotIn("HERDR_AGENT_MODEL", env)
+                self.assertNotIn("HERDR_AGENT_EFFORT", env)
+
+    def test_provider_argv_reaches_fake_executables_on_path_without_fallback(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        for provider, model, effort in (("claude", "fable", "high"), ("codex", "gpt-6.2-astra", "xhigh")):
+            binary = bin_dir / provider
+            binary.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
+                              "case \"$*\" in *unavailable*) echo 'model unavailable on this account' >&2; exit 19;; esac\n")
+            binary.chmod(0o755)
+            for requested in (model, "unavailable"):
+                argv, env = self.launch(provider, [provider, "task"], self.bound, {
+                    "PATH": str(bin_dir) + os.pathsep + os.defpath,
+                    "HERDR_AGENT_MODEL": requested, "HERDR_AGENT_EFFORT": effort,
+                })
+                result = subprocess.run(argv, env=env, capture_output=True, text=True)
+                args = result.stdout.splitlines()
+                if provider == "codex":
+                    self.assertEqual(args[-5:], ["-m", requested, "-c", f'model_reasoning_effort="{effort}"', "task"])
+                else:
+                    self.assertEqual(args[-5:], ["--model", requested, "--effort", effort, "task"])
+                self.assertEqual(result.returncode, 19 if requested == "unavailable" else 0)
+                if result.returncode:
+                    self.assertIn("model unavailable on this account", result.stderr)
+
+    def test_explicit_options_cannot_bypass_cutover(self):
+        self.policy()
+        cwd = str(self.desks / "tooling/work")
+        with mock.patch("herdr_history.rpc") as core:
+            for provider in ("codex", "claude"):
+                with self.assertRaisesRegex(ValueError, "only on hfs or lovely"):
+                    herdr_accounts.launch_named(None, provider, "task", "worker", cwd, None, False,
+                                                model="some-model")
+                with self.assertRaisesRegex(ValueError, "effort"):
+                    herdr_accounts.launch_named("hfs", provider, "task", "worker", cwd, None, False,
+                                                effort="typo")
+            core.assert_not_called()
+
     def test_named_launch_refuses_a_bare_cli_template_before_core(self):
         (self.xdg / "herdr-core/templates/codex.md").write_text("---\ncommand: codex\n---\n")
         with mock.patch("herdr_history.rpc") as core:

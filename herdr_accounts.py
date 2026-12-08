@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -211,22 +212,55 @@ def launch_profile(provider: str, directory: Path, environ: Mapping[str, str], l
     return profile
 
 
+LAUNCH_OPTION_ENV = {"model": "HERDR_AGENT_MODEL", "effort": "HERDR_AGENT_EFFORT"}
+LAUNCH_EFFORTS = {
+    "claude": "low medium high xhigh max".split(),
+    "codex": "minimal low medium high xhigh max ultra".split(),
+}
+
+
+def launch_options(provider, model, effort):
+    if model is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", model):
+        raise ValueError("--model must be a native model ID or alias (no provider prefix)")
+    if effort is not None and effort not in LAUNCH_EFFORTS[provider]:
+        raise ValueError(f"--effort for {provider} must be one of: {', '.join(LAUNCH_EFFORTS[provider])}")
+    return {key: value for key, value in (("model", model), ("effort", effort)) if value is not None}
+
+
+def provider_options(provider, options):
+    flags = []
+    if "model" in options:
+        flags.extend(("-m" if provider == "codex" else "--model", options["model"]))
+    if "effort" in options:
+        effort = options["effort"]
+        flags.extend(("-c", f'model_reasoning_effort="{effort}"') if provider == "codex" else ("--effort", effort))
+    return flags
+
+
 def bound_launch(provider: str, argv: list[str], environ: Mapping[str, str], *, carry_pin=False) -> tuple[list[str], dict[str, str]]:
     """Return the command and environment to exec; unbound launches outside a cut-over desk are unchanged."""
     environ = dict(environ)
     directory = ai_accounts._launch_directory(provider, argv[1:])
     profile = launch_profile(provider, directory, environ, labelled=labelled_desk(environ))
     environ.pop(PINNED_HOME, None)
-    if profile is None:
-        return argv, environ
-    environ = profile.environment(provider, environ)
-    for key in PROVIDER_OVERRIDES:
-        environ.pop(key, None)
-    if carry_pin and (home := getattr(profile, provider)) is not None:
-        environ[PINNED_HOME] = str(home)
+    options = launch_options(provider, **{key: environ.pop(var, None) for key, var in LAUNCH_OPTION_ENV.items()})
+    flags = provider_options(provider, options)
+    if profile is not None:
+        environ = profile.environment(provider, environ)
+        for key in PROVIDER_OVERRIDES:
+            environ.pop(key, None)
+        if carry_pin and (home := getattr(profile, provider)) is not None:
+            environ[PINNED_HOME] = str(home)
     if provider == "codex":
         lead = 2 if argv[1:2] and argv[1] in CODEX_ROLE_FLAGS else 1
-        argv = [*argv[:lead], *profile.codex_options(), *argv[lead:]]
+        argv = [*argv[:lead], *(profile.codex_options() if profile else ()), *flags, *argv[lead:]]
+    elif flags:
+        for index, word in enumerate(argv):
+            if Path(word).name in CLAUDE_EXECUTABLES:
+                argv = [*argv[:index + 1], *flags, *argv[index + 1:]]
+                break
+        else:
+            raise ValueError("the Claude template does not contain a Claude executable for --model or --effort")
     return argv, environ
 
 
@@ -302,20 +336,24 @@ def check_launch(provider: str, directory: Path, environ: Mapping[str, str]) -> 
         routed_template(provider)
 
 
-def launch_named(name, provider, task, terminal, cwd, parent, outlive):
+def launch_named(name, provider, task, terminal, cwd, parent, outlive, *, model=None, effort=None):
     from herdr_history import HistoryError, result, rpc
 
-    _, home = named_profile(name, provider)
+    options = launch_options(provider, model, effort)
     if outlive and not parent:
         raise ValueError("an outliving child requires a parent")
     routed_template(provider)
-    launch_profile(provider, Path(cwd), {PINNED_HOME: home})
+    labels = {"spawned-by": parent or "cli"}
+    env = {LAUNCH_OPTION_ENV[key]: value for key, value in options.items()}
+    if name:
+        _, home = named_profile(name, provider)
+        labels.update({"desk.account": name, "agent.config_dir": home})
+        env.update({PINNED_HOME: home, ai_accounts.HOME_VARIABLE[provider]: home})
+    launch_profile(provider, Path(cwd), env)
+    labels.update({f"agent.{key}": value for key, value in options.items()})
     params = dict(argv=[provider, task], cwd=cwd, name=terminal, caller=parent,
                   parent=parent if outlive else None, no_parent=not outlive,
-                  outlive_parent=outlive, wait=False,
-                  labels={"spawned-by": parent or "cli", "desk.account": name,
-                          "agent.config_dir": home},
-                  env={PINNED_HOME: home, ai_accounts.HOME_VARIABLE[provider]: home})
+                  outlive_parent=outlive, wait=False, labels=labels, env=env)
     try:
         return result(rpc([("terminal.run", params)], timeout=145)[0])
     except HistoryError as exc:

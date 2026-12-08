@@ -4,15 +4,22 @@
 # Telegram topic. Prints the terminal address.
 #
 # herdr-spawn --name NAME [--agent codex|claude] [--cwd DIR] [--on MACHINE]
-#             [--account NAME] [--telegram "Topic name"] [--no-report] [--require-capacity] [--space NAME] [--tab NAME] -- "task text"
+#             [--account NAME] [--model ID] [--effort LEVEL] [--telegram "Topic name"] [--no-report] [--require-capacity] [--space NAME] [--tab NAME] -- "task text"
 set -eu
-agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab="" require_capacity=0 account=""
+agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab="" require_capacity=0 account="" model_set=0 effort_set=0 model="" effort=""
 parent=${HC_TERMINAL_ID:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) name=$2; shift 2;;
     --agent) agent=$2; shift 2;;
     --account) account=$2; shift 2;;
+    --model|--effort)
+      [ "$#" -ge 2 ] && [ "${2#-}" = "$2" ] || { echo "herdr-spawn: $1 needs a value" >&2; exit 2; }
+      case "$1" in
+        --model) model=$2; model_set=1;;
+        --effort) effort=$2; effort_set=1;;
+      esac
+      shift 2;;
     --cwd) cwd=$2; shift 2;;
     --on) on=$2; shift 2;;
     --telegram) topic=$2; shift 2;;
@@ -52,7 +59,7 @@ if [ -n "$on" ]; then
     fi
 fi
 gate="$HOME/.local/bin/gate"
-if [ "$require_capacity" = 1 ] || [ -n "$account" ]; then
+if [ "$require_capacity" = 1 ] || [ -n "$account" ] || [ "$model_set" = 1 ] || [ "$effort_set" = 1 ]; then
   [ -z "$on" ] || { echo "herdr-spawn: capacity-checked launches must start on the destination host" >&2; exit 2; }
   [ -x "$gate" ] || { echo "herdr-spawn: capacity check unavailable; install the resource gate and retry" >&2; exit 127; }
   launch_parent=
@@ -64,6 +71,8 @@ if [ "$require_capacity" = 1 ] || [ -n "$account" ]; then
   else
     set --
   fi
+  [ "$model_set" = 0 ] || set -- "$@" --model "$model"
+  [ "$effort_set" = 0 ] || set -- "$@" --effort "$effort"
   out=$("$gate" launch-spawn --name "$name" --cwd "$cwd" "$@" ${launch_parent:+"$launch_parent"} -- "$agent" "$task")
 else
   # The desk's account policy: refuse now what the launcher would refuse at exec.
