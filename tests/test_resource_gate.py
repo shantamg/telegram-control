@@ -978,6 +978,26 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual((ran.returncode, ran.stdout.strip()), (0, "hi"))
         self.assertEqual(self.gate("run", "--", "sh", "-c", "kill -TERM $$").returncode, 128 + 15)
 
+    def test_run_fails_when_a_command_fails_inside_a_pipe(self):
+        piped = self.gate("run", "sh -c 'echo ran; exit 7' | tail -n 1")
+        self.assertEqual((piped.returncode, piped.stdout.strip()), (7, "ran"))
+        self.assertEqual(self.gate("run", "true | tail -n 1").returncode, 0)
+        prefixed = self.gate("run", "--", "CODE=6", "sh", "-c", "exit $CODE")
+        self.assertEqual(prefixed.returncode, 6)
+
+    def test_run_uses_bash_for_pipefail_when_the_shell_is_plain_sh(self):
+        with unittest.mock.patch.dict(os.environ, {"SHELL": "/bin/sh"}), \
+                unittest.mock.patch.object(gate.shutil, "which", return_value="/usr/bin/bash"):
+            self.assertEqual(gate.command_argv(["false | tail"]), ["/usr/bin/bash", "-o", "pipefail", "-c", "false | tail"])
+        with unittest.mock.patch.dict(os.environ, {"SHELL": "/bin/sh"}), \
+                unittest.mock.patch.object(gate.shutil, "which", return_value=None):
+            self.assertEqual(gate.command_argv(["false | tail"]), ["/bin/sh", "-c", "false | tail"])
+        with unittest.mock.patch.dict(os.environ, {"SHELL": "/usr/bin/fish"}):
+            self.assertEqual(gate.command_argv(["false | tail"]), ["/usr/bin/fish", "-c", "false | tail"])
+        with unittest.mock.patch.dict(os.environ, {"SHELL": "/bin/zsh"}):
+            self.assertEqual(gate.command_argv(["A=1", "x y"]), ["/bin/zsh", "-o", "pipefail", "-c", "A=1 'x y'"])
+        self.assertEqual(gate.command_argv(["pytest", "-q"]), ["pytest", "-q"])
+
     def test_systemd_run_is_redirected_without_wrapping_systemd_run(self):
         reason = self.hook("systemd-run --user ./launch_full.sh")["permissionDecisionReason"]
         self.assertIn("gate job <short-name> '<job command>'", reason)
@@ -1366,6 +1386,26 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((lease["source"], lease["name"]), (f"caller-box:{self.repo}", "telegram-control@caller-box"))
         self.assertEqual(self.leftovers("bot-b"), [])  # its own run dir and the stale one
         self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_a_remote_command_that_fails_inside_a_pipe_fails_the_run(self):
+        done = self.gate("--remote", "bot-a", "sh -c 'echo ran; exit 7' | tail -n 1")
+        self.assertEqual((done.returncode, done.stdout), (7, "ran\n"), done.stderr)
+        self.assertIn("the command runs in its root", done.stderr)
+        self.assertEqual(self.gate("--remote", "bot-a", "true | tail -n 1").returncode, 0)
+
+    def test_a_subdirectory_caller_runs_there_and_is_told_so(self):
+        sub = self.repo / "pkg/deep"
+        sub.mkdir(parents=True)
+        (sub / "here.txt").write_text("here\n")
+        run = lambda command: subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a", command], cwd=sub,
+                                             env=self.env, capture_output=True, text=True, timeout=60)
+        done = run("cat here.txt; test -f ../../committed.txt")
+        self.assertEqual((done.returncode, done.stdout), (0, "here\n"), done.stderr)
+        self.assertIn("the command runs in pkg/deep/ (the caller's directory, not the root)", done.stderr)
+        (sub / "here.txt").unlink()  # nothing tracked is left there, so the directory is not shipped
+        missing = run("true")
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("the caller's directory (pkg/deep) is not in the shipped tree", missing.stdout + missing.stderr)
 
     def test_uses_the_installed_runner_and_sends_only_request_data(self):
         result = self.gate("--remote", "bot-a", "echo from-installed-runner")

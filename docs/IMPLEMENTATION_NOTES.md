@@ -3642,6 +3642,25 @@ and runs CMD there, in that host's own gate:
   the tree into a one-commit repo (`gate run --remote snapshot`), so tests that
   ask git about their checkout work, but its HEAD is not the caller's and
   uncommitted edits show as committed.
+- **Where and how the command runs:** in the caller's directory relative to
+  the repository root, as a local `gate run` does (so `--remote auto` behaves
+  the same when it falls back to the local gate). The caller's first line says
+  which: `the command runs in its root` or `the command runs in portal/ (the
+  caller's directory, not the root)`. A caller in `portal/` therefore runs
+  `npm test`, not `cd portal && npm test`. If nothing shipped lies in that
+  directory, the run exits 1 with `the caller's directory (...) is not in the
+  shipped tree`. The command runs under `bash -o pipefail` (plain `sh` only
+  where the sandbox has no bash), so `failing-tests | tail` exits with the
+  tests' status. Before 2026-12-09 it ran under `/bin/sh` and such a run
+  exited 0; two failed runs were read as passes. Local `gate run '<cmd>'` had
+  the same fault through `$SHELL -c` and now adds `-o pipefail` for bash and
+  zsh, and uses bash when `$SHELL` is `sh`, `dash` or unset; another shell
+  (fish) is left as it is. A consequence: a producer killed by SIGPIPE
+  (`long-output | head -1`) now fails the run with 141. The pipefail part is
+  destination-side code, so it applies on a machine once its installed gate
+  is updated. Tests: a failing command piped to `tail` exits with its own
+  status locally and through the fake transport; a subdirectory caller runs
+  in that subdirectory and is told so.
 - **Which repos:** only those whose remote URL names one of `remote_repos`
   (default: workflow-desks, telegram-control, resource-guard, herdr-flow,
   limits-dashboard); anything else exits 1 before contacting a machine.
