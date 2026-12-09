@@ -232,12 +232,15 @@ class BoundLaunchTest(unittest.TestCase):
 
     def test_template_launch_at_a_cut_over_desk_needs_a_routed_template(self):
         self.policy()
-        pinned = {herdr_accounts.PINNED_HOME: str(self.profile.claude)}
-        herdr_accounts.check_launch("claude", self.desks / "tooling/work", pinned)
-        (self.xdg / "herdr-core/templates/claude.md").write_text("---\ncommand: claude\n---\n")
-        with self.assertRaisesRegex(ValueError, "template does not start through"):
-            herdr_accounts.check_launch("claude", self.desks / "tooling/work", pinned)
-        herdr_accounts.check_launch("claude", self.desks / "other/work", {})
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                pinned = {herdr_accounts.PINNED_HOME: str(self.profile.home(provider))}
+                herdr_accounts.check_launch(provider, self.desks / "tooling/work", pinned)
+                template = self.xdg / "herdr-core/templates" / f"{provider}.md"
+                template.write_text(f"---\ncommand: {provider}\n---\n")
+                with self.assertRaisesRegex(ValueError, "template does not start through"):
+                    herdr_accounts.check_launch(provider, self.desks / "tooling/work", pinned)
+                herdr_accounts.check_launch(provider, self.desks / "other/work", {})
 
     def test_other_desks_and_cutover_off_keep_todays_launch(self):
         for case, folder in (("other desk", self.desks / "other/work"), ("off", self.desks / "tooling/work")):

@@ -84,7 +84,10 @@ def provider_home(pid, provider):
     key = PROVIDER_HOME[provider]
     try:
         if sys.platform.startswith("linux"):
-            values = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            environment = Path(f"/proc/{pid}/environ").read_bytes()
+            if not environment:
+                return None
+            values = environment.split(b"\0")
             path = next((os.fsdecode(value).split("=", 1)[1] for value in values
                          if value.startswith(key.encode() + b"=")), "")
         elif sys.platform == "darwin":
@@ -92,13 +95,15 @@ def provider_home(pid, provider):
             # Extract only the provider directory and never log the output.
             command = subprocess.check_output(["/bin/ps", "eww", "-p", str(pid), "-o", "command="],
                                               text=True, errors="replace", timeout=5)
+            if not command.strip():
+                return None
             matches = list(re.finditer(rf"(?:^| ){key}=(.*?)(?= [A-Za-z_][A-Za-z0-9_]*=|\n|$)", command))
             path = matches[-1][1] if matches else ""
         else:
             return None
-        directory = Path(path)
-        if directory.is_absolute() and directory.is_dir():
-            return directory
+        directory = Path(path) if path else Path.home() / f".{provider}"
+        if directory.is_absolute():
+            return directory.resolve()
     except (OSError, subprocess.SubprocessError):
         pass
     return None
@@ -141,6 +146,9 @@ def record_sessions():
             labels.update({"agent.kind": session[0], "agent.session": session[1]})
             if session[2] or old.get("agent.config_dir"):
                 labels["agent.config_dir"] = str(session[2]) if session[2] else ""
+            default = (Path.home() / f".{session[0]}").resolve()
+            if session[2] == default or old.get("agent.personal_home"):
+                labels["agent.personal_home"] = session[1] if session[2] == default else ""
         changed = {key: value for key, value in labels.items() if old.get(key) != value}
         if changed:
             changes.append(("terminal.label", {"terminal": address, "labels": changed}))

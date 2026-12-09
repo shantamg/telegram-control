@@ -3,9 +3,9 @@
 
 gate status                     host numbers, slot holders, waiters
 gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
-gate run --remote auto|M [--wait] [--time-limit MIN] CMD...
+gate run --remote auto|M [--wait] [--needs browser] [--time-limit MIN] CMD...
                                 ship this worktree to another machine and run CMD there, sandboxed, in its gate
-gate job NAME CMD...            start a long background job in a low-priority slot
+gate job [--max-lifetime 2h] NAME CMD...            start a long background job in a low-priority slot
 gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
 gate off [REASON] | gate on     kill switch for this host
 gate hook                       Claude Code / Codex PreToolUse hook (reads the tool call on stdin)
@@ -33,7 +33,9 @@ import tarfile
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Callable
 
 HOME = Path.home()
 STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resource-gate"
@@ -230,6 +232,7 @@ def take_slot(pool: str, slots: int, record: dict) -> int | None:
             os.close(fd)
             continue
         record["slot"] = slot
+        record["acquired"] = time.time()
         write_json(STATE / f"{pool}-{slot}.json", record)
         return fd
     return None
@@ -237,6 +240,8 @@ def take_slot(pool: str, slots: int, record: dict) -> int | None:
 
 def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Return (lock fd or -1 for slotless pools, refusal reasons)."""
+    if pool != "spawn":
+        stop_orphan_jobs(leases())
     reasons = overloads(snapshot(), cfg, pool)
     if reasons:
         return None, reasons
@@ -246,6 +251,7 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
         return None, reasons
     if key is None:
         if pool != "spawn":
+            record["acquired"] = time.time()
             write_json(STATE / f"{pool}-{os.getpid()}.json", record)
         return -1, []
     fd = take_slot(pool, int(cfg[key]), record)
@@ -295,7 +301,8 @@ def held_by_ancestor() -> bool:
 
 
 def is_long(lease: dict, cfg: dict) -> bool:
-    return not lease["pool"].startswith("wait:") and time.time() - lease["started"] >= float(cfg["long_hold_minutes"]) * 60
+    started = lease.get("acquired", lease["started"])
+    return not lease["pool"].startswith("wait:") and time.time() - started >= float(cfg["long_hold_minutes"]) * 60
 
 
 def age(seconds: float) -> str:
@@ -312,7 +319,8 @@ def holder_lines(held: list[dict], cfg: dict) -> list[str]:
         slot = f"{lease['pool']}-{lease['slot']}" if lease.get("slot") else lease["pool"]
         who = lease["terminal"] or lease.get("source", "").split(":")[0] or f"pid {lease['pid']}"
         flag = "LONG" if is_long(lease, cfg) else ""
-        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}  {lease['command'][:70]}")
+        elapsed = age(now - lease.get("acquired", lease["started"]))
+        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {elapsed:>6} {flag:<4}  {lease['command'][:70]}")
     return lines
 
 
@@ -815,14 +823,31 @@ def run(args: argparse.Namespace) -> int:
         return 1
     if args.remote:
         return run_remote(args, command)
+    return run_local(args, command)
+
+
+def run_local(args: argparse.Namespace, command: list[str],
+              retry_remote: Callable[[], Callable[[], int] | None] | None = None) -> int:
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
-    if OFF.exists() or held_by_ancestor():
+    lifetime = getattr(args, "job_lifetime", None)
+    if lifetime is None and (OFF.exists() or held_by_ancestor()):
         os.execvp(argv[0], argv)
+    scratch = STATE / "jobs"
+    if lifetime is not None:
+        scratch.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(prefix="control-", dir=scratch) if lifetime is not None
+          else nullcontext()) as control:
+        return run_with_lease(args, argv, text, retry_remote, lifetime, control)
+
+
+def run_with_lease(args, argv, text, retry_remote, lifetime, control):
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
     record = lease_record(pool, name, text)
+    if control:
+        record["job_control"] = Path(control).name
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
@@ -830,28 +855,129 @@ def run(args: argparse.Namespace) -> int:
             record["started"] = float(since)
     except (OSError, ValueError, KeyError):
         pass
+    deadline = time.monotonic() + lifetime if control else None
     fd, reasons = admit(pool, record, cfg)
     if fd is None and not args.wait:
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
         return REFUSED
     if fd is None:
-        fd = wait_for(pool, record, cfg, reasons, args.max_wait, text)
+        fd = wait_for(pool, record, cfg, reasons, args.max_wait, text, retry_remote, job_deadline=deadline)
+        if callable(fd):
+            return fd()
         if fd is None:
             return REFUSED
     marker.unlink(missing_ok=True)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
-    child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, lambda number, _frame: child.send_signal(number))
-    code = child.wait()
-    code = 128 - code if code < 0 else code
-    for path in (STATE / f"{pool}-{record['pid']}.json", *STATE.glob(f"{pool}-*.json")):
+    try:
+        if control:
+            return supervise_job(argv, env, record, deadline)
+        child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, lambda number, _frame: child.send_signal(number))
+        code = child.wait()
+        return 128 - code if code < 0 else code
+    finally:
+        path = STATE / (f"{pool}-{record['slot'] or record['pid']}.json")
+        path.unlink(missing_ok=True)
+        if fd >= 0:
+            os.close(fd)
+
+
+def job_stop_path(record):
+    return STATE / "jobs" / record["job_control"] / "orphan"
+
+
+def stop_orphan_jobs(records):
+    jobs = [r for r in records if r.get("terminal") and
+            re.fullmatch(r"control-[a-z0-9_]+", r.get("job_control", ""))]
+    if not jobs:
+        return
+    for terminal in {r["terminal"] for r in jobs}:
         try:
-            if json.loads(path.read_text()).get("pid") == record["pid"]:
-                path.unlink()
-        except (OSError, ValueError):
+            proc = subprocess.run([shutil.which("hc") or hc_command(), "get", terminal, "--json"],
+                                  capture_output=True, timeout=3)
+            if not proc.returncode or json.loads(proc.stdout or proc.stderr)["error"]["kind"] != "not_found":
+                continue
+            for record in jobs:
+                if record["terminal"] == terminal:
+                    try:
+                        job_stop_path(record).touch()
+                    except FileNotFoundError:
+                        pass  # job exited while hc was looking up the holder
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            continue
+
+
+def tell_job_holder(record, reason):
+    terminal = record["terminal"]
+    message = f"gate job {record['name']}: {reason}; ending the job."
+    print(message, file=sys.stderr)
+    if terminal:
+        try:
+            subprocess.run([shutil.which("hc") or hc_command(), "send", terminal, message], capture_output=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
             pass
-    return code
+
+
+def supervise_job(argv, env, record, deadline):
+    stopping = []
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda number, _frame: stopping.append(number))
+    orphan = job_stop_path(record)
+    if orphan.exists():
+        tell_job_holder(record, "the holder terminal closed")
+        return 143
+    if time.monotonic() >= deadline:
+        tell_job_holder(record, "maximum lifetime expired")
+        return 124
+    runner = [sys.executable, str(Path(__file__).resolve()), "job-command", *argv]
+    child = subprocess.Popen(runner, env=env, start_new_session=True)
+    while True:
+        # Leave the leader unreaped during shutdown so its group ID cannot
+        # be reused before the final signal.
+        if stopping or orphan.exists() or time.monotonic() >= deadline:
+            reason = ("the runner was stopped" if stopping else "the holder terminal closed"
+                      if orphan.exists() else "maximum lifetime expired")
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            kill_at = time.monotonic() + JOB_STOP_GRACE
+            tell_job_holder(record, reason)
+            time.sleep(max(0, kill_at - time.monotonic()))
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            return 124 if reason == "maximum lifetime expired" else 143
+        try:
+            code = child.wait(timeout=min(0.2, max(0, deadline - time.monotonic())))
+            return 128 - code if code < 0 else code
+        except subprocess.TimeoutExpired:
+            continue
+
+
+
+def job_command(argv):
+    """Lead the job's group until the command and its group members have exited."""
+    leader = os.getpid()
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda _number, _frame: None)
+    code = subprocess.call(argv)
+    while True:
+        # The process listing runs in its own group. Ignore zombies, which
+        # already exited and may wait indefinitely for their parent to reap.
+        try:
+            listing = subprocess.run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True,
+                                     text=True, timeout=3, check=True, start_new_session=True)
+        except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            time.sleep(0.2)
+            continue  # keep the group alive for the supervisor's deadline
+        if not any(len(fields) == 3 and fields[0] != str(leader) and fields[1] == str(leader)
+                   and not fields[2].startswith("Z") for fields in map(str.split, listing.stdout.splitlines())):
+            return 128 - code if code < 0 else code
+        time.sleep(0.2)
 
 
 # Heavy work runs below the agents and Herdr, so they keep the CPU under contention.
@@ -887,7 +1013,9 @@ def install_slices() -> list[str]:
 
 
 def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None,
-             command: str) -> int | None:
+             command: str,
+             retry_remote: Callable[[], Callable[[], int] | None] | None = None,
+             *, job_deadline: float | None = None) -> int | Callable[[], int] | None:
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
@@ -896,17 +1024,34 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     loaded = installed_version()
     try:
         while deadline is None or time.time() < deadline:
-            time.sleep(float(cfg["wait_poll_s"]))
-            if loaded and installed_version() != loaded:
+            poll = float(cfg["wait_poll_s"])
+            if job_deadline is not None:
+                time.sleep(min(poll, max(0, job_deadline - time.monotonic())))
+                if time.monotonic() >= job_deadline:
+                    tell_job_holder(record, "maximum lifetime expired while waiting")
+                    return None
+            else:
+                time.sleep(poll)
+            if job_deadline is None and loaded and installed_version() != loaded:
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
                 os.environ["GATE_WAIT_SINCE"] = repr(record["started"])
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             marker.touch()  # heartbeat: a stopped waiter stops touching and loses its place (queue_reasons)
             fd, reasons = admit(pool, record, cfg)
+            if record.get("job_control") and job_stop_path(record).exists():
+                if fd is not None:
+                    (STATE / f"{pool}-{record['slot']}.json").unlink(missing_ok=True)
+                    os.close(fd)
+                tell_job_holder(record, "the holder terminal closed")
+                return None
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
                 return fd
+            if retry_remote and (deadline is None or time.time() < deadline):
+                ready = retry_remote()
+                if ready is not None and (deadline is None or time.time() < deadline):
+                    return ready
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
@@ -1019,20 +1164,31 @@ def launch_spawn(args: argparse.Namespace) -> int:
         return 128 - code if code < 0 else code
 
 
+JOB_STOP_GRACE = 30
+
+
+def job_lifetime(value):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smh]?)", value)
+    if match:
+        seconds = float(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
+        if 0 < seconds < float("inf"):
+            return seconds
+    raise argparse.ArgumentTypeError("use a positive duration, e.g. 90s, 30m or 2h")
+
+
 def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
         sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
-    if held_by_ancestor():
-        argv = command_argv(command)
-        os.execvp(argv[0], argv)
-    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, "--", *command]
+    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job",
+             "--job-lifetime", str(args.max_lifetime), "--name", args.name, "--", *command]
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
                         f"--description=gate job {args.name}",  # the default, the command line, goes to the journal
                         "--slice=gate-background.slice",
-                        "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
+                        "-p", "Nice=10", "-p", "KillMode=mixed", "-p", "TimeoutStopSec=40",
+                        f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
                         "--", *inner], check=True)
         print(f"Started {unit} in gate-background.slice (low CPU weight). It waits for the background slot.\n"
               f"Follow:  journalctl --user -u {unit} -f\nStop:    systemctl --user stop {unit}")
@@ -1051,9 +1207,11 @@ def status(args: argparse.Namespace) -> int:
     cfg = settings()
     snap = snapshot()
     held = leases()
+    stop_orphan_jobs(held)
     if args.json:
         now = time.time()
-        held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg)} for lease in held]
+        held = [{**{k: v for k, v in lease.items() if k != "job_control"},
+                 "age_s": now - lease.get("acquired", lease["started"]), "long": is_long(lease, cfg)} for lease in held]
         print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
                           "overloaded": overloads(snap, cfg, "heavy"),
                           "spawn_overloaded": overloads(snap, cfg, "spawn")}, indent=2))
@@ -1103,6 +1261,7 @@ REMOTE_TREE_FILES = 50_000
 REMOTE_MAX_STAGED = 16
 REMOTE_SPEC_BYTES = 16 << 10
 REMOTE_MAX_RUN_S = 4 * 3600
+REMOTE_BROWSER_ADDRESS_SPACE = 2 << 40  # Chromium reserves virtual space; MemoryMax still caps resident memory.
 REMOTE_WORKSPACE_BYTES = 768 << 20
 REMOTE_TMP = Path("/tmp")
 REMOTE_JOB_ROOT = REMOTE_TMP / ".gate"
@@ -1127,20 +1286,21 @@ SANDBOX_ETC = ["passwd", "group", "hosts", "resolv.conf", "nsswitch.conf", "loca
                "alternatives", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "os-release", "mime.types"]
 
 
-def hc_exec(machine: str, argv: list[str], stdin: bytes | None = None, timeout: int = 60) -> subprocess.CompletedProcess:
+def hc_exec(machine: str, argv: list[str], stdin: bytes | None = None, timeout: int = 60,
+            *, grace: int = 30) -> subprocess.CompletedProcess:
     command = [hc_command(), "exec", "--on", machine, "--timeout", str(timeout), *(["-i"] if stdin is not None else []), "--", *argv]
     try:
-        return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout + 30,
+        return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout + grace,
                               stdin=None if stdin is not None else subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(command, 255, b"", str(exc).encode())
 
 
 def remote_side(machine: str, run_id: str, op: str, *args: str, data: bytes | None = None,
-                timeout: int = 60) -> subprocess.CompletedProcess:
+                timeout: int = 60, grace: int = 30) -> subprocess.CompletedProcess:
     """Invoke the destination's installed gate. Keep the transport shell static."""
     return hc_exec(machine, ["sh", "-c", 'exec "$HOME/.local/bin/gate" remote-v2 "$@"',
-                             "sh", op, run_id, *args], data, timeout)
+                             "sh", op, run_id, *args], data, timeout, grace=grace)
 
 
 def installed_remote_command(op: str, run_id: str, *args: str) -> list[str]:
@@ -1157,9 +1317,9 @@ def machines() -> list[str] | None:
         return None
 
 
-def probe(machine: str) -> tuple[dict | None, str]:
+def probe(machine: str, quick: bool = False) -> tuple[dict | None, str]:
     """(free heavy slots and CPUs, "") or (None, why the machine cannot take a sandboxed run)."""
-    done = remote_side(machine, "-", "probe", timeout=30)
+    done = remote_side(machine, "-", "probe", timeout=3 if quick else 30, grace=0 if quick else 30)
     why = done.stderr.decode(errors="replace").strip().splitlines()
     try:
         found = json.loads(done.stdout.decode().strip().splitlines()[-1])
@@ -1176,11 +1336,11 @@ def probe(machine: str) -> tuple[dict | None, str]:
     return found, ""
 
 
-def pick_machine(wanted: str) -> tuple[str | None, str, bool]:
+def pick_machine(wanted: str, prefer_browser: bool = False, *, quick: bool = False) -> tuple[str | None, str, bool]:
     """Return the machine, explanation and whether local fallback is allowed.
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
-    machine with the most free heavy slots."""
+    machine with the most free heavy slots. For browser jobs, try free hosts advertising Chromium first."""
     listed = settings()["remote_order"] if wanted == "auto" else []
     order = [m for m in listed if m != HOST]
     if listed and not order:
@@ -1191,14 +1351,30 @@ def pick_machine(wanted: str) -> tuple[str | None, str, bool]:
     if not candidates:
         return None, "no other machine is connected", True
     with ThreadPoolExecutor(len(candidates)) as pool:
-        found = dict(zip(candidates, pool.map(probe, candidates)))
+        found = dict(zip(candidates, pool.map(lambda m: probe(m, quick), candidates)))
     usable = {m: info for m, (info, _why) in found.items() if info}
     if not usable:
         return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False
+    if prefer_browser:
+        usable = {m: info for m, info in usable.items() if type(info.get("browser")) is bool}
+        if not usable:
+            return None, "no destination advertises the browser profile", False
+        if wanted == "auto":
+            browsers = {m: info for m, info in usable.items() if info["browser"] and info["free"] > 0}
+            usable = browsers or usable
     if order:
         best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
         if best is None:
-            return None, f"no free heavy slot on {', '.join(order)} (remote_order), or unreachable", len(usable) == len(candidates)
+            notes = []
+            for m, (info, why) in found.items():
+                if m in usable:
+                    why = f"no free heavy slot (0 of {info['heavy_slots']})"
+                    if isinstance(info.get("unavailable"), str) and info["unavailable"]:
+                        why += f": {info['unavailable']}"
+                elif info:
+                    why = "does not advertise the browser profile"
+                notes.append(f"{m}: {why}")
+            return None, "; ".join(notes), len(usable) == len(candidates)
     else:
         best = max(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]))
     selected = usable[best]
@@ -1261,18 +1437,36 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     if args.net:  # bwrap --share-net would share the host's network, EC2 metadata service and role credentials included
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
-    top, repo, payload = worktree_payload()
-    machine, note, local_fallback = pick_machine(args.remote)
+    workspace = worktree_payload()
+    machine, note, local_fallback = pick_machine(args.remote, prefer_browser=args.needs == "browser")
     if machine is None and (args.remote != "auto" or not local_fallback):
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
         return 1
     if machine is None:
-        print(f"gate: no remote run ({note}); running on {HOST}'s gate instead.", file=sys.stderr)
-        args.remote = None
-        return run(args)
+        def retry_remote() -> Callable[[], int] | None:
+            target, detail, _ = pick_machine("auto", prefer_browser=args.needs == "browser", quick=True)
+            if target is None:
+                return None
+            return lambda: ship_remote(args, text, workspace, target, detail)
+
+        retry = retry_remote if args.wait and any(m != HOST for m in settings()["remote_order"]) else None
+        fallback = (f"trying {HOST}'s gate and rechecking remotes while queued"
+                    if retry else f"running on {HOST}'s gate instead")
+        print(f"gate: no remote run ({note}); {fallback}.", file=sys.stderr)
+        return run_local(args, command, retry)
+    return ship_remote(args, text, workspace, machine, note)
+
+
+def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str, bytes],
+                machine: str, note: str) -> int:
+    top, repo, payload = workspace
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
+    terminal = os.environ.get("HC_TERMINAL_ID", "").removeprefix(f"{HOST}/")
+    source = f"{HOST}/{terminal}" if re.fullmatch(r"t[0-9a-z]+", terminal) else HOST
     spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
-            "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
+            "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{source}:{top}"}
+    if args.needs:
+        spec["needs"] = args.needs
     spec_data = json.dumps(spec).encode()
     if len(spec_data) > REMOTE_SPEC_BYTES:
         sys.exit("gate run --remote: request is too large")
@@ -1335,8 +1529,14 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
 
 # The destination runs `remote-v2 OP RUN_ID ...` using its own installation.
 
+def playwright_cache() -> Path | None:
+    cache = HOME / ".cache/ms-playwright"
+    # A redirected cache must not expose an unrelated host directory.
+    return cache if cache.is_dir() and cache.resolve() == cache else None
+
+
 def sandbox_argv(work: Path, limits: tuple[int, int] | None = None) -> list[str] | None:
-    """bwrap, started with an empty environment, with only /usr, a few /etc files and the scratch dir, and no
+    """bwrap, started with an empty environment, with an allowlist of mounts and no
     network; None when bwrap cannot run here. bwrap is the sandbox's PID 1, so its /proc/1/environ is visible.
     limits (address-space bytes, processes) become the command's RLIMIT_AS and RLIMIT_NPROC: RLIMIT_NPROC counts
     the sandbox's own user namespace, so it is per run."""
@@ -1359,8 +1559,12 @@ def sandbox_argv(work: Path, limits: tuple[int, int] | None = None) -> list[str]
     # required (not -try), since RLIMIT_NPROC would otherwise count every process of the user on the host.
     root = REMOTE_JOB_ROOT
     argv += ["--size", str(REMOTE_WORKSPACE_BYTES), "--tmpfs", str(REMOTE_TMP),
-             "--dir", str(root), "--ro-bind", str(work / "tree"), str(root / "input"),
-             "--remount-ro", "/", "--remount-ro", "/dev", "--remount-ro", "/proc", "--chdir", str(root),
+             "--dir", str(root), "--ro-bind", str(work / "tree"), str(root / "input")]
+    cache = playwright_cache()
+    if cache is not None:
+        argv += ["--ro-bind", str(cache), str(cache)]
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(cache)
+    argv += ["--remount-ro", "/", "--remount-ro", "/dev", "--remount-ro", "/proc", "--chdir", str(root),
              "--unshare-user", "--disable-userns", "--unshare-ipc", "--unshare-pid",
              "--unshare-net", "--unshare-uts", "--die-with-parent", "--new-session", "--clearenv"]
     for key, value in env.items():
@@ -1570,7 +1774,10 @@ def remote_job(base: Path) -> int:
     holder = int((base / "held").read_text())
     if OFF.exists() or not alive(holder) or (base / "release").exists():
         raise ValueError("remote job has no active resource admission")
-    sandbox = sandbox_argv(work, (memory_bytes(cfg["remote_memory_max"]), int(cfg["remote_tasks_max"])))
+    address_space = memory_bytes(cfg["remote_memory_max"])
+    if spec.get("needs") == "browser":
+        address_space = max(address_space, REMOTE_BROWSER_ADDRESS_SPACE)
+    sandbox = sandbox_argv(work, (address_space, int(cfg["remote_tasks_max"])))
     if sandbox is None:
         raise ValueError("no bwrap on this host")
     argv = [*sandbox, "/bin/sh", "-c", SNAPSHOT, "sh", str(REMOTE_JOB_ROOT), spec["cwd"], spec["command"]]
@@ -1726,11 +1933,24 @@ def remote_support_problem() -> str:
 def remote_probe() -> int:
     cfg = settings()
     held = leases()
-    busy = len([l for l in held if l["pool"] in ("heavy", "wait:heavy")])
-    free = 0 if overloads(snapshot(), cfg, "heavy") else max(0, int(cfg["heavy_slots"]) - busy)
+    active = sum(l["pool"] == "heavy" for l in held)
+    waiting = sum(l["pool"] == "wait:heavy" and polling(l["pid"], cfg) for l in held)
+    reasons = overloads(snapshot(), cfg, "heavy")
+    slots = int(cfg["heavy_slots"])
+    free = 0 if reasons else max(0, slots - active - waiting)
+    if not free:
+        reasons.append(f"{active} of {slots} heavy slots held, {waiting} active heavy waiters")
     problem = remote_support_problem()
-    print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": int(cfg["heavy_slots"]),
-                      "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True}))
+    cache = playwright_cache()
+    browser = cache is not None and any(
+        binary.is_file() and os.access(binary, os.X_OK)
+        for pattern in ("chromium-*/chrome-linux*/chrome",
+                        "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell")
+        for binary in cache.glob(pattern)
+    )
+    print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": slots,
+                      "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True,
+                      "browser": browser, "unavailable": "; ".join(reasons)}))
     return 0
 
 
@@ -1769,8 +1989,11 @@ def read_remote_spec() -> dict:
     if len(raw) > REMOTE_SPEC_BYTES:
         raise ValueError("request is too large")
     spec = json.loads(raw)
-    if not isinstance(spec, dict) or set(spec) != {"repo", "command", "cwd", "wait", "limit_s", "name", "source"}:
+    fields = {"repo", "command", "cwd", "wait", "limit_s", "name", "source"}
+    if not isinstance(spec, dict) or set(spec) - {"needs"} != fields:
         raise ValueError("invalid request fields")
+    if "needs" in spec and spec["needs"] != "browser":
+        raise ValueError("invalid request field needs")
     for key in ("repo", "command", "cwd", "name", "source"):
         if not isinstance(spec[key], str) or not spec[key] or "\0" in spec[key]:
             raise ValueError(f"invalid request field {key}")
@@ -2051,14 +2274,21 @@ def uninstall(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["job-command"]:
+        if os.getpgrp() != os.getpid() or len(sys.argv) < 3:
+            return 2
+        return job_command(sys.argv[2:])
     parser = argparse.ArgumentParser(prog="gate", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("run")
     p.add_argument("--wait", action="store_true")
     p.add_argument("--max-wait", type=float)
+    p.add_argument("--job-lifetime", type=float, help=argparse.SUPPRESS)
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--remote", metavar="auto|MACHINE")
+    p.add_argument("--needs", choices=["browser"],
+                   help="use the remote browser profile and prefer free hosts with cached Chromium in auto mode")
     p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # always refused, with the reason
     p.add_argument("--time-limit", type=float, metavar="MINUTES", default=settings()["remote_time_limit_minutes"],
                    help="with --remote: end the command after this long")
@@ -2070,6 +2300,8 @@ def main() -> int:
     p.add_argument("extra", nargs="*")
     p.set_defaults(func=remote_side_main)
     p = sub.add_parser("job")
+    p.add_argument("--max-lifetime", type=job_lifetime, default="2h", metavar="DURATION",
+                   help="maximum time including the wait for a slot (default: 2h)")
     p.add_argument("name")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=job)

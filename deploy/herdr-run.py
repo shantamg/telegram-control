@@ -123,7 +123,7 @@ def main():
     name = sys.argv[1]
     if name in ("herdr-show", "herdr-spawn", "herdr-tree", "herdr-resume"):
         command = [str(app / "skills/herdr-session/scripts" / name)]
-    elif name in ("codex", "account"):
+    elif name in ("claude", "codex", "account"):
         # Herdr launches use the workspace's ai-accounts profile, as `ai-accounts run` would.
         sys.path.insert(0, str(app))
         import ai_accounts
@@ -139,12 +139,17 @@ def main():
             raise SystemExit(0)
         if name == "codex":
             provider, command = "codex", [str(app / "deploy/codex-herdr"), *sys.argv[2:]]
+        elif name == "claude":
+            provider = "claude"
+            command = [str(Path.home() / ".local/share/herdr-tools/bin/claude"), *sys.argv[2:]]
         elif sys.argv[2:3] in (["claude"], ["codex"]) and sys.argv[3:]:
             provider, command = sys.argv[2], sys.argv[3:]
         else:
             raise ValueError("usage: herdr-account claude|codex COMMAND...")
         try:
-            command, environment = herdr_accounts.bound_launch(provider, command, os.environ)
+            command, environment = herdr_accounts.bound_launch(
+                provider, command, os.environ, carry_pin=name == "account" and provider == "claude",
+            )
             read_root = environment.pop(herdr_accounts.ALLOW_READ_ENV, None)
             if provider == "claude":
                 command = herdr_accounts.unattended_claude(command, read_root)
