@@ -804,12 +804,21 @@ def leases_in(pool: str) -> list[dict]:
 
 # ---------------------------------------------------------------- run, wait, job
 
-def command_argv(command: list[str]) -> list[str]:
+def shell_argv(script: str) -> list[str]:
+    """Run script with pipefail, so `failing-tests | tail` exits nonzero instead of with tail's 0. bash and zsh
+    have the option; where $SHELL is plain sh (or unset), bash is used if installed."""
     shell = os.environ.get("SHELL") or "/bin/sh"
+    if os.path.basename(shell) in ("sh", "dash"):
+        shell = shutil.which("bash") or shell
+    pipefail = ["-o", "pipefail"] if os.path.basename(shell) in ("bash", "zsh") else []
+    return [shell, *pipefail, "-c", script]
+
+
+def command_argv(command: list[str]) -> list[str]:
     if len(command) == 1 and re.search(r"[\s;&|<>$`*?(){}]", command[0]):
-        return [shell, "-c", command[0]]
+        return shell_argv(command[0])
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", command[0]):
-        return [shell, "-c", shlex.join(command)]
+        return shell_argv(shlex.join(command))
     return command
 
 
@@ -1276,7 +1285,14 @@ if ! (cp -RP "$1/input/." "$1/tree" && cd "$1/tree" && git init -q && git add -A
     echo 'gate: could not initialize the size-limited remote workspace' >&2
     exit 1
 fi
-cd "$1/tree/$2"
+if ! cd "$1/tree/$2"; then
+    echo "gate: the caller's directory ($2) is not in the shipped tree" >&2
+    exit 1
+fi
+# pipefail: `failing-tests | tail` must exit nonzero, not with tail's 0.
+if command -v bash >/dev/null 2>&1; then
+    exec bash -o pipefail -c "$3"
+fi
 exec /bin/sh -c "$3"
 """
 
@@ -1463,14 +1479,17 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
     terminal = os.environ.get("HC_TERMINAL_ID", "").removeprefix(f"{HOST}/")
     source = f"{HOST}/{terminal}" if re.fullmatch(r"t[0-9a-z]+", terminal) else HOST
-    spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
+    cwd = os.path.relpath(os.getcwd(), top)
+    spec = {"repo": repo, "command": text, "cwd": cwd, "wait": args.wait,
             "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{source}:{top}"}
     if args.needs:
         spec["needs"] = args.needs
     spec_data = json.dumps(spec).encode()
     if len(spec_data) > REMOTE_SPEC_BYTES:
         sys.exit("gate run --remote: request is too large")
-    print(f"gate: running on {note}; shipping {len(payload) // 1024} KB of {top.name}.", file=sys.stderr)
+    where = "its root" if cwd == "." else f"{cwd}/ (the caller's directory, not the root)"
+    print(f"gate: running on {note}; shipping {len(payload) // 1024} KB of {top.name}; the command runs in {where}.",
+          file=sys.stderr)
     stop = []
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: stop.append(number))
