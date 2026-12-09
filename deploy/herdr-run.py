@@ -150,10 +150,11 @@ def main():
             command, environment = herdr_accounts.bound_launch(
                 provider, command, os.environ, carry_pin=name == "account" and provider == "claude",
             )
+            read_root = environment.pop(herdr_accounts.ALLOW_READ_ENV, None)
+            if provider == "claude":
+                command = herdr_accounts.unattended_claude(command, read_root)
         except (ai_accounts.AccountError, ValueError, OSError) as exc:
             raise SystemExit(f"Herdr: launch refused: {exc}")
-        if provider == "claude":
-            command = herdr_accounts.unattended_claude(command)
         os.execvpe(command[0], command, environment)
     elif name in ("herdr-telegram", "relay-helper", "handler"):
         entry = app / ("on_message.py" if name == "handler" else "herdr_telegram.py")

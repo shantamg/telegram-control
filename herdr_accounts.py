@@ -17,6 +17,7 @@ import ai_accounts
 # ("" for the CLI default), so a resume reopens it where it lives even when the
 # directory's binding has changed since.
 PINNED_HOME = "HERDR_AGENT_HOME"
+ALLOW_READ_ENV = "HERDR_AGENT_ALLOW_READ"
 CODEX_ROLE_FLAGS = ("--herdr-review", "--herdr-writer")
 # Herdr sessions run unattended. Claude Code's "Teach auto mode about your
 # environment?" dialog (the bundled auto-mode-setup skill, 2.1.337) waits for a
@@ -27,13 +28,35 @@ CLAUDE_SETTINGS = '{"skillOverrides":{"auto-mode-setup":"off"}}'
 CLAUDE_EXECUTABLES = ("claude", "claude.exe")
 
 
-def unattended_claude(argv: list[str]) -> list[str]:
-    """argv with CLAUDE_SETTINGS right after the claude executable; unchanged when there is none."""
-    if CLAUDE_SETTINGS in argv:
+def scoped_read_root(provider: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    if provider != "claude":
+        raise ValueError("--allow-read is for Claude only")
+    root = Path(value)
+    if (not root.is_absolute() or root == Path("/")
+            or re.search(r"[\x00-\x1f\x7f*?\[\]{}()\\]", value)
+            or str(root.resolve()) != value or not (root / "DESK.md").is_file()):
+        raise ValueError("--allow-read needs a canonical desk directory without permission-pattern characters")
+    return value
+
+
+def unattended_claude(argv: list[str], read_root: str | None = None) -> list[str]:
+    settings = CLAUDE_SETTINGS
+    if read_root is not None:
+        root = scoped_read_root("claude", read_root)
+        scoped = json.loads(CLAUDE_SETTINGS)
+        scoped["permissions"] = {"allow": [f"Read(/{root}/**)"]}
+        settings = json.dumps(scoped)
+    if settings in argv:
         return argv
+    if CLAUDE_SETTINGS in argv:
+        return [settings if word == CLAUDE_SETTINGS else word for word in argv]
     for index, word in enumerate(argv):
         if Path(word).name in CLAUDE_EXECUTABLES:
-            return [*argv[:index + 1], "--settings", CLAUDE_SETTINGS, *argv[index + 1:]]
+            return [*argv[:index + 1], "--settings", settings, *argv[index + 1:]]
+    if read_root is not None:
+        raise ValueError("the Claude template does not contain a Claude executable for --allow-read")
     return argv
 
 
@@ -336,15 +359,18 @@ def check_launch(provider: str, directory: Path, environ: Mapping[str, str]) -> 
         routed_template(provider)
 
 
-def launch_named(name, provider, task, terminal, cwd, parent, outlive, *, model=None, effort=None):
+def launch_named(name, provider, task, terminal, cwd, parent, outlive, *, model=None, effort=None, allow_read=None):
     from herdr_history import HistoryError, result, rpc
 
     options = launch_options(provider, model, effort)
+    read_root = scoped_read_root(provider, allow_read)
     if outlive and not parent:
         raise ValueError("an outliving child requires a parent")
     routed_template(provider)
     labels = {"spawned-by": parent or "cli"}
     env = {LAUNCH_OPTION_ENV[key]: value for key, value in options.items()}
+    if read_root is not None:
+        env[ALLOW_READ_ENV] = read_root
     if name:
         _, home = named_profile(name, provider)
         labels.update({"desk.account": name, "agent.config_dir": home})

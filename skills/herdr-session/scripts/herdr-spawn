@@ -3,21 +3,31 @@
 # its parent, (3) reports back to the caller, and (4) optionally opens its own
 # Telegram topic. Prints the terminal address.
 #
-# herdr-spawn --name NAME [--agent codex|claude] [--cwd DIR] [--on MACHINE]
-#             [--account NAME] [--model ID] [--effort LEVEL] [--telegram "Topic name"] [--no-report] [--require-capacity] [--space NAME] [--tab NAME] -- "task text"
 set -eu
-agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab="" require_capacity=0 account="" model_set=0 effort_set=0 model="" effort=""
+
+usage() {
+  cat <<'EOF'
+usage: herdr-spawn --name NAME [--agent codex|claude] [--cwd DIR] [--on MACHINE]
+                   [--account NAME] [--model ID] [--effort LEVEL] [--allow-read DESK]
+                   [--telegram TOPIC] [--no-report] [--require-capacity]
+                   [--space NAME] [--tab NAME] -- TASK
+EOF
+}
+
+agent=codex name="" cwd="$PWD" on="" topic="" report=1 space="" tab="" require_capacity=0 account="" model_set=0 effort_set=0 model="" effort="" read_set=0 read_root=""
 parent=${HC_TERMINAL_ID:-}
 while [ $# -gt 0 ]; do
   case "$1" in
+    --help) usage; exit 0;;
     --name) name=$2; shift 2;;
     --agent) agent=$2; shift 2;;
     --account) account=$2; shift 2;;
-    --model|--effort)
+    --model|--effort|--allow-read)
       [ "$#" -ge 2 ] && [ "${2#-}" = "$2" ] || { echo "herdr-spawn: $1 needs a value" >&2; exit 2; }
       case "$1" in
         --model) model=$2; model_set=1;;
         --effort) effort=$2; effort_set=1;;
+        --allow-read) read_root=$2; read_set=1;;
       esac
       shift 2;;
     --cwd) cwd=$2; shift 2;;
@@ -31,7 +41,7 @@ while [ $# -gt 0 ]; do
     *) echo "herdr-spawn: unknown option $1" >&2; exit 2;;
   esac
 done
-[ -n "$name" ] && [ $# -ge 1 ] || { echo "usage: herdr-spawn --name NAME [opts] -- \"task\"" >&2; exit 2; }
+[ -n "$name" ] && [ $# -ge 1 ] || { usage >&2; exit 2; }
 task=$1
 # Call hc by its installed path: a terminal's PATH comes from whoever started
 # the hc server and may lack ~/.local/bin.
@@ -59,7 +69,7 @@ if [ -n "$on" ]; then
     fi
 fi
 gate="$HOME/.local/bin/gate"
-if [ "$require_capacity" = 1 ] || [ -n "$account" ] || [ "$model_set" = 1 ] || [ "$effort_set" = 1 ]; then
+if [ "$require_capacity" = 1 ] || [ -n "$account" ] || [ "$model_set" = 1 ] || [ "$effort_set" = 1 ] || [ "$read_set" = 1 ]; then
   [ -z "$on" ] || { echo "herdr-spawn: capacity-checked launches must start on the destination host" >&2; exit 2; }
   [ -x "$gate" ] || { echo "herdr-spawn: capacity check unavailable; install the resource gate and retry" >&2; exit 127; }
   launch_parent=
@@ -73,6 +83,7 @@ if [ "$require_capacity" = 1 ] || [ -n "$account" ] || [ "$model_set" = 1 ] || [
   fi
   [ "$model_set" = 0 ] || set -- "$@" --model "$model"
   [ "$effort_set" = 0 ] || set -- "$@" --effort "$effort"
+  [ "$read_set" = 0 ] || set -- "$@" --allow-read "$read_root"
   out=$("$gate" launch-spawn --name "$name" --cwd "$cwd" "$@" ${launch_parent:+"$launch_parent"} -- "$agent" "$task")
 else
   # The desk's account policy: refuse now what the launcher would refuse at exec.
