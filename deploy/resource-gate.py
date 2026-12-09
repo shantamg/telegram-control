@@ -5,7 +5,7 @@ gate status                     host numbers, slot holders, waiters
 gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
 gate run --remote auto|M [--wait] [--needs browser] [--time-limit MIN] CMD...
                                 ship this worktree to another machine and run CMD there, sandboxed, in its gate
-gate job NAME CMD...            start a long background job in a low-priority slot
+gate job [--max-lifetime 2h] NAME CMD...            start a long background job in a low-priority slot
 gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
 gate off [REASON] | gate on     kill switch for this host
 gate hook                       Claude Code / Codex PreToolUse hook (reads the tool call on stdin)
@@ -33,6 +33,7 @@ import tarfile
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable
 
@@ -231,6 +232,7 @@ def take_slot(pool: str, slots: int, record: dict) -> int | None:
             os.close(fd)
             continue
         record["slot"] = slot
+        record["acquired"] = time.time()
         write_json(STATE / f"{pool}-{slot}.json", record)
         return fd
     return None
@@ -238,6 +240,8 @@ def take_slot(pool: str, slots: int, record: dict) -> int | None:
 
 def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Return (lock fd or -1 for slotless pools, refusal reasons)."""
+    if pool != "spawn":
+        stop_orphan_jobs(leases())
     reasons = overloads(snapshot(), cfg, pool)
     if reasons:
         return None, reasons
@@ -247,6 +251,7 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
         return None, reasons
     if key is None:
         if pool != "spawn":
+            record["acquired"] = time.time()
             write_json(STATE / f"{pool}-{os.getpid()}.json", record)
         return -1, []
     fd = take_slot(pool, int(cfg[key]), record)
@@ -296,7 +301,8 @@ def held_by_ancestor() -> bool:
 
 
 def is_long(lease: dict, cfg: dict) -> bool:
-    return not lease["pool"].startswith("wait:") and time.time() - lease["started"] >= float(cfg["long_hold_minutes"]) * 60
+    started = lease.get("acquired", lease["started"])
+    return not lease["pool"].startswith("wait:") and time.time() - started >= float(cfg["long_hold_minutes"]) * 60
 
 
 def age(seconds: float) -> str:
@@ -313,7 +319,8 @@ def holder_lines(held: list[dict], cfg: dict) -> list[str]:
         slot = f"{lease['pool']}-{lease['slot']}" if lease.get("slot") else lease["pool"]
         who = lease["terminal"] or lease.get("source", "").split(":")[0] or f"pid {lease['pid']}"
         flag = "LONG" if is_long(lease, cfg) else ""
-        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {age(now - lease['started']):>6} {flag:<4}  {lease['command'][:70]}")
+        elapsed = age(now - lease.get("acquired", lease["started"]))
+        lines.append(f"  {slot:<8} {who:<6} {lease['name'][:28]:<28} {elapsed:>6} {flag:<4}  {lease['command'][:70]}")
     return lines
 
 
@@ -823,12 +830,24 @@ def run_local(args: argparse.Namespace, command: list[str],
               retry_remote: Callable[[], Callable[[], int] | None] | None = None) -> int:
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
-    if OFF.exists() or held_by_ancestor():
+    lifetime = getattr(args, "job_lifetime", None)
+    if lifetime is None and (OFF.exists() or held_by_ancestor()):
         os.execvp(argv[0], argv)
+    scratch = STATE / "jobs"
+    if lifetime is not None:
+        scratch.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(prefix="control-", dir=scratch) if lifetime is not None
+          else nullcontext()) as control:
+        return run_with_lease(args, argv, text, retry_remote, lifetime, control)
+
+
+def run_with_lease(args, argv, text, retry_remote, lifetime, control):
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     name = args.name or os.path.basename(os.getcwd())
     record = lease_record(pool, name, text)
+    if control:
+        record["job_control"] = Path(control).name
     marker = STATE / f"wait-{record['pid']}.json"
     since = os.environ.pop("GATE_WAIT_SINCE", None)
     try:
@@ -836,30 +855,129 @@ def run_local(args: argparse.Namespace, command: list[str],
             record["started"] = float(since)
     except (OSError, ValueError, KeyError):
         pass
+    deadline = time.monotonic() + lifetime if control else None
     fd, reasons = admit(pool, record, cfg)
     if fd is None and not args.wait:
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
         return REFUSED
     if fd is None:
-        fd = wait_for(pool, record, cfg, reasons, args.max_wait, text, retry_remote)
+        fd = wait_for(pool, record, cfg, reasons, args.max_wait, text, retry_remote, job_deadline=deadline)
         if callable(fd):
             return fd()
         if fd is None:
             return REFUSED
     marker.unlink(missing_ok=True)
     env = {**os.environ, NESTED: f"{pool}-{record['slot']}:{record['pid']}"} if record["slot"] else None
-    child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, lambda number, _frame: child.send_signal(number))
-    code = child.wait()
-    code = 128 - code if code < 0 else code
-    for path in (STATE / f"{pool}-{record['pid']}.json", *STATE.glob(f"{pool}-*.json")):
+    try:
+        if control:
+            return supervise_job(argv, env, record, deadline)
+        child = subprocess.Popen(low_priority(argv), env=env, preexec_fn=None if LINUX else lambda: os.nice(10))
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, lambda number, _frame: child.send_signal(number))
+        code = child.wait()
+        return 128 - code if code < 0 else code
+    finally:
+        path = STATE / (f"{pool}-{record['slot'] or record['pid']}.json")
+        path.unlink(missing_ok=True)
+        if fd >= 0:
+            os.close(fd)
+
+
+def job_stop_path(record):
+    return STATE / "jobs" / record["job_control"] / "orphan"
+
+
+def stop_orphan_jobs(records):
+    jobs = [r for r in records if r.get("terminal") and
+            re.fullmatch(r"control-[a-z0-9_]+", r.get("job_control", ""))]
+    if not jobs:
+        return
+    for terminal in {r["terminal"] for r in jobs}:
         try:
-            if json.loads(path.read_text()).get("pid") == record["pid"]:
-                path.unlink()
-        except (OSError, ValueError):
+            proc = subprocess.run([shutil.which("hc") or hc_command(), "get", terminal, "--json"],
+                                  capture_output=True, timeout=3)
+            if not proc.returncode or json.loads(proc.stdout or proc.stderr)["error"]["kind"] != "not_found":
+                continue
+            for record in jobs:
+                if record["terminal"] == terminal:
+                    try:
+                        job_stop_path(record).touch()
+                    except FileNotFoundError:
+                        pass  # job exited while hc was looking up the holder
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            continue
+
+
+def tell_job_holder(record, reason):
+    terminal = record["terminal"]
+    message = f"gate job {record['name']}: {reason}; ending the job."
+    print(message, file=sys.stderr)
+    if terminal:
+        try:
+            subprocess.run([shutil.which("hc") or hc_command(), "send", terminal, message], capture_output=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
             pass
-    return code
+
+
+def supervise_job(argv, env, record, deadline):
+    stopping = []
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda number, _frame: stopping.append(number))
+    orphan = job_stop_path(record)
+    if orphan.exists():
+        tell_job_holder(record, "the holder terminal closed")
+        return 143
+    if time.monotonic() >= deadline:
+        tell_job_holder(record, "maximum lifetime expired")
+        return 124
+    runner = [sys.executable, str(Path(__file__).resolve()), "job-command", *argv]
+    child = subprocess.Popen(runner, env=env, start_new_session=True)
+    while True:
+        # Leave the leader unreaped during shutdown so its group ID cannot
+        # be reused before the final signal.
+        if stopping or orphan.exists() or time.monotonic() >= deadline:
+            reason = ("the runner was stopped" if stopping else "the holder terminal closed"
+                      if orphan.exists() else "maximum lifetime expired")
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            kill_at = time.monotonic() + JOB_STOP_GRACE
+            tell_job_holder(record, reason)
+            time.sleep(max(0, kill_at - time.monotonic()))
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            return 124 if reason == "maximum lifetime expired" else 143
+        try:
+            code = child.wait(timeout=min(0.2, max(0, deadline - time.monotonic())))
+            return 128 - code if code < 0 else code
+        except subprocess.TimeoutExpired:
+            continue
+
+
+
+def job_command(argv):
+    """Lead the job's group until the command and its group members have exited."""
+    leader = os.getpid()
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda _number, _frame: None)
+    code = subprocess.call(argv)
+    while True:
+        # The process listing runs in its own group. Ignore zombies, which
+        # already exited and may wait indefinitely for their parent to reap.
+        try:
+            listing = subprocess.run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True,
+                                     text=True, timeout=3, check=True, start_new_session=True)
+        except (OSError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            time.sleep(0.2)
+            continue  # keep the group alive for the supervisor's deadline
+        if not any(len(fields) == 3 and fields[0] != str(leader) and fields[1] == str(leader)
+                   and not fields[2].startswith("Z") for fields in map(str.split, listing.stdout.splitlines())):
+            return 128 - code if code < 0 else code
+        time.sleep(0.2)
 
 
 # Heavy work runs below the agents and Herdr, so they keep the CPU under contention.
@@ -896,7 +1014,8 @@ def install_slices() -> list[str]:
 
 def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: float | None,
              command: str,
-             retry_remote: Callable[[], Callable[[], int] | None] | None = None) -> int | Callable[[], int] | None:
+             retry_remote: Callable[[], Callable[[], int] | None] | None = None,
+             *, job_deadline: float | None = None) -> int | Callable[[], int] | None:
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
@@ -905,14 +1024,27 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     loaded = installed_version()
     try:
         while deadline is None or time.time() < deadline:
-            time.sleep(float(cfg["wait_poll_s"]))
-            if loaded and installed_version() != loaded:
+            poll = float(cfg["wait_poll_s"])
+            if job_deadline is not None:
+                time.sleep(min(poll, max(0, job_deadline - time.monotonic())))
+                if time.monotonic() >= job_deadline:
+                    tell_job_holder(record, "maximum lifetime expired while waiting")
+                    return None
+            else:
+                time.sleep(poll)
+            if job_deadline is None and loaded and installed_version() != loaded:
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
                 os.environ["GATE_WAIT_SINCE"] = repr(record["started"])
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             marker.touch()  # heartbeat: a stopped waiter stops touching and loses its place (queue_reasons)
             fd, reasons = admit(pool, record, cfg)
+            if record.get("job_control") and job_stop_path(record).exists():
+                if fd is not None:
+                    (STATE / f"{pool}-{record['slot']}.json").unlink(missing_ok=True)
+                    os.close(fd)
+                tell_job_holder(record, "the holder terminal closed")
+                return None
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
                 return fd
@@ -1032,20 +1164,31 @@ def launch_spawn(args: argparse.Namespace) -> int:
         return 128 - code if code < 0 else code
 
 
+JOB_STOP_GRACE = 30
+
+
+def job_lifetime(value):
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smh]?)", value)
+    if match:
+        seconds = float(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600}[match[2]]
+        if 0 < seconds < float("inf"):
+            return seconds
+    raise argparse.ArgumentTypeError("use a positive duration, e.g. 90s, 30m or 2h")
+
+
 def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
         sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
-    if held_by_ancestor():
-        argv = command_argv(command)
-        os.execvp(argv[0], argv)
-    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job", "--name", args.name, "--", *command]
+    inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job",
+             "--job-lifetime", str(args.max_lifetime), "--name", args.name, "--", *command]
     if LINUX and shutil.which("systemd-run"):
         unit = f"gate-job-{args.name}"
         subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--same-dir", f"--unit={unit}",
                         f"--description=gate job {args.name}",  # the default, the command line, goes to the journal
                         "--slice=gate-background.slice",
-                        "-p", "Nice=10", f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
+                        "-p", "Nice=10", "-p", "KillMode=mixed", "-p", "TimeoutStopSec=40",
+                        f"--setenv=HC_TERMINAL_ID={os.environ.get('HC_TERMINAL_ID', '')}",
                         "--", *inner], check=True)
         print(f"Started {unit} in gate-background.slice (low CPU weight). It waits for the background slot.\n"
               f"Follow:  journalctl --user -u {unit} -f\nStop:    systemctl --user stop {unit}")
@@ -1064,9 +1207,11 @@ def status(args: argparse.Namespace) -> int:
     cfg = settings()
     snap = snapshot()
     held = leases()
+    stop_orphan_jobs(held)
     if args.json:
         now = time.time()
-        held = [{**lease, "age_s": round(now - lease["started"]), "long": is_long(lease, cfg)} for lease in held]
+        held = [{**{k: v for k, v in lease.items() if k != "job_control"},
+                 "age_s": now - lease.get("acquired", lease["started"]), "long": is_long(lease, cfg)} for lease in held]
         print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
                           "overloaded": overloads(snap, cfg, "heavy"),
                           "spawn_overloaded": overloads(snap, cfg, "spawn")}, indent=2))
@@ -1316,8 +1461,10 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
                 machine: str, note: str) -> int:
     top, repo, payload = workspace
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
+    terminal = os.environ.get("HC_TERMINAL_ID", "").removeprefix(f"{HOST}/")
+    source = f"{HOST}/{terminal}" if re.fullmatch(r"t[0-9a-z]+", terminal) else HOST
     spec = {"repo": repo, "command": text, "cwd": os.path.relpath(os.getcwd(), top), "wait": args.wait,
-            "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{HOST}:{top}"}
+            "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{source}:{top}"}
     if args.needs:
         spec["needs"] = args.needs
     spec_data = json.dumps(spec).encode()
@@ -2127,11 +2274,16 @@ def uninstall(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["job-command"]:
+        if os.getpgrp() != os.getpid() or len(sys.argv) < 3:
+            return 2
+        return job_command(sys.argv[2:])
     parser = argparse.ArgumentParser(prog="gate", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("run")
     p.add_argument("--wait", action="store_true")
     p.add_argument("--max-wait", type=float)
+    p.add_argument("--job-lifetime", type=float, help=argparse.SUPPRESS)
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--remote", metavar="auto|MACHINE")
@@ -2148,6 +2300,8 @@ def main() -> int:
     p.add_argument("extra", nargs="*")
     p.set_defaults(func=remote_side_main)
     p = sub.add_parser("job")
+    p.add_argument("--max-lifetime", type=job_lifetime, default="2h", metavar="DURATION",
+                   help="maximum time including the wait for a slot (default: 2h)")
     p.add_argument("name")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=job)
