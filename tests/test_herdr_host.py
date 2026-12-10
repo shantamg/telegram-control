@@ -679,6 +679,24 @@ class HerdrRunPathTest(unittest.TestCase):
         self.assertEqual(herdr_run.local_bin_first("/usr/bin:/home/someone/.local/bin::/bin", home),
                          "/home/someone/.local/bin:/usr/bin:/bin")
 
+    def test_failure_is_new_when_its_revision_or_its_error_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failed = Path(directory) / ".update-failed"
+            self.assertTrue(herdr_run.record_failure(failed, "a" * 40, "first reason", 0))
+            self.assertFalse(herdr_run.record_failure(failed, "a" * 40, "first reason", 60))
+            self.assertEqual(json.loads(failed.read_text()), {
+                "revision": "a" * 40, "error": "first reason",
+                "first_failed": "1970-01-01T00:00:00Z", "last_failed": "1970-01-01T00:01:00Z",
+            })
+            # Another reason for the same revision is another failure, and so is another revision.
+            self.assertTrue(herdr_run.record_failure(failed, "a" * 40, "second reason", 120))
+            self.assertEqual(json.loads(failed.read_text())["first_failed"], "1970-01-01T00:02:00Z")
+            self.assertTrue(herdr_run.record_failure(failed, "b" * 40, "second reason", 180))
+            self.assertTrue(herdr_run.record_failure(failed, None, "second reason", 240))
+            failed.write_text("not json")
+            self.assertTrue(herdr_run.record_failure(failed, None, "second reason", 300))
+            self.assertEqual(list(failed.parent.iterdir()), [failed])
+
     def test_dispatched_command_runs_with_local_bin_on_path(self):
         launched = {}
 

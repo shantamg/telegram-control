@@ -345,6 +345,8 @@ the system default. Agents started through the installed launchers still put
 from a login shell when no terminals need it.
 Exit code 5 means the last self-update failed; the `update_failed` object
 holds the revision it wanted and the installer's reason.
+The codes are checked in this order, so 5 is returned only when none of 1 to 4
+applies; the report always carries every finding.
 
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming

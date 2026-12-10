@@ -4083,7 +4083,12 @@ the installer's reason. A failure is retried every five minutes as before; its
 reason is printed once, when `revision` or `error` changes, and later
 identical failures only move `last_failed`. The next successful check removes
 the file. `herdr-host.py check` reports the record as `update_failed` and
-exits 5. An update the installed release cannot record (the running
+exits 5, after its other findings: a missing tool (1), a revision that differs
+from `--compare-branch` (2), a skill finding (3) or a terminal `PATH` finding
+(4) is returned first, and the report carries `update_failed` either way.
+The five-minute wait between checks is unchanged, including its exception: a
+pending `.receiver-reload-pending` makes the next launcher call check at once.
+An update the installed release cannot record (the running
 `herdr-run.py` is the old release's) still installs normally.
 
 Verified by `tests/test_herdr_host.py`: a native link with and without
