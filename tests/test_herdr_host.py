@@ -317,8 +317,8 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
         (home / ".local/bin/claude").symlink_to(version)
         return version
 
-    def install(self, home: Path) -> dict:
-        with patch.dict("os.environ", {"XDG_CONFIG_HOME": "", "XDG_DATA_HOME": ""}):
+    def install(self, home: Path, config: str = "") -> dict:
+        with patch.dict("os.environ", {"XDG_CONFIG_HOME": config, "XDG_DATA_HOME": ""}):
             herdr_host.base_paths(home)[2].mkdir(parents=True, exist_ok=True)
             return herdr_host.install(home)
 
@@ -356,6 +356,64 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
                 self.assertIn(str(home / ".config" / routing.rsplit("/", 1)[0]), str(refused.exception))
                 self.assertTrue((home / ".local/bin/claude").is_symlink())
                 self.assertFalse((home / ".local/share/telegram-control/app").exists())
+
+    def test_account_routing_is_found_when_xdg_config_home_is_elsewhere(self):
+        for routing in ("xdg/desk/accounts.json", ".config/ai-accounts/accounts/work"):
+            with self.subTest(routing=routing), tempfile.TemporaryDirectory() as directory:
+                home = self.host(directory)
+                self.native_link(home)
+                configured = home / routing
+                if routing.endswith(".json"):
+                    configured.parent.mkdir(parents=True)
+                    configured.write_text("{}")
+                else:
+                    configured.mkdir(parents=True)
+                with self.assertRaises(ValueError) as refused:
+                    self.install(home, str(home / "xdg"))
+                self.assertIn("native installer", str(refused.exception))
+                self.assertFalse((home / ".local/share/telegram-control/app").exists())
+
+    def test_only_a_direct_link_to_a_runnable_version_is_native(self):
+        def chain(home, version):
+            middle = home / ".local/share/claude/current"
+            middle.symlink_to(version)
+            return middle
+
+        def inner_link(home, version):
+            inner = version.parent / "latest"
+            inner.symlink_to(version)
+            return inner
+
+        def dangling(home, version):
+            return version.parent / "9.9.9"
+
+        def folder(home, version):
+            (version.parent / "folder").mkdir()
+            return version.parent / "folder"
+
+        def not_executable(home, version):
+            version.chmod(0o644)
+            return version
+
+        for shape in (chain, inner_link, dangling, folder, not_executable):
+            with self.subTest(shape=shape.__name__), tempfile.TemporaryDirectory() as directory:
+                home = self.host(directory)
+                version = self.native_link(home)
+                wrapper = home / ".local/bin/claude"
+                wrapper.unlink()
+                wrapper.symlink_to(shape(home, version))
+                with self.assertRaises(ValueError) as refused:
+                    self.install(home)
+                self.assertIn("Review the existing custom Claude launcher", str(refused.exception))
+                self.assertFalse((home / ".local/share/telegram-control/app").exists())
+        with tempfile.TemporaryDirectory() as directory:
+            home = self.host(directory)
+            self.native_link(home)
+            wrapper = home / ".local/bin/claude"
+            wrapper.unlink()
+            wrapper.symlink_to("../share/claude/versions/2.1.340")
+            self.assertEqual(self.install(home)["claude_launcher"], "native")
+            self.assertEqual(str(wrapper.readlink()), "../share/claude/versions/2.1.340")
 
     def test_legacy_link_becomes_the_managed_launcher_and_keeps_its_target(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -4059,14 +4059,18 @@ line on the stderr of whichever terminal ran a launcher.
 `missing`, `managed`, `legacy` (the old link to
 `~/.local/share/herdr-tools/bin/claude`, which install replaces with the
 managed launcher), `native`, or `custom`.
+`native` is only the installer's own shape: one link straight to an executable
+file in the versions folder. A chain, a dangling link or a folder is `custom`.
 
 - `native` without account routing: the link is left alone and no managed
   Claude launcher is written. Claude's installer makes that link again at each
   Claude update, so a file written there would not last. Everything else in
   the release installs. The report carries `"claude_launcher": "native"`.
-- `native` on a host that routes accounts (`~/.config/desk/accounts.json`
-  exists, or `~/.config/ai-accounts/accounts` holds a profile): refused, with
-  the reason and the path that configures routing. There a bare `claude` in a
+- `native` on a host that routes accounts: refused, with the reason. A host
+  routes accounts when `desk/accounts.json` exists in the config folder
+  (`XDG_CONFIG_HOME`, else `~/.config`), or `~/.config/ai-accounts/accounts`
+  holds a profile; ai-accounts reads that folder whatever `XDG_CONFIG_HOME`
+  says. The refusal names the reason and the path that configures routing. There a bare `claude` in a
   Herdr terminal must go through the managed launcher to pass
   `herdr_accounts.launch_profile`.
 - `custom` (any other link or file): refused as before.

@@ -151,8 +151,11 @@ def claude_launcher(home: Path) -> str:
     if wrapper.is_symlink():
         if wrapper.readlink() in (cli, Path(os.path.relpath(cli, wrapper.parent))):
             return "legacy"
-        versions = (home / ".local/share/claude/versions").resolve()
-        return "native" if wrapper.resolve().parent == versions else "custom"
+        # Only the installer's own shape: one link, straight to a version it can run.
+        target = Path(os.path.normpath(wrapper.parent / wrapper.readlink()))
+        native = (target.parent == home / ".local/share/claude/versions" and not target.is_symlink()
+                  and target.is_file() and os.access(target, os.X_OK))
+        return "native" if native else "custom"
     if not wrapper.exists():
         return "missing"
     try:
@@ -162,12 +165,13 @@ def claude_launcher(home: Path) -> str:
     return "managed" if managed else "custom"
 
 
-def account_routing(config: Path) -> str:
+def account_routing(home: Path, config: Path) -> str:
     """The account routing this host has configured, as a path to show, or ""."""
     policy = config / "desk/accounts.json"
     if policy.exists():
         return str(policy)
-    profiles = config / "ai-accounts/accounts"
+    # ai-accounts keeps profiles under ~/.config whatever XDG_CONFIG_HOME says.
+    profiles = home / ".config/ai-accounts/accounts"
     if profiles.is_dir() and any(entry.is_dir() for entry in profiles.iterdir()):
         return str(profiles)
     return ""
@@ -203,7 +207,7 @@ def install(home: Path) -> dict:
     claude_kind = claude_launcher(home)
     if claude_kind == "custom":
         raise ValueError(f"Review the existing custom Claude launcher at {claude_wrapper}.")
-    routing = account_routing(config)
+    routing = account_routing(home, config)
     if claude_kind == "native" and routing:
         # A bare `claude` would start the native CLI without the account check.
         raise ValueError(
