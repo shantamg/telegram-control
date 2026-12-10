@@ -152,11 +152,12 @@ def claude_launcher(home: Path) -> str:
         if wrapper.readlink() in (cli, Path(os.path.relpath(cli, wrapper.parent))):
             return "legacy"
         # Only the installer's own shape: one link, straight to a version it can run.
-        # The path is followed as the system follows it: `missing/..` in it leaves it dangling.
-        target = wrapper.parent / wrapper.readlink()
+        # The system decides whether the link runs: `missing/..` or a trailing slash in its
+        # raw target leaves it dangling, whatever the tidied path looks like.
+        raw = os.path.join(wrapper.parent, os.readlink(wrapper))
         versions = (home / ".local/share/claude/versions").resolve()
-        native = (not target.is_symlink() and target.is_file() and os.access(target, os.X_OK)
-                  and target.resolve().parent == versions)
+        native = (wrapper.is_file() and os.access(wrapper, os.X_OK) and not os.path.islink(raw)
+                  and wrapper.resolve().parent == versions)
         return "native" if native else "custom"
     if not wrapper.exists():
         return "missing"

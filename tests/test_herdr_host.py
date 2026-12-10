@@ -399,13 +399,17 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
         def through_a_missing_folder(home, version):
             return version.parent / "missing/.." / version.name
 
-        for shape in (chain, inner_link, dangling, folder, not_executable, through_a_missing_folder):
+        def trailing_slash(home, version):
+            return str(version) + "/"
+
+        for shape in (chain, inner_link, dangling, folder, not_executable, through_a_missing_folder,
+                      trailing_slash):
             with self.subTest(shape=shape.__name__), tempfile.TemporaryDirectory() as directory:
                 home = self.host(directory)
                 version = self.native_link(home)
                 wrapper = home / ".local/bin/claude"
                 wrapper.unlink()
-                wrapper.symlink_to(shape(home, version))
+                os.symlink(shape(home, version), wrapper)
                 with self.assertRaises(ValueError) as refused:
                     self.install(home)
                 self.assertIn("Review the existing custom Claude launcher", str(refused.exception))
