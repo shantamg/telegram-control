@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the shared release before dispatching an installed Herdr integration command."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
@@ -55,7 +56,67 @@ def download(deploy, app, origin, revision, release):
         staged.rename(release)
 
 
+def record_failure(failed, revision, error, now):
+    """Keep the failed update where `herdr-host.py check` reads it. True when it is new."""
+    try:
+        previous = json.loads(failed.read_text())
+    except (OSError, ValueError):
+        previous = None
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    same = isinstance(previous, dict) and (previous.get("revision"), previous.get("error")) == (revision, error)
+    record = {"revision": revision, "error": error,
+              "first_failed": previous.get("first_failed", stamp) if same else stamp, "last_failed": stamp}
+    with tempfile.NamedTemporaryFile("w", prefix=".update-failed.", dir=failed.parent, delete=False) as staged:
+        json.dump(record, staged)
+        staged.write("\n")
+    os.replace(staged.name, failed)
+    return not same
+
+
+def main_revision(app):
+    remote = git(app, "ls-remote", "--exit-code", "origin", "refs/heads/main", timeout=8)
+    revision, ref = remote.split()
+    if ref != "refs/heads/main" or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+        raise ValueError("Invalid main revision from origin")
+    return revision
+
+
+def step(name, script, *args):
+    """Run one of the release's scripts. Its last stderr line is the reason in the failure record."""
+    result = subprocess.run([sys.executable, script, *args], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+    if result.returncode:
+        detail = (result.stderr.strip().splitlines() or ["no output"])[-1]
+        raise ValueError(f"{name} exited {result.returncode}: {detail}")
+
+
+def install_revision(deploy, app, revision, restart):
+    if git(app, "rev-parse", "HEAD") != revision:
+        release = deploy / ("app-" + revision)
+        origin = git(app, "remote", "get-url", "origin")
+        if not release.exists():
+            download(deploy, app, origin, revision, release)
+        if git(release, "rev-parse", "HEAD") != revision:
+            raise ValueError("Versioned checkout has an unexpected revision")
+        if sys.platform.startswith("linux") and subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "telegram-control.service"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        ).returncode == 0:
+            restart.touch()
+        if sys.platform == "darwin" and (
+            Path.home() / "Library/LaunchAgents/local.telegram-control-mac-bot.plist"
+        ).is_file():
+            # A Mac bot's long-running workers reload when they are idle.
+            restart.touch()
+        step(f"install of {revision}", str(release / "deploy/herdr-host.py"), "install")
+    if restart.exists():
+        step("restart request", str(app / "telegram_control.py"), "request-restart",
+             "--reason", "Apply updated Herdr integration")
+        restart.unlink()
+
+
 def refresh(deploy):
+    """Install origin's main when it moved. Raises for a failure not yet reported."""
     app = deploy / "app"
     with (deploy / ".update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -66,34 +127,17 @@ def refresh(deploy):
             return
         # A failed check waits out the same five minutes instead of retrying on every call.
         checked.touch()
-        remote = git(app, "ls-remote", "--exit-code", "origin", "refs/heads/main", timeout=8)
-        revision, ref = remote.split()
-        if ref != "refs/heads/main" or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
-            raise ValueError("Invalid main revision from origin")
-        if git(app, "rev-parse", "HEAD") != revision:
-            release = deploy / ("app-" + revision)
-            origin = git(app, "remote", "get-url", "origin")
-            if not release.exists():
-                download(deploy, app, origin, revision, release)
-            if git(release, "rev-parse", "HEAD") != revision:
-                raise ValueError("Versioned checkout has an unexpected revision")
-            if sys.platform.startswith("linux") and subprocess.run(
-                ["systemctl", "--user", "is-active", "--quiet", "telegram-control.service"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            ).returncode == 0:
-                restart.touch()
-            if sys.platform == "darwin" and (
-                Path.home() / "Library/LaunchAgents/local.telegram-control-mac-bot.plist"
-            ).is_file():
-                # A Mac bot's long-running workers reload when they are idle.
-                restart.touch()
-            subprocess.run([sys.executable, str(release / "deploy/herdr-host.py"), "install"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
-        if restart.exists():
-            subprocess.run([sys.executable, str(app / "telegram_control.py"), "request-restart",
-                            "--reason", "Apply updated Herdr integration"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
-            restart.unlink()
+        failed = deploy / ".update-failed"
+        revision = None
+        try:
+            revision = main_revision(app)
+            install_revision(deploy, app, revision, restart)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # The same failure is retried every five minutes; its reason is printed once.
+            if record_failure(failed, revision, str(exc), time.time()):
+                raise
+            return
+        failed.unlink(missing_ok=True)
 
 
 def local_bin_first(path, home):

@@ -140,6 +140,64 @@ def template_command(argv: list[str]) -> str:
 HISTORY_SERVICE = "herdr-session-history"
 
 
+def claude_launcher(home: Path) -> str:
+    """What ~/.local/bin/claude is: missing, managed, legacy, native or custom.
+
+    legacy is the old link to the CLI under herdr-tools, which install replaces.
+    native is the link Claude's own installer keeps to ~/.local/share/claude/versions.
+    """
+    wrapper = home / ".local/bin/claude"
+    cli = home / ".local/share/herdr-tools/bin/claude"
+    if wrapper.is_symlink():
+        # The raw target is compared as written: tidying it (a trailing slash, `missing/..`)
+        # can make a link that does not run look like one that does.
+        raw = os.readlink(wrapper)
+
+        def written_as(target: Path) -> bool:
+            return raw in (str(target), os.path.relpath(target, wrapper.parent))
+
+        if written_as(cli):
+            return "legacy"
+        # Only the installer's own shape: one link, written straight to a version that runs.
+        version = home / ".local/share/claude/versions" / os.path.basename(raw)
+        # No folder on the way may be a link either: the file that runs is the one named.
+        real = Path(os.path.realpath(home)) / ".local/share/claude/versions" / os.path.basename(raw)
+        native = (written_as(version) and Path(os.path.realpath(version)) == real
+                  and version.is_file() and os.access(wrapper, os.X_OK))
+        return "native" if native else "custom"
+    if not wrapper.exists():
+        return "missing"
+    try:
+        managed = wrapper.is_file() and b"# Herdr managed Claude launcher" in wrapper.read_bytes()
+    except OSError:
+        managed = False
+    return "managed" if managed else "custom"
+
+
+def account_routing(home: Path, config: Path) -> str:
+    """The account routing this host has configured, as a path to show, or ""."""
+    # Either place counts: a launch may run with another XDG_CONFIG_HOME than this install.
+    for policy in (config / "desk/accounts.json", home / ".config/desk/accounts.json"):
+        if policy.exists():
+            return str(policy)
+    # ai-accounts keeps profiles under ~/.config whatever XDG_CONFIG_HOME says.
+    profiles = home / ".config/ai-accounts/accounts"
+    if profiles.is_dir() and any(entry.is_dir() for entry in profiles.iterdir()):
+        return str(profiles)
+    return ""
+
+
+def update_failure(deploy: Path) -> dict | None:
+    """The failed self-update deploy/herdr-run.py recorded, if the last one failed."""
+    try:
+        record = json.loads((deploy / ".update-failed").read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {"error": "unreadable .update-failed"}
+    return record if isinstance(record, dict) else {"error": "unreadable .update-failed"}
+
+
 def install(home: Path) -> dict:
     config, deploy, bridge = base_paths(home)
     revision = verify_checkout()
@@ -156,13 +214,17 @@ def install(home: Path) -> dict:
 
     claude_wrapper = binary / "claude"
     claude_cli = home / ".local/share/herdr-tools/bin/claude"
-    legacy_claude_link = claude_wrapper.is_symlink() and claude_wrapper.readlink() in (
-        claude_cli, Path(os.path.relpath(claude_cli, binary)),
-    )
-    if (claude_wrapper.exists() or claude_wrapper.is_symlink()) and not legacy_claude_link and (
-        claude_wrapper.is_symlink() or b"# Herdr managed Claude launcher" not in claude_wrapper.read_bytes()
-    ):
+    claude_kind = claude_launcher(home)
+    if claude_kind == "custom":
         raise ValueError(f"Review the existing custom Claude launcher at {claude_wrapper}.")
+    routing = account_routing(home, config)
+    if claude_kind == "native" and routing:
+        # A bare `claude` would start the native CLI without the account check.
+        raise ValueError(
+            f"{claude_wrapper} is the link of Claude's native installer, and this host routes "
+            f"accounts ({routing}). Replace the link with the managed launcher: install Claude "
+            f"at {claude_cli}, move the link away, then run install again."
+        )
 
     app = deploy / "app"
     if app.exists() and not app.is_symlink() and app.resolve() != ROOT:
@@ -195,8 +257,10 @@ def install(home: Path) -> dict:
         'if [ -n "${HC_TERMINAL_ID:-}" ]; then\n    ' + claude_dispatch + '\nfi\n'
         + 'exec ' + shlex.quote(str(claude_cli)) + ' "$@"\n'
     )
-    # Replace only the known old CLI link, without touching its target.
-    write_file(claude_wrapper, claude_script.encode(), 0o755, replace_link=legacy_claude_link)
+    # Claude's native installer owns its link and makes it again at each Claude update.
+    if claude_kind != "native":
+        # Replace only the known old CLI link, without touching its target.
+        write_file(claude_wrapper, claude_script.encode(), 0o755, replace_link=claude_kind == "legacy")
     template = (ROOT / "deploy/herdr-codex-template.md").read_text()
     write_file(
         config / "herdr-core/templates/codex.md",
@@ -369,6 +433,10 @@ def check(host: Path) -> dict:
         info["hub"] = relay["hub"]
     if relay.get("peers"):
         info["peers"] = sorted(relay["peers"])
+    info["claude_launcher"] = claude_launcher(host)
+    failure = update_failure(deploy)
+    if failure:
+        info["update_failed"] = failure
     info["skills"] = skill_findings(host)
     info["terminal_path"] = terminal_path(host)
     return info
@@ -418,6 +486,9 @@ def main() -> int:
               f"{result['terminal_path']['local_bin']}. Start the hc server with that directory "
               "first on PATH.", file=sys.stderr)
         return 4
+    if args.command == "check" and result.get("update_failed"):
+        print("The last self-update failed: " + json.dumps(result["update_failed"]), file=sys.stderr)
+        return 5
     return 0
 
 
