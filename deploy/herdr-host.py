@@ -149,15 +149,19 @@ def claude_launcher(home: Path) -> str:
     wrapper = home / ".local/bin/claude"
     cli = home / ".local/share/herdr-tools/bin/claude"
     if wrapper.is_symlink():
-        if wrapper.readlink() in (cli, Path(os.path.relpath(cli, wrapper.parent))):
+        # The raw target is compared as written: tidying it (a trailing slash, `missing/..`)
+        # can make a link that does not run look like one that does.
+        raw = os.readlink(wrapper)
+
+        def written_as(target: Path) -> bool:
+            return raw in (str(target), os.path.relpath(target, wrapper.parent))
+
+        if written_as(cli):
             return "legacy"
-        # Only the installer's own shape: one link, straight to a version it can run.
-        # The system decides whether the link runs: `missing/..` or a trailing slash in its
-        # raw target leaves it dangling, whatever the tidied path looks like.
-        raw = os.path.join(wrapper.parent, os.readlink(wrapper))
-        versions = (home / ".local/share/claude/versions").resolve()
-        native = (wrapper.is_file() and os.access(wrapper, os.X_OK) and not os.path.islink(raw)
-                  and wrapper.resolve().parent == versions)
+        # Only the installer's own shape: one link, written straight to a version that runs.
+        version = home / ".local/share/claude/versions" / os.path.basename(raw)
+        native = (written_as(version) and not version.is_symlink() and version.is_file()
+                  and os.access(wrapper, os.X_OK))
         return "native" if native else "custom"
     if not wrapper.exists():
         return "missing"

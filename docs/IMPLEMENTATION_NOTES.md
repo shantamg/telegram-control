@@ -4059,9 +4059,11 @@ line on the stderr of whichever terminal ran a launcher.
 `missing`, `managed`, `legacy` (the old link to
 `~/.local/share/herdr-tools/bin/claude`, which install replaces with the
 managed launcher), `native`, or `custom`.
-`native` is only the installer's own shape: one link straight to an executable
-file in the versions folder. A chain, a dangling link (also one that only
-looks whole after `missing/..` is cancelled out) or a folder is `custom`.
+`legacy` and `native` are recognised by the link's target exactly as it is
+written, absolute or relative to `~/.local/bin`, and `native` also needs that
+target to be an executable regular file. A chain, a dangling link, a folder,
+a path through another link, or a target written any other way (a trailing
+slash, `missing/..`, `/./`) is `custom`.
 
 - `native` without account routing: the link is left alone and no managed
   Claude launcher is written. Claude's installer makes that link again at each

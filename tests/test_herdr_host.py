@@ -402,8 +402,16 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
         def trailing_slash(home, version):
             return str(version) + "/"
 
+        def through_a_linked_folder(home, version):
+            alias = home / ".local/share/claude/alias"
+            alias.symlink_to(version.parent)
+            return alias / version.name
+
+        def untidy(home, version):
+            return str(version.parent) + "/./" + version.name
+
         for shape in (chain, inner_link, dangling, folder, not_executable, through_a_missing_folder,
-                      trailing_slash):
+                      trailing_slash, through_a_linked_folder, untidy):
             with self.subTest(shape=shape.__name__), tempfile.TemporaryDirectory() as directory:
                 home = self.host(directory)
                 version = self.native_link(home)
@@ -435,6 +443,21 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
             self.assertIn(self.MARKER, wrapper.read_text())
             self.assertEqual(cli.read_text(), "#!/bin/sh\necho cli\n")
             self.assertEqual(report["claude_launcher"], "managed")
+
+    def test_legacy_link_written_any_other_way_is_a_custom_launcher(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = self.host(directory)
+            cli = home / ".local/share/herdr-tools/bin/claude"
+            cli.write_text("#!/bin/sh\necho cli\n")
+            wrapper = home / ".local/bin/claude"
+            os.symlink(str(cli) + "/", wrapper)
+            with self.assertRaises(ValueError) as refused:
+                self.install(home)
+            self.assertIn("Review the existing custom Claude launcher", str(refused.exception))
+            self.assertEqual(os.readlink(wrapper), str(cli) + "/")
+            wrapper.unlink()
+            os.symlink("../share/herdr-tools/bin/claude", wrapper)
+            self.assertEqual(self.install(home)["claude_launcher"], "managed")
 
     def test_managed_file_and_missing_launcher_install_the_managed_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
