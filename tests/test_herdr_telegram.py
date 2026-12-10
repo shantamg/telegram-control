@@ -1387,12 +1387,68 @@ class HerdrDeskGroupTests(unittest.TestCase):
         self.assertEqual(self.relay_link("peer", {"address": "t1", "target_id": "t1:agent-one"},
                                          self.desk_terminal()), self.chat("Scheduler 4"))
 
+    def group_rights_api(self, token, method, **params):
+        self.assertEqual(token, "fake-token")
+        if method == "getMe":
+            return {"id": 42}
+        self.assertEqual(method, "getChatMember")
+        self.assertEqual(params["user_id"], 42)
+        return {
+            self.chat("Lovely"): {"status": "member", "user": {"id": 42, "name": "fake-token"}},
+            self.chat("Scheduler 4"): {"status": "creator"},
+            self.chat("Telegram Control"): {
+                "status": "administrator", "can_manage_topics": True, "can_change_info": False,
+                "can_delete_messages": True,
+            },
+        }[params["chat_id"]]
+
+    def test_check_groups_keeps_other_rights_when_one_lookup_fails(self):
+        def api(token, method, **params):
+            if params.get("chat_id") == self.chat("Lovely"):
+                raise handoff.bridge.BridgeError("fake-token")
+            return self.group_rights_api(token, method, **params)
+
+        with patch.object(handoff.bridge, "read_token", return_value="fake-token"), patch.object(
+            handoff.bridge, "api_call", side_effect=api
+        ):
+            report = handoff.check_groups(self.store)
+        self.assertIsNone(report["bound_group_rights"][0]["status"])
+        self.assertEqual(report["bound_group_rights"][2]["status"], "administrator")
+        self.assertTrue(any("Could not read bot rights for 'Lovely'" in p for p in report["problems"]))
+        self.assertNotIn("fake-token", json.dumps(report))
+
+    def test_check_groups_reports_unknown_rights_when_bot_identity_unavailable(self):
+        with patch.object(handoff.bridge, "read_token", side_effect=handoff.bridge.BridgeError("fake-token")), patch.object(
+            handoff.bridge, "api_call"
+        ) as api:
+            report = handoff.check_groups(self.store)
+        api.assert_not_called()
+        self.assertEqual(len(report["bound_group_rights"]), 3)
+        for row in report["bound_group_rights"]:
+            self.assertIsNone(row["status"])
+            self.assertIsNone(row["can_manage_topics"])
+            self.assertIsNone(row["can_change_info"])
+        self.assertIn("Could not identify the receiver bot; group rights unavailable.", report["problems"])
+        self.assertNotIn("fake-token", json.dumps(report))
+
     def test_check_groups_reports_unbound_and_bad_entries(self):
         self.config["desk_groups"] = {
             self.DESK: "Telegram Control", "/home/owner/desks/hq": "HQ", "relative": "Lovely",
         }
-        with patch("sys.stderr", io.StringIO()):
+        with patch("sys.stderr", io.StringIO()), patch.object(
+            handoff.bridge, "read_token", return_value="fake-token"
+        ), patch.object(handoff.bridge, "api_call", side_effect=self.group_rights_api) as api:
             report = handoff.check_groups(self.store)
+        self.assertEqual(api.call_count, 4)
+        self.assertEqual(report["bound_group_rights"], [
+            {"group": "Lovely", "chat_id": self.chat("Lovely"), "bound": True,
+             "status": "member", "can_manage_topics": None, "can_change_info": None},
+            {"group": "Scheduler 4", "chat_id": self.chat("Scheduler 4"), "bound": True,
+             "status": "creator", "can_manage_topics": None, "can_change_info": None},
+            {"group": "Telegram Control", "chat_id": self.chat("Telegram Control"), "bound": True,
+             "status": "administrator", "can_manage_topics": True, "can_change_info": False},
+        ])
+        self.assertNotIn("fake-token", json.dumps(report))
         self.assertEqual(report["desk_groups"][self.DESK],
                          {"group": "Telegram Control", "chat_id": self.chat("Telegram Control"), "bound": True})
         self.assertFalse(report["desk_groups"]["/home/owner/desks/hq"]["bound"])

@@ -3449,7 +3449,15 @@ a hub with no `desk_groups`, route exactly as before.
 `herdr-telegram check-groups` (receiver only, read-only) prints each
 `desk_groups` and `spaces` entry with the bound group it resolves to, the
 bound group names, and every problem (bad entries, groups not bound or
-ambiguous, non-string space values); it exits 1 when there are problems.
+ambiguous, non-string space values). The additional `bound_group_rights`
+list reports every bound group by name and chat ID, with the receiver bot's
+`status`, `can_manage_topics` and `can_change_info` from Telegram's
+`getMe` and `getChatMember` calls. Absent permission fields are JSON null,
+not false. A failed lookup leaves that group's rights unknown and adds a
+problem without printing the API error or token. It exits 1 when there are
+problems. The mapping report remains unchanged. Focused tests cover member,
+creator and administrator responses, omitted fields, a failed lookup and
+continued reporting of other groups.
 
 Mixed versions: the map lives only in the receiver's config, and no schema,
 card kind or worker-side state changed. An older receiver ignores the key.

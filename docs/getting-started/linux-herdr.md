@@ -173,8 +173,11 @@ for any session whose terminal carries that desk label. A desk group that is
 not bound is skipped like an unbound space group, and the `link` reply says so
 in `group_note`. A bad entry is skipped and reported on stderr, never fatal.
 On the receiver, `herdr-telegram check-groups` lists every `desk_groups` and
-`spaces` entry with the bound group it resolves to and every problem, and
-exits 1 if there is one; it changes nothing. Outbound-only sessions (the Mac)
+`spaces` entry with the bound group it resolves to and every problem. Its
+`bound_group_rights` list shows the receiver bot's membership status and
+Manage topics and Change group info permissions for every bound group,
+using null for unavailable permission fields. It exits 1 if there is a
+problem (including a failed rights lookup); it changes nothing. Outbound-only sessions (the Mac)
 carry no desk label the receiver can check, so only `spaces` applies to them.
 
 Start a session on the peer in Herdr and ask
