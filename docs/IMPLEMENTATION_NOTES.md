@@ -3705,11 +3705,13 @@ and runs CMD there, in that host's own gate:
   (default: workflow-desks, telegram-control, resource-guard, herdr-flow,
   limits-dashboard); anything else exits 1 before contacting a machine.
 - **Which machine:** `auto` probes every connected `hc machine` in parallel
-  and picks the most free heavy slots (slots minus holders and waiters with
-  fresh heartbeats, 0 when overloaded), then the most CPUs. A machine without a
+  and picks the most guest-available heavy slots, then the most CPUs. A
+  destination advertises zero guest slots when overloaded or when a local
+  waiter has a fresh heartbeat. Otherwise it subtracts the held slots and
+  the reserved slot from its capacity. A machine without a
   working sandbox or an installed gate is unusable. With `remote_order` set in the gate config (a
   list of machines; empty by default, because the repo names no machine),
-  `auto` instead takes the first listed machine with a free heavy slot and
+  `auto` instead takes the first listed machine with a guest slot and
   otherwise tries the local gate. It reports each destination's refusal or
   lack of capacity. With `--wait`, a caller queued locally checks the listed
   machines again on each poll and leaves the local queue if one has a free
@@ -3768,10 +3770,9 @@ and runs CMD there, in that host's own gate:
   runner's exit, or the run dir's removal. Once `held` appears the runner
   starts the sandbox itself, as its own child, so `MemoryMax` and `TasksMax`
   cover it; when the command ends it writes `release` and the gate frees the
-  slot. Slots, refusal (exit 75, relayed) and `--wait` queueing stay the host's
-  own, and `gate status` there shows the lease while the command runs. If the
-  gate lets go of the slot early, the runner ends the command. The lease
-  records `source` (`<caller host>:<worktree>`) and the user's command.
+  slot. The destination owns admission and reports a capacity refusal as
+  exit 75. Its `gate status` shows the lease while the command runs. If the
+  gate lets go of the slot early, the runner ends the command.
 - **Limits inside the sandbox too:** the command starts under `prlimit
   --as=<remote_memory_max> --nproc=<remote_tasks_max>`, so `RLIMIT_AS` and
   `RLIMIT_NPROC` apply inside the sandbox in addition to the unit limits. A single 2.6 GB allocation therefore fails with
@@ -3786,16 +3787,27 @@ and runs CMD there, in that host's own gate:
   space so Chromium can reserve space for V8. It does not change the unit's
   physical `MemoryMax`, swap cap, or process cap. Ordinary remote jobs still
   use the configured `remote_memory_max` for `RLIMIT_AS`.
-- **Output and exit code:** `hc exec` buffers output and stops at 600 s, so
-  the caller polls (`remote-v2 poll <offset>`, 0.2–1 s) and prints the log as
-  it grows. The supervisor captures stdout and stderr through pipes and
-  limits the combined log to 8 MiB including its final limit message. When
-  output exceeds the budget, it stops the job and returns 125 with that
-  message. Otherwise the exit code is the command's; 124 is the time limit
-  (default 30 minutes, `remote_time_limit_minutes`), 137 a runner that died
-  without one.
+- **Guest admission:** The destination reads the source host from the existing
+  lease origin (`hq-bot/tNNN:/path/to/worktree`, or `hq-bot:/path/to/worktree`
+  outside Herdr). The name still appears as `workflow-desks@hq-bot` in status.
+  A foreign run needs two free heavy slot locks and no live, polling local
+  waiter. Heavy admissions share a lock while the guest checks for a spare slot.
+  The guest keeps one slot and releases the spare before the next admission. Guests that cannot enter receive a refusal even with `--wait`.
+  Auto selection uses guest capacity when choosing a host and can fall back to
+  its local gate. Local commands use the existing slot count and queue.
+- **Output and exit code:** The caller uses the destination status and streams
+  from the `hc exec --json` response. A transport success can carry a refused
+  destination operation. A failed stage, launch or admission exits nonzero
+  with its diagnostic on stderr. An acknowledged runner that disappears
+  without starting the command also exits nonzero and reports it on stderr.
+  The caller polls (`remote-v2 poll <offset>`, 0.2–1 s) because `hc exec`
+  buffers output and stops at 600 s. The supervisor limits the combined
+  command log to 8 MiB including its final limit message. If output exceeds
+  the budget, it stops the job and returns 125. The command's exit code is
+  preserved. Gate returns 124 at the time limit (default 30 minutes,
+  `remote_time_limit_minutes`) and 137 if the runner dies without reporting.
   The installed runner sends SIGTERM at the job time limit and SIGKILL ten
-  seconds later if necessary, returning 124.
+  seconds later if necessary.
 - **A caller that goes away:** every poll touches the run dir's `heartbeat`.
   The runner checks it every 2 s; when no poll came for 60 s (a caller killed
   with SIGKILL, a lost machine), it logs that, sends SIGTERM down the chain
@@ -3807,6 +3819,11 @@ and runs CMD there, in that host's own gate:
   two hours whose runner is gone. SIGINT, SIGTERM or SIGHUP to the caller stop
   the remote run (SIGTERM down the chain, `bwrap --die-with-parent`), clean up
   and exit 128+signal.
+
+Gate tests on hq-bot cover a full staging area, a runner that never starts,
+and a holder that exits before admission. They also exercise guest refusal,
+local use of the reserved slot, and automatic local fallback.
+Run them with `gate run --wait 'python3 -m unittest discover -s tests -p test_resource_gate.py -k RemoteRunTest -v'`.
 
 ### The sandbox
 

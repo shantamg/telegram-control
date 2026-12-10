@@ -221,21 +221,49 @@ def lease_record(pool: str, name: str, command: str, slot: int | None = None) ->
     }
 
 
-def take_slot(pool: str, slots: int, record: dict) -> int | None:
-    """Hold one of the pool's slot locks. The kernel releases it when this process dies."""
+def is_guest(record: dict) -> bool:
+    source = record.get("source", "")
+    return bool(source) and source.split(":", 1)[0].split("/", 1)[0] != HOST
+
+
+def take_slot(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
+    """Lock a slot and, for a guest, prove there is another free slot before admitting it."""
     STATE.mkdir(parents=True, exist_ok=True)
-    for slot in range(1, slots + 1):
-        fd = os.open(STATE / f"{pool}-{slot}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    # Local admissions must not see a guest's temporary lock on the spare slot.
+    with ((STATE / ".heavy-admission.lock").open("a") if pool == "heavy" else nullcontext()) as admission:
+        if admission is not None:
+            fcntl.flock(admission, fcntl.LOCK_EX)
+        return lock_slots(pool, slots, record, cfg)
+
+
+def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
+    guest = pool == "heavy" and is_guest(record)
+    available = []
+    try:
+        for slot in range(1, slots + 1):
+            fd = os.open(STATE / f"{pool}-{slot}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            available.append((slot, fd))
+            if guest and len(available) == 1:
+                continue
+            if guest and local_waiters(leases(), cfg):
+                return None, ["local requests are waiting for the host's gate"]
+            slot, fd = available[0]
+            record["slot"] = slot
+            record["acquired"] = time.time()
+            write_json(STATE / f"{pool}-{slot}.json", record)
+            del available[0]
+            return fd, []
+    finally:
+        for _, fd in available:
             os.close(fd)
-            continue
-        record["slot"] = slot
-        record["acquired"] = time.time()
-        write_json(STATE / f"{pool}-{slot}.json", record)
-        return fd
-    return None
+    if guest:
+        return None, ["the host reserves its last free heavy slot for local work"]
+    return None, [f"all {slots} {pool} slots are in use"]
 
 
 def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
@@ -246,7 +274,8 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     if reasons:
         return None, reasons
     key = POOLS[pool]["slots"]
-    reasons = queue_reasons(pool, record["pid"], cfg) if key else []
+    guest = pool == "heavy" and is_guest(record)
+    reasons = queue_reasons(pool, record["pid"], cfg) if key and not guest else []
     if reasons:
         return None, reasons
     if key is None:
@@ -254,10 +283,7 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
             record["acquired"] = time.time()
             write_json(STATE / f"{pool}-{os.getpid()}.json", record)
         return -1, []
-    fd = take_slot(pool, int(cfg[key]), record)
-    if fd is None:
-        return None, [f"all {cfg[key]} {pool} slots are in use"]
-    return fd, []
+    return take_slot(pool, int(cfg[key]), record, cfg)
 
 
 def polling(pid: int, cfg: dict) -> bool:
@@ -266,6 +292,11 @@ def polling(pid: int, cfg: dict) -> bool:
         return time.time() - (STATE / f"wait-{pid}.json").stat().st_mtime < float(cfg["stale_wait_s"])
     except OSError:
         return False
+
+
+def local_waiters(held: list[dict], cfg: dict) -> int:
+    return sum(lease["pool"].startswith("wait:") and not is_guest(lease) and polling(lease["pid"], cfg)
+               for lease in held)
 
 
 def queue_reasons(pool: str, pid: int, cfg: dict) -> list[str]:
@@ -866,6 +897,10 @@ def run_with_lease(args, argv, text, retry_remote, lifetime, control):
         pass
     deadline = time.monotonic() + lifetime if control else None
     fd, reasons = admit(pool, record, cfg)
+    if fd is None and pool == "heavy" and is_guest(record):
+        print(f"gate: heavy work refused on {HOST} because {'; '.join(reasons)}. Run on your own host.",
+              file=sys.stderr)
+        return REFUSED
     if fd is None and not args.wait:
         print(refusal(pool, reasons, text, cfg), file=sys.stderr)
         return REFUSED
@@ -1304,12 +1339,26 @@ SANDBOX_ETC = ["passwd", "group", "hosts", "resolv.conf", "nsswitch.conf", "loca
 
 def hc_exec(machine: str, argv: list[str], stdin: bytes | None = None, timeout: int = 60,
             *, grace: int = 30) -> subprocess.CompletedProcess:
-    command = [hc_command(), "exec", "--on", machine, "--timeout", str(timeout), *(["-i"] if stdin is not None else []), "--", *argv]
+    command = [hc_command(), "exec", "--json", "--on", machine, "--timeout", str(timeout),
+               *(["-i"] if stdin is not None else []), "--", *argv]
     try:
-        return subprocess.run(command, input=stdin, capture_output=True, timeout=timeout + grace,
-                              stdin=None if stdin is not None else subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return subprocess.CompletedProcess(command, 255, b"", str(exc).encode())
+        transport = subprocess.run(command, input=stdin, capture_output=True, timeout=timeout + grace,
+                                   stdin=None if stdin is not None else subprocess.DEVNULL)
+        if transport.returncode:
+            return transport
+        result = json.loads(transport.stdout)
+        stdout = base64.b64decode(result["stdout"], validate=True)
+        stderr = base64.b64decode(result["stderr"], validate=True)
+        if result["timed_out"] or result["truncated"]:
+            reason = b"hc: remote operation timed out or its output was truncated"
+            return subprocess.CompletedProcess(command, 255, b"", stderr + reason)
+        code = result["code"]
+        if type(code) is not int:
+            sig = result.get("signal")
+            code = 128 + sig if type(sig) is int else 255
+        return subprocess.CompletedProcess(command, code, stdout, stderr)
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError) as exc:
+        return subprocess.CompletedProcess(command, 255, b"", f"hc: {exc}".encode())
 
 
 def remote_side(machine: str, run_id: str, op: str, *args: str, data: bytes | None = None,
@@ -1334,7 +1383,7 @@ def machines() -> list[str] | None:
 
 
 def probe(machine: str, quick: bool = False) -> tuple[dict | None, str]:
-    """(free heavy slots and CPUs, "") or (None, why the machine cannot take a sandboxed run)."""
+    """(guest-available heavy slots and CPUs, "") or (None, why the machine cannot take a sandboxed run)."""
     done = remote_side(machine, "-", "probe", timeout=3 if quick else 30, grace=0 if quick else 30)
     why = done.stderr.decode(errors="replace").strip().splitlines()
     try:
@@ -1378,8 +1427,9 @@ def pick_machine(wanted: str, prefer_browser: bool = False, *, quick: bool = Fal
         if wanted == "auto":
             browsers = {m: info for m, info in usable.items() if info["browser"] and info["free"] > 0}
             usable = browsers or usable
-    if order:
-        best = next((m for m in order if m in usable and usable[m]["free"] > 0), None)
+    if wanted == "auto":
+        ranked = order or sorted(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]), reverse=True)
+        best = next((m for m in ranked if m in usable and usable[m]["free"] > 0), None)
         if best is None:
             notes = []
             for m, (info, why) in found.items():
@@ -1503,9 +1553,9 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
         if prepared:
             remote_side(machine, run_id, "clean")
         return 128 + stop[0]
-    started = upload.returncode == 0 and remote_side(machine, run_id, "start", data=spec_data, timeout=300)
-    if not started or started.returncode != 0:
-        detail = (started or upload).stderr.decode(errors="replace").strip()
+    launch = upload if upload.returncode else remote_side(machine, run_id, "start", data=spec_data, timeout=300)
+    if launch.returncode:
+        detail = launch.stderr.decode(errors="replace").strip() or f"destination operation exited {launch.returncode}"
         print(f"gate: could not start the run on {machine}: {detail}", file=sys.stderr)
         if prepared:
             remote_side(machine, run_id, "clean")
@@ -1519,6 +1569,8 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
                 stopped_at = time.time()
             polled = remote_side(machine, run_id, "poll", str(offset))
             try:
+                if polled.returncode:
+                    raise ValueError("poll failed")
                 state = json.loads(polled.stdout.decode().strip().splitlines()[-1])
                 failures = 0
             except (ValueError, IndexError):
@@ -1530,8 +1582,9 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
                 time.sleep(1)
                 continue
             data = base64.b64decode(state["data"])
-            sys.stdout.buffer.write(data)
-            sys.stdout.flush()
+            stream = sys.stderr if state.get("started") is False else sys.stdout
+            stream.buffer.write(data)
+            stream.flush()
             offset = state["next"]
             code = state["code"]
             if code is None and stopped_at is not None and time.time() - stopped_at > 30:
@@ -1541,6 +1594,9 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
                 pause = min(pause * 1.5, 1.0)
             elif data:
                 pause = 0.2
+        if state.get("started") is False and not stop:
+            print(f"gate: the command did not start on {machine} (exit {code}).", file=sys.stderr)
+            return code or 1
         return 128 + stop[0] if stop else code
     finally:
         remote_side(machine, run_id, "clean")
@@ -1734,8 +1790,9 @@ def remote_exec(base: Path) -> int:
             env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
             env.pop(NESTED, None)
             holder = log.start(argv, env=env)
-            code = supervise(holder, base, log, stopped, done=(base / "held").exists)
-            if code is not None:  # refused (75, relayed), or ended before the slot was taken
+            admission = supervise(holder, base, log, stopped, done=(base / "held").exists)
+            if admission is not None:
+                code = admission or 1
                 return code
             try:
                 unpack_remote_tree(base)
@@ -1800,7 +1857,7 @@ def remote_job(base: Path) -> int:
     if sandbox is None:
         raise ValueError("no bwrap on this host")
     argv = [*sandbox, "/bin/sh", "-c", SNAPSHOT, "sh", str(REMOTE_JOB_ROOT), spec["cwd"], spec["command"]]
-    return remote_limit(spec["limit_s"], argv)
+    return remote_limit(spec["limit_s"], argv, base / "started")
 
 
 def remote_cgroup(run_id: str) -> Path:
@@ -1851,9 +1908,14 @@ def memory_bytes(size: str | int) -> int:
     return int(float(match.group(1)) * 1024 ** " KMGT".index(match.group(2).upper() or " "))
 
 
-def remote_limit(seconds: float, argv: list[str]) -> int:
+def remote_limit(seconds: float, argv: list[str], started: Path) -> int:
     """`timeout -k 10 SECONDS ARGV`, which macOS lacks: exit 124 when the time limit ends the command."""
-    child = subprocess.Popen(argv)
+    started.touch()
+    try:
+        child = subprocess.Popen(argv)
+    except OSError:
+        started.unlink(missing_ok=True)
+        raise
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: child.send_signal(number))
     try:
@@ -1909,7 +1971,7 @@ def launch_remote_unit(unit: list[str], runner: list[str]) -> int:
 
 def remote_poll(base: Path, offset: int) -> int:
     if not (base / "spec.json").exists():
-        print(json.dumps({"data": "", "next": offset, "code": 137}))
+        print(json.dumps({"data": "", "next": offset, "code": 137, "started": False}))
         return 0
     try:
         (base / "heartbeat").touch()
@@ -1929,7 +1991,8 @@ def remote_poll(base: Path, offset: int) -> int:
         data = log.read(1 << 20)
     if data and code is not None and len(data) == 1 << 20:
         code = None  # more output to fetch first
-    print(json.dumps({"data": base64.b64encode(data).decode(), "next": offset + len(data), "code": code}))
+    print(json.dumps({"data": base64.b64encode(data).decode(), "next": offset + len(data),
+                      "code": code, "started": (base / "started").exists()}))
     return 0
 
 
@@ -1953,12 +2016,14 @@ def remote_probe() -> int:
     cfg = settings()
     held = leases()
     active = sum(l["pool"] == "heavy" for l in held)
-    waiting = sum(l["pool"] == "wait:heavy" and polling(l["pid"], cfg) for l in held)
+    waiting = local_waiters(held, cfg)
     reasons = overloads(snapshot(), cfg, "heavy")
     slots = int(cfg["heavy_slots"])
-    free = 0 if reasons else max(0, slots - active - waiting)
+    free = 0 if reasons or waiting else max(0, slots - active - 1)
     if not free:
-        reasons.append(f"{active} of {slots} heavy slots held, {waiting} active heavy waiters")
+        reasons.append(f"{active} of {slots} heavy slots held, {waiting} local waiters")
+    if slots - active < 2:
+        reasons.append("the last free slot is reserved for local work")
     problem = remote_support_problem()
     cache = playwright_cache()
     browser = cache is not None and any(
