@@ -94,6 +94,14 @@ def keychain_account() -> str:
     return getpass.getuser()
 
 
+def token_keychain_service() -> str:
+    try:
+        return mac_bot.token_service(KEYCHAIN_TOKEN_SERVICE)
+    except RuntimeError as exc:
+        # An unreadable config must not fall back to the legacy Keychain item.
+        raise BridgeError(str(exc)) from None
+
+
 def read_token() -> str:
     if helper_paths.IS_LINUX:
         try:
@@ -111,7 +119,7 @@ def read_token() -> str:
             "-a",
             keychain_account(),
             "-s",
-            mac_bot.token_service(KEYCHAIN_TOKEN_SERVICE),
+            token_keychain_service(),
             "-w",
         ],
         capture_output=True,
@@ -146,7 +154,7 @@ def store_token(token: str) -> None:
             "-a",
             keychain_account(),
             "-s",
-            mac_bot.token_service(KEYCHAIN_TOKEN_SERVICE),
+            token_keychain_service(),
             "-w",
             token,
         ],

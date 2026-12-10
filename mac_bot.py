@@ -20,7 +20,8 @@ receiver:
 * the `setup`, `launch-agent` and `check` commands for the owner on the Mac.
 
 Mac bot mode is on when the private `config.json` says `"mac_bot": true`.
-Without that key nothing here changes any behaviour.
+Without that key, or without the file, nothing here changes any behaviour. A
+`config.json` that exists but cannot be read is an error, never "not a Mac bot".
 """
 
 from __future__ import annotations
@@ -68,17 +69,45 @@ def deploy_root() -> Path:
     return data / "telegram-control"
 
 
+def refusal(message: str) -> Exception:
+    from durable_store import StoreError
+
+    return StoreError(message)
+
+
 def read_config(path: Optional[Path] = None) -> dict[str, Any]:
+    """The private config. Only a file that does not exist reads as empty.
+
+    A Mac bot cannot exist without this file (`setup` writes it and the
+    receiver needs its pairing), so an absent file means "not a Mac bot". A
+    file that is there but cannot be read, parsed, or is not a JSON object is
+    an error: reading it as empty would turn the Mac bot's guards off.
+    """
+    path = path or helper_paths.CONFIG_PATH
     try:
-        value = json.loads((path or helper_paths.CONFIG_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
-    return value if isinstance(value, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise refusal(f"Could not read {path} ({type(exc).__name__}), so this host cannot tell whether "
+                      "it is a Mac bot. Nothing is relayed until the file is readable.") from None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        raise refusal(f"{path} is not valid JSON, so this host cannot tell whether it is a Mac bot. "
+                      "Nothing is relayed until the file is fixed.") from None
+    if not isinstance(value, dict):
+        raise refusal(f"{path} must hold a JSON object, so this host cannot tell whether it is a Mac bot. "
+                      "Nothing is relayed until the file is fixed.")
+    return value
 
 
 def enabled(config: Optional[dict[str, Any]] = None) -> bool:
     """Whether this host's receiver is a Mac bot."""
-    return (read_config() if config is None else config).get(CONFIG_KEY) is True
+    value = (read_config() if config is None else config).get(CONFIG_KEY)
+    if value is not None and not isinstance(value, bool):
+        raise refusal(f'"{CONFIG_KEY}" in {helper_paths.CONFIG_PATH} must be true or false, not {value!r}.')
+    return value is True
 
 
 def token_service(default: str) -> str:

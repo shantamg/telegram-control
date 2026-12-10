@@ -1025,6 +1025,106 @@ class GateProcessTest(unittest.TestCase):
         self.assertEqual(self.gate("run", "--", "true").returncode, gate.REFUSED)
 
 
+class ConfigFailClosedTest(unittest.TestCase):
+    """A config.json that is there but unusable admits nothing; only an absent one means the built-in limits."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        root = Path(self.directory.name)
+        self.env = {**os.environ, "HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
+                    "XDG_CONFIG_HOME": str(root / "config"), "HC_TERMINAL_ID": "t9z"}
+        self.env.pop("GATE_LEASE", None)
+        self.config = root / "config/resource-gate/config.json"
+        self.config.parent.mkdir(parents=True)
+        self.ran = root / "ran"
+
+    gate = GateProcessTest.gate
+    hook = GateProcessTest.hook
+
+    def assert_refuses(self, needle):
+        for args in (("run", "--", "touch", str(self.ran)), ("run", "--pool", "job", "--", "touch", str(self.ran)),
+                     ("job", "name", "touch", str(self.ran)), ("check", "spawn"), ("status",)):
+            result = self.gate(*args)
+            self.assertEqual(result.returncode, 78, (args, result.stdout, result.stderr))
+            self.assertIn(str(self.config), result.stderr)
+            self.assertIn(needle, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.ran.exists())
+        for command in ("npx jest", "pytest tests/test_x.py::test_one", "hc run --bg claude 'task'",
+                        "git worktree add ../wt"):
+            decision = self.hook(command)
+            self.assertEqual(decision["permissionDecision"], "deny", command)
+            self.assertIn(str(self.config), decision["permissionDecisionReason"])
+        self.assertIsNone(self.hook("git status"))
+        # The kill switch does not need the limits, so it still works.
+        self.assertEqual(self.gate("off", "config under repair").returncode, 0)
+        self.assertIsNone(self.hook("npx jest"))
+        self.assertEqual(self.gate("on").returncode, 0)
+
+    def test_a_config_that_is_not_json_refuses(self):
+        self.config.write_text('{"heavy_slots": 4')
+        self.assert_refuses("not valid JSON")
+
+    def test_a_config_that_is_not_an_object_refuses(self):
+        for text in ("[]", "null", "3", '"heavy"'):
+            with self.subTest(text=text):
+                self.config.write_text(text)
+                self.assert_refuses("must hold a JSON object")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_a_config_that_cannot_be_read_refuses(self):
+        self.config.write_text(json.dumps(RELAXED))
+        self.config.chmod(0o000)
+        self.addCleanup(self.config.chmod, 0o600)
+        self.assert_refuses("cannot read")
+
+    def test_a_value_of_the_wrong_kind_refuses(self):
+        for values, needle in (
+            ({"cpu_pressure_pct": "40"}, "cpu_pressure_pct"),
+            ({"heavy_slots": None}, "heavy_slots"),
+            ({"heavy_slots": True}, "heavy_slots"),
+            ({"min_mem_available_pct": float("nan")}, "min_mem_available_pct"),
+            ({"max_disk_used_pct": [90]}, "max_disk_used_pct"),
+            ({"remote_order": "bot-a"}, "remote_order"),
+            ({"remote_repos": {"akasha": True}}, "remote_repos"),
+            ({"remote_memory_max": "lots"}, "remote_memory_max"),
+        ):
+            with self.subTest(values=values):
+                self.config.write_text(json.dumps({**RELAXED, **values}))
+                self.assert_refuses(needle)
+
+    def test_an_absent_config_uses_the_built_in_limits_and_says_so(self):
+        with unittest.mock.patch.object(gate, "CONFIG", self.config.parent):
+            self.assertEqual(gate.settings(), gate.DEFAULTS)
+        status = self.gate("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("using the built-in limits", status.stdout)
+        result = self.gate("run", "--", "touch", str(self.ran))
+        # A loaded test host may refuse on the built-in limits; either way the run says which limits it used.
+        self.assertIn(result.returncode, (0, 75), result.stderr)
+        self.assertIn(f"no {self.config}", result.stderr)
+        self.assertIn("using the built-in limits", result.stderr)
+        self.assertEqual(self.ran.exists(), result.returncode == 0)
+
+    def test_a_valid_config_is_used_without_a_note(self):
+        self.config.write_text(json.dumps({**RELAXED, "heavy_slots": 1}))
+        result = self.gate("run", "--", "touch", str(self.ran))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertTrue(self.ran.exists())
+        self.assertNotIn("built-in limits", self.gate("status").stdout)
+
+    def test_a_lease_file_of_the_wrong_shape_does_not_open_the_hook(self):
+        self.config.write_text(json.dumps({**RELAXED, "heavy_slots": 1}))
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        for text in ("{}", "[]", '{"pid": "12"}', '{"pid": %d}' % os.getpid()):
+            with self.subTest(text=text):
+                (state / "heavy-1.json").write_text(text)
+                self.assertEqual(self.hook("npx jest")["permissionDecision"], "deny")
+                self.assertEqual(self.gate("status").returncode, 0)
+
+
 class BackgroundJobTest(unittest.TestCase):
     # Exercise the real supervisor and process group with a short grace in scratch state.
     limits = GateProcessTest.limits

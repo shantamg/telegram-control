@@ -40,17 +40,32 @@ SKIPPED_DIRECTORY_NAMES = {
 
 
 def load_discovery_roots() -> list[Path]:
-    """Return the user-authorized discovery roots as resolved real paths."""
-    configured: list[str] = []
+    """Return the user-authorized discovery roots as resolved real paths.
+
+    The roots are the allow-list of folders that may be bound, so only a
+    readable config without a `discovery_roots` key means the home folder. A
+    config that is absent, unreadable, or holds a `discovery_roots` that is
+    not a non-empty list of path strings refuses instead of widening to home.
+    """
     try:
         config = bridge.load_config()
-        raw = config.get("discovery_roots")
-        if isinstance(raw, list):
-            configured = [str(item) for item in raw if str(item)]
-    except bridge.BridgeError:
-        configured = []
-    if not configured:
+    except bridge.BridgeError as exc:
+        raise StoreError(f"The discovery roots are unknown, so no folder can be offered or bound: {exc}") from None
+    if not isinstance(config, dict):
+        raise StoreError(
+            f"The discovery roots are unknown, so no folder can be offered or bound: "
+            f"{bridge.CONFIG_PATH} must hold a JSON object."
+        )
+    raw = config.get("discovery_roots")
+    if raw is None:
         configured = [str(Path.home())]
+    elif isinstance(raw, list) and raw and all(isinstance(item, str) and item for item in raw):
+        configured = raw
+    else:
+        raise StoreError(
+            f'"discovery_roots" in {bridge.CONFIG_PATH} must be a non-empty list of folder paths. '
+            "No folder can be offered or bound until it is fixed."
+        )
     roots = []
     for item in configured:
         candidate = Path(item).expanduser()
