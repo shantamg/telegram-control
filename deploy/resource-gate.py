@@ -100,13 +100,21 @@ NUMBER_KEYS = ("heavy_slots", "job_slots", "cpu_pressure_pct", "load_per_cpu", "
 NAME_LIST_KEYS = ("remote_order", "remote_repos")
 
 
+def gate_off() -> bool:
+    try:
+        return OFF.exists()
+    except OSError as exc:
+        raise ConfigError(f"gate: cannot tell whether the gate is off on {HOST}: cannot read {CONFIG} "
+                          f"({type(exc).__name__}). Fix that folder; the gate admits nothing until then.") from None
+
+
 def config_path() -> Path:
     return CONFIG / "config.json"
 
 
 def defaults_note() -> str | None:
     """Said wherever the gate admits work, so built-in limits are never used silently."""
-    if config_path().exists():
+    if config_path().exists() or config_path().is_symlink():
         return None
     return (f"gate: no {config_path()} on {HOST}; using the built-in limits ({DEFAULTS['heavy_slots']} heavy "
             f"slots, CPU pressure {DEFAULTS['cpu_pressure_pct']:.0f}%, memory {DEFAULTS['min_mem_available_pct']:.0f}% "
@@ -121,6 +129,8 @@ def settings() -> dict:
     try:
         text = path.read_text()
     except FileNotFoundError:
+        if path.is_symlink():
+            raise ConfigError(f"gate: {path} is a link to a file that does not exist. {fix}") from None
         return dict(DEFAULTS)
     except (OSError, ValueError) as exc:
         raise ConfigError(f"gate: cannot read {path} ({type(exc).__name__}). {fix}") from None
@@ -234,6 +244,19 @@ def alive(pid: int) -> bool:
     return True
 
 
+def is_lease(lease: object) -> bool:
+    """Whether a state file has the shape lease_record writes, so no reader of a lease has to guard a field."""
+    def number(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < float("inf")
+    return (isinstance(lease, dict)
+            and type(lease.get("pid")) is int and 0 < lease["pid"] < 2 ** 31
+            and isinstance(lease.get("pool"), str) and number(lease.get("started"))
+            and isinstance(lease.get("terminal"), str)
+            and all(isinstance(lease.get(key, ""), str) for key in ("name", "command", "cwd", "source", "job_control"))
+            and (lease.get("slot") is None or type(lease["slot"]) is int)
+            and ("acquired" not in lease or number(lease["acquired"])))
+
+
 def leases() -> list[dict]:
     """Live leases. A lease whose process died is reclaimed here."""
     found = []
@@ -242,7 +265,7 @@ def leases() -> list[dict]:
             lease = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if not (isinstance(lease, dict) and type(lease.get("pid")) is int and isinstance(lease.get("pool"), str)):
+        if not is_lease(lease):
             continue  # not a lease this gate wrote; the slot itself is held by its lock file, not this record
         if alive(lease["pid"]):
             found.append(lease)
@@ -823,29 +846,41 @@ def deny(reason: str) -> None:
 
 
 def hook() -> int:
-    if OFF.exists():
-        return 0
     try:
         call = json.load(sys.stdin)
         command = call.get("tool_input", {}).get("command")
-    except ValueError:
+    except (ValueError, AttributeError):
         return 0
     if not isinstance(command, str):
         return 0
     kind = classify(command)
     if kind in (None, "gated"):
         return 0
+    # From here the command is one the gate decides on. A gate that cannot decide denies it; only a command the
+    # gate does not handle passes a broken gate. `gate off` is the way out while the fault is fixed.
     try:
-        cfg = settings()
+        return decide(kind, command)
     except ConfigError as exc:
-        deny(f"{exc}\nThis is heavy work, and the gate cannot check the host without its limits.")
+        deny(f"{exc}\nThis is {kind} work, and the gate cannot check the host without its limits.")
+    except Exception as exc:
+        deny(f"gate: cannot check {HOST} for this {kind} command ({type(exc).__name__}: {exc}), so it is refused. "
+             f"Fix the gate's state under {STATE} or its config under {CONFIG}; operator kill switch: gate off \"reason\".")
+    return 0
+
+
+def decide(kind: str, command: str) -> int:
+    if gate_off():
         return 0
+    cfg = settings()
     quoted = shlex.quote(command)
     if kind == "spawn":
         machine = target_host(command)
         if machine:
-            check = subprocess.run([hc_command(), "exec", "--on", machine, REMOTE_CHECK],
-                                   capture_output=True, text=True, timeout=20)
+            try:
+                check = subprocess.run([hc_command(), "exec", "--on", machine, REMOTE_CHECK],
+                                       capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                return 0  # the other machine could not be asked; its own gate still checks the launch
             if check.returncode in (REFUSED, CONFIG_ERROR):
                 deny(check.stdout + check.stderr)
             return 0
@@ -926,7 +961,7 @@ def run_local(args: argparse.Namespace, command: list[str],
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
     lifetime = getattr(args, "job_lifetime", None)
-    if lifetime is None and (OFF.exists() or held_by_ancestor()):
+    if lifetime is None and (gate_off() or held_by_ancestor()):
         os.execvp(argv[0], argv)
     scratch = STATE / "jobs"
     if lifetime is not None:
@@ -1175,7 +1210,7 @@ def installed_version() -> tuple[int, int] | None:
 
 def wait_spawn(args: argparse.Namespace) -> int:
     cfg = settings()
-    while not OFF.exists():
+    while not gate_off():
         reasons = overloads(snapshot(), cfg, "spawn")
         if not reasons:
             return 0
@@ -1186,7 +1221,7 @@ def wait_spawn(args: argparse.Namespace) -> int:
 def check_spawn(args: argparse.Namespace) -> int:
     if args.on:
         return subprocess.run([hc_command(), "exec", "--on", args.on, REMOTE_CHECK]).returncode
-    if OFF.exists():
+    if gate_off():
         return 0
     cfg = settings()
     reasons = overloads(snapshot(), cfg, "spawn")
@@ -1233,7 +1268,7 @@ def launch_spawn(args: argparse.Namespace) -> int:
         except BlockingIOError:
             print(f"gate: another terminal is starting on {HOST}; retry after it starts.", file=sys.stderr)
             return REFUSED
-        if OFF.exists():
+        if gate_off():
             print(f"gate: resource admission is off on {HOST}; restore it before starting a worker.",
                   file=sys.stderr)
             return REFUSED
@@ -1316,12 +1351,12 @@ def status(args: argparse.Namespace) -> int:
         now = time.time()
         held = [{**{k: v for k, v in lease.items() if k != "job_control"},
                  "age_s": now - lease.get("acquired", lease["started"]), "long": is_long(lease, cfg)} for lease in held]
-        print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
+        print(json.dumps({**snap, "off": gate_off(), "limits": cfg, "leases": held,
                           "overloaded": overloads(snap, cfg, "heavy"),
                           "spawn_overloaded": overloads(snap, cfg, "spawn")}, indent=2))
         return 0
     print(describe(snap) + ".")
-    if OFF.exists():
+    if gate_off():
         print(f"Gate is OFF: {OFF.read_text().strip() or 'no reason given'}  (turn on: gate on)")
     reasons = overloads(snap, cfg, "heavy")
     print("Overloaded: " + "; ".join(reasons) if reasons else "Room for new work.")
@@ -1945,7 +1980,7 @@ def remote_job(base: Path, marker: str) -> int:
     work = base / "work"
     cfg = settings()
     holder = int((base / "held").read_text())
-    if OFF.exists() or not alive(holder) or (base / "release").exists():
+    if gate_off() or not alive(holder) or (base / "release").exists():
         raise ValueError("remote job has no active resource admission")
     address_space = memory_bytes(cfg["remote_memory_max"])
     if spec.get("needs") == "browser":
@@ -1985,7 +2020,7 @@ def unit_oom_kills(run_id: str) -> int:
 
 def remote_hold(base: Path) -> int:
     """Run through the host's gate: hold its heavy slot until the runner releases it, ends, or the run dir goes."""
-    if OFF.exists() or not held_by_ancestor():
+    if gate_off() or not held_by_ancestor():
         raise ValueError("remote job has no active resource admission")
     (base / "held").write_text(str(os.getpid()))
     try:
@@ -2102,7 +2137,7 @@ def remote_stop(base: Path) -> int:
 
 
 def remote_support_problem() -> str:
-    if OFF.exists():
+    if gate_off():
         return "destination resource gate is off"
     if not LINUX or not shutil.which("systemd-run"):
         return "remote runs require Linux systemd resource controls"
@@ -2193,7 +2228,7 @@ def stage_remote_tree(base: Path, offset: int) -> int:
     chunk = sys.stdin.buffer.read(UPLOAD_CHUNK + 1)
     if not chunk or len(chunk) > UPLOAD_CHUNK or offset < 0 or offset + len(chunk) > REMOTE_TREE_BYTES:
         raise ValueError("invalid worktree chunk size")
-    if OFF.exists():
+    if gate_off():
         raise ValueError("destination resource gate is off")
     check_remote_disk(base, len(chunk))
     with (base / "upload.lock").open("a") as lock:
@@ -2216,7 +2251,7 @@ def remote_side_main(args: argparse.Namespace) -> int:
         base = REMOTE_DIR / args.run_id
         os.umask(0o077)
         if args.op == "prepare":
-            if OFF.exists():
+            if gate_off():
                 raise ValueError("destination resource gate is off")
             REMOTE_DIR.mkdir(parents=True, exist_ok=True)
             check_remote_disk(REMOTE_DIR, 0)
@@ -2521,7 +2556,7 @@ def main() -> int:
     if sys.argv[1:2] == ["hook"]:
         try:
             return hook()
-        except Exception as exc:  # A broken gate must never block the agent's shell.
+        except Exception as exc:  # Before the command is known to be gated, a fault must not block the shell.
             print(f"gate hook error (allowed): {exc}", file=sys.stderr)
             return 0
     args = parser.parse_args()

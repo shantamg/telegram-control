@@ -57,7 +57,7 @@ def load_discovery_roots() -> list[Path]:
             f"{bridge.CONFIG_PATH} must hold a JSON object."
         )
     raw = config.get("discovery_roots")
-    if raw is None:
+    if "discovery_roots" not in config:
         configured = [str(Path.home())]
     elif isinstance(raw, list) and raw and all(isinstance(item, str) and item for item in raw):
         configured = raw

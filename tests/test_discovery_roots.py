@@ -58,7 +58,7 @@ class DiscoveryRootsTests(unittest.TestCase):
             self.assertIn(str(self.config), self.refused())
 
     def test_roots_of_the_wrong_shape_refuse(self):
-        for value in (str(self.narrow), [], [""], [str(self.narrow), 7], {"path": str(self.narrow)}, False, 0):
+        for value in (str(self.narrow), [], [""], [str(self.narrow), 7], {"path": str(self.narrow)}, False, 0, None):
             with self.subTest(value=value):
                 self.write({"discovery_roots": value})
                 self.assertIn("discovery_roots", self.refused())

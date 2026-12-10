@@ -92,6 +92,21 @@ class HerdrSpawnTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["terminal"], "t1p")
 
+    def test_legacy_spawn_stops_when_the_gate_refuses_or_cannot_use_its_config(self):
+        for code, started in ((75, False), (78, False), (1, True), (0, True)):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                hc = folder / "home/.local/bin/hc"
+                hc.parent.mkdir(parents=True)
+                hc.write_text(self.STUB)
+                hc.chmod(0o755)
+                gate = hc.with_name("gate")
+                gate.write_text(f"#!/bin/sh\n[ \"$1 $2\" = \"check spawn\" ] || exit 2\nexit {code}\n")
+                gate.chmod(0o755)
+                result = self.run_spawn(folder, "t1")
+                self.assertEqual(result.returncode, 0 if started else code, result.stderr)
+                self.assertEqual((folder / "hc.json").exists(), started)
+
     def test_named_account_goes_through_capacity_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

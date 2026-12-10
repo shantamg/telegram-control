@@ -87,6 +87,9 @@ def read_config(path: Optional[Path] = None) -> dict[str, Any]:
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
+        if path.is_symlink():
+            raise refusal(f"{path} is a link to a file that does not exist, so this host cannot tell whether "
+                          "it is a Mac bot. Nothing is relayed until the file is fixed.") from None
         return {}
     except (OSError, ValueError) as exc:
         raise refusal(f"Could not read {path} ({type(exc).__name__}), so this host cannot tell whether "
@@ -104,10 +107,13 @@ def read_config(path: Optional[Path] = None) -> dict[str, Any]:
 
 def enabled(config: Optional[dict[str, Any]] = None) -> bool:
     """Whether this host's receiver is a Mac bot."""
-    value = (read_config() if config is None else config).get(CONFIG_KEY)
-    if value is not None and not isinstance(value, bool):
+    config = read_config() if config is None else config
+    if CONFIG_KEY not in config:
+        return False
+    value = config[CONFIG_KEY]
+    if not isinstance(value, bool):
         raise refusal(f'"{CONFIG_KEY}" in {helper_paths.CONFIG_PATH} must be true or false, not {value!r}.')
-    return value is True
+    return value
 
 
 def token_service(default: str) -> str:
@@ -116,10 +122,17 @@ def token_service(default: str) -> str:
     A Mac bot keeps its token apart from the legacy `telegram-bridge-bot-token`
     item, so an older token that another receiver now polls is never used.
     """
-    service = read_config().get(TOKEN_SERVICE_KEY)
+    config = read_config()
+    if TOKEN_SERVICE_KEY not in config:
+        if enabled(config):
+            raise refusal(f'{helper_paths.CONFIG_PATH} says this is a Mac bot but has no "{TOKEN_SERVICE_KEY}". '
+                          "Run `mac_bot.py setup` again; the earlier receiver's token is never used instead.")
+        return default
+    service = config[TOKEN_SERVICE_KEY]
     if isinstance(service, str) and KEYCHAIN_SERVICE.fullmatch(service):
         return service
-    return default
+    raise refusal(f'"{TOKEN_SERVICE_KEY}" in {helper_paths.CONFIG_PATH} is not a Keychain service name. '
+                  "The earlier receiver's token is never used instead.")
 
 
 def update_refusal(update: dict[str, Any]) -> Optional[str]:

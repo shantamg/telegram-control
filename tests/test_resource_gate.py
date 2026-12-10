@@ -1079,6 +1079,24 @@ class ConfigFailClosedTest(unittest.TestCase):
         self.addCleanup(self.config.chmod, 0o600)
         self.assert_refuses("cannot read")
 
+    def test_a_config_that_links_to_a_missing_file_refuses(self):
+        self.config.symlink_to(self.config.parent / "moved-away.json")
+        self.assert_refuses("does not exist")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_a_config_folder_that_cannot_be_read_refuses(self):
+        self.config.write_text(json.dumps(RELAXED))
+        self.config.parent.chmod(0o000)
+        self.addCleanup(self.config.parent.chmod, 0o700)
+        for args in (("run", "--", "touch", str(self.ran)), ("check", "spawn"), ("status",)):
+            result = self.gate(*args)
+            self.assertEqual(result.returncode, 78, (args, result.stderr))
+            self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.ran.exists())
+        for command in ("npx jest", "hc run --bg claude 'task'", "git worktree add ../wt"):
+            self.assertEqual(self.hook(command)["permissionDecision"], "deny", command)
+        self.assertIsNone(self.hook("git status"))
+
     def test_a_value_of_the_wrong_kind_refuses(self):
         for values, needle in (
             ({"cpu_pressure_pct": "40"}, "cpu_pressure_pct"),
@@ -1118,11 +1136,48 @@ class ConfigFailClosedTest(unittest.TestCase):
         self.config.write_text(json.dumps({**RELAXED, "heavy_slots": 1}))
         state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
         state.mkdir(parents=True)
-        for text in ("{}", "[]", '{"pid": "12"}', '{"pid": %d}' % os.getpid()):
-            with self.subTest(text=text):
-                (state / "heavy-1.json").write_text(text)
-                self.assertEqual(self.hook("npx jest")["permissionDecision"], "deny")
-                self.assertEqual(self.gate("status").returncode, 0)
+        good = {"pool": "heavy", "slot": 1, "pid": os.getpid(), "terminal": "t1", "name": "n", "command": "c",
+                "cwd": "/", "started": time.time(), "source": ""}
+        without_started = {key: value for key, value in good.items() if key != "started"}
+        shapes = [{}, [], {"pid": "12"}, {"pid": os.getpid()}, {"pid": os.getpid(), "pool": "heavy"},
+                  {"pid": os.getpid(), "pool": "wait:heavy"}, without_started, {**good, "started": "x"},
+                  {**good, "pid": 10 ** 30}, {**good, "pid": True}, {**good, "terminal": None},
+                  {**good, "slot": "1"}, {**good, "acquired": "now"}, {**good, "source": 3}]
+        for shape in shapes:
+            for name in ("heavy-1.json", "wait-7.json"):
+                with self.subTest(shape=shape, name=name):
+                    (state / name).write_text(json.dumps(shape))
+                    for command in ("npx jest", "pytest tests/test_x.py::test_one"):
+                        self.assertEqual(self.hook(command)["permissionDecision"], "deny")
+                    status = self.gate("status")
+                    self.assertEqual(status.returncode, 0, status.stderr)
+                    (state / name).unlink()
+        # A lease of the right shape still counts.
+        (state / "heavy-1.json").write_text(json.dumps(good))
+        self.assertIn("all 1 heavy slots are in use", self.hook("npx jest")["permissionDecisionReason"])
+
+    def test_the_hook_denies_a_gated_command_when_the_gate_itself_fails(self):
+        import contextlib
+        import io
+
+        def hooked(command):
+            out = io.StringIO()
+            call = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+            with unittest.mock.patch("sys.stdin", io.StringIO(call)), contextlib.redirect_stdout(out), \
+                    unittest.mock.patch.object(gate, "snapshot", side_effect=RuntimeError("no host numbers")), \
+                    unittest.mock.patch.object(gate, "CONFIG", self.config.parent), \
+                    unittest.mock.patch.object(gate, "OFF", self.config.parent / "off"):
+                self.assertEqual(gate.hook(), 0)
+            return json.loads(out.getvalue())["hookSpecificOutput"] if out.getvalue() else None
+
+        self.config.write_text(json.dumps({**RELAXED, "heavy_slots": 1}))
+        for command in ("npx jest", "pytest tests/test_x.py::test_one", "hc run --bg claude 'task'",
+                        "git worktree add ../wt"):
+            decision = hooked(command)
+            self.assertEqual(decision["permissionDecision"], "deny", command)
+            self.assertIn("no host numbers", decision["permissionDecisionReason"])
+            self.assertIn("gate off", decision["permissionDecisionReason"])
+        self.assertIsNone(hooked("git status"))
 
 
 class BackgroundJobTest(unittest.TestCase):

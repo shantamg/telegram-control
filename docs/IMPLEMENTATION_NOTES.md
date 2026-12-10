@@ -4137,10 +4137,10 @@ A valid config behaves as before.
 
 | Loader | File absent | File there but unreadable, not JSON, not an object, or a value of the wrong kind |
 | --- | --- | --- |
-| `mac_bot.read_config`, `enabled` | Not a Mac bot. A Mac bot cannot exist without its `config.json`, and a peer that holds only `herdr-relay.json` must keep relaying. | `StoreError`. `refuse_relay`, `hub_configured`, `relay_call`, `hub_call` and `serve_relay` raise before anything is delivered or sent. `"mac_bot"` that is not `true` or `false` is the same error. |
-| `mac_bot.token_service` | The default Keychain item. | `StoreError`; `telegram_bridge.read_token` and `store_token` turn it into `BridgeError` and never run `security` against the legacy item. `mac_bot.py setup` and `check` exit 1 and leave the file alone. |
-| `discovery.load_discovery_roots` | `StoreError`: an unpaired host binds nothing. | `StoreError`. Only a readable config without the `discovery_roots` key means the home folder. A `discovery_roots` that is not a non-empty list of non-empty strings refuses; this includes `[]`, which used to mean home. Entries that are relative or not a folder are still skipped. |
-| gate `settings()` | The built-in `DEFAULTS`, and the gate says so: `gate run`, `gate launch-spawn` and `gate status` print "no <path>; using the built-in limits (...)". | `ConfigError`. Every action that needs the limits prints the reason and exits 78 (`CONFIG_ERROR`), not 75, so a caller that waits for room does not wait on a file that needs fixing. `gate hook` denies heavy, narrow, spawn and worktree commands with the same reason; commands it does not gate still pass, and `gate off` and `gate on` still work. |
+| `mac_bot.read_config`, `enabled` | Not a Mac bot. A Mac bot cannot exist without its `config.json`, and a peer that holds only `herdr-relay.json` must keep relaying. | `StoreError`. `refuse_relay`, `hub_configured`, `relay_call`, `hub_call` and `serve_relay` raise before anything is delivered or sent. `"mac_bot"` that is present and not `true` or `false` (`null` included) is the same error, and so is a `config.json` that is a link to a missing file. |
+| `mac_bot.token_service` | The default Keychain item. | `StoreError`; `telegram_bridge.read_token` and `store_token` turn it into `BridgeError` and never run `security` against the legacy item. A `token_keychain_service` that is present but not a Keychain service name, and a Mac bot config without the key, are the same error; only a config that is not a Mac bot and has no key uses the default item. `mac_bot.py setup` and `check` exit 1 and leave the file alone. |
+| `discovery.load_discovery_roots` | `StoreError`: an unpaired host binds nothing. | `StoreError`. Only a readable config without the `discovery_roots` key means the home folder. A `discovery_roots` that is not a non-empty list of non-empty strings refuses; this includes `[]` and `null`, which used to mean home. Entries that are relative or not a folder are still skipped. |
+| gate `settings()` | The built-in `DEFAULTS`, and the gate says so: `gate run`, `gate launch-spawn` and `gate status` print "no <path>; using the built-in limits (...)". | `ConfigError`. Every action that needs the limits prints the reason and exits 78 (`CONFIG_ERROR`), not 75, so a caller that waits for room does not wait on a file that needs fixing. `gate hook` denies heavy, narrow, spawn and worktree commands with the same reason; commands it does not gate still pass, and `gate off` and `gate on` still work. A `config.json` that links to a missing file and a config folder that cannot be read (so the `off` switch cannot be checked) are the same error. |
 
 The gate checks that the numeric limits are finite numbers, that
 `remote_order` and `remote_repos` are lists of strings and that
@@ -4149,12 +4149,30 @@ earlier rule: a bad value falls back to the default with a warning. `gate run`
 no longer reads the config while building its argument parser, so
 `--time-limit` takes `remote_time_limit_minutes` when the run is shipped.
 
-A lease file that is not an object with an integer `pid` and a string `pool`
-is skipped like an unparsable one. The slot itself is held by the lock file,
-so this changes only what the hook and `gate status` count; before, such a
-file raised in `gate hook`, whose catch-all then allowed the command. The
-catch-all stays for other faults, so a bug in the gate still cannot block the
-agent's shell.
+`leases()` keeps only state files with the shape `lease_record` writes
+(`is_lease`: an integer `pid`, a string `pool` and `terminal`, a numeric
+`started`, and the optional fields of their own kind) and skips the rest like
+an unparsable file. The slot itself is held by the lock file, so this changes
+only what the hook and `gate status` count; before, such a file raised.
+
+`gate hook` no longer allows a command it gates when the gate fails. Once
+`classify` says the command is heavy, narrow, a spawn, a worktree add, a job
+or remote heavy work, any fault while deciding denies it with the fault and
+the `gate off` hint. Before, the catch-all in `main` printed "gate hook error
+(allowed)" and let it through. That catch-all now covers only what runs before
+the command is classified, so a command the gate does not handle still passes
+a broken gate. One case stays allowed: a spawn on another machine whose gate
+could not be asked (the `hc exec` call fails or times out), because that
+machine's own gate checks the launch.
+
+`herdr-spawn`'s legacy path stops on exit 78 from `gate check spawn` as it
+does on 75. Other exit codes still let the spawn proceed.
+
+Not covered: a receiver reads `config.json` once at start. If the file is
+removed under a running Mac bot, the receiver keeps running as a Mac bot while
+`refuse_relay`, which reads the file fresh in other processes, finds it absent
+and allows the relay. The documented rollback stops the receiver first. This
+is unchanged from before.
 
 Mixed versions: no schema or stored shape changed. The gate is a fresh process
 per call, and the handler side of the receiver is re-read per turn, so both
@@ -4162,8 +4180,9 @@ take effect once installed. `mac_bot.py` and `discovery.py` are also imported
 by the long-running workers, which use the new rule after their next restart.
 
 Verified by `tests/test_mac_bot.py` (`MacBotSetupTests`),
-`tests/test_discovery_roots.py` and `tests/test_resource_gate.py`
-(`ConfigFailClosedTest`), each against a temporary home. The new tests fail on
+`tests/test_discovery_roots.py`, `tests/test_resource_gate.py`
+(`ConfigFailClosedTest`) and `tests/test_herdr_spawn.py`, each against a
+temporary home. The new tests fail on
 main `5a53c37`. The macOS paths (Keychain, `mac_bot.py setup`) are exercised
 with fakes on Linux only.
 
