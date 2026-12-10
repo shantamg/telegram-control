@@ -3797,9 +3797,11 @@ and runs CMD there, in that host's own gate:
   its local gate. Local commands use the existing slot count and queue.
 - **Output and exit code:** The caller uses the destination status and streams
   from the `hc exec --json` response. A transport success can carry a refused
-  destination operation. A failed stage, launch or admission exits nonzero
-  with its diagnostic on stderr. An acknowledged runner that disappears
-  without starting the command also exits nonzero and reports it on stderr.
+  destination operation. A failed stage, launch, admission or sandbox setup
+  exits nonzero with its diagnostic on stderr. The sandbox signals the
+  supervisor just before it runs the command, so the caller can send setup
+  diagnostics to stderr even when it reads them with command output. A runner
+  that disappears before reaching that point exits nonzero.
   The caller polls (`remote-v2 poll <offset>`, 0.2–1 s) because `hc exec`
   buffers output and stops at 600 s. The supervisor limits the combined
   command log to 8 MiB including its final limit message. If output exceeds

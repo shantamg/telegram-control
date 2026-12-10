@@ -1324,6 +1324,9 @@ if ! cd "$1/tree/$2"; then
     echo "gate: the caller's directory ($2) is not in the shipped tree" >&2
     exit 1
 fi
+if [ -n "${4-}" ]; then
+    printf '%s' "$4"
+fi
 # pipefail: `failing-tests | tail` must exit nonzero, not with tail's 0.
 if command -v bash >/dev/null 2>&1; then
     exec bash -o pipefail -c "$3"
@@ -1582,9 +1585,13 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
                 time.sleep(1)
                 continue
             data = base64.b64decode(state["data"])
-            stream = sys.stderr if state.get("started") is False else sys.stdout
-            stream.buffer.write(data)
-            stream.flush()
+            prelude = state.get("prelude", 0)
+            if prelude:
+                sys.stderr.buffer.write(data[:prelude])
+                sys.stderr.flush()
+            if data[prelude:]:
+                sys.stdout.buffer.write(data[prelude:])
+                sys.stdout.flush()
             offset = state["next"]
             code = state["code"]
             if code is None and stopped_at is not None and time.time() - stopped_at > 30:
@@ -1595,8 +1602,9 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
             elif data:
                 pause = 0.2
         if state.get("started") is False and not stop:
+            code = code or 1
             print(f"gate: the command did not start on {machine} (exit {code}).", file=sys.stderr)
-            return code or 1
+            return code
         return 128 + stop[0] if stop else code
     finally:
         remote_side(machine, run_id, "clean")
@@ -1693,29 +1701,54 @@ def caller_gone(base: Path) -> bool:
 class RemoteLog:
     """Drain job output through the supervisor, with one byte budget for both pipes and diagnostics."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, started: Path):
         self.stream = stream
+        self.started = started
         self.pipes = selectors.DefaultSelector()
         self.notice = f"\ngate: remote output exceeded the {REMOTE_LOG_BYTES}-byte log limit.\n".encode()
         self.remaining = REMOTE_LOG_BYTES - len(self.notice)
         self.exceeded = False
+        self.startup = None
+        self.startup_tail = b""
 
-    def start(self, argv, **kwargs):
+    def start(self, argv, *, marker: str = "", **kwargs):
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, **kwargs)
         self.pipes.register(proc.stdout, selectors.EVENT_READ)
+        if marker:
+            self.startup = (proc.stdout, marker.encode())
         return proc
 
     def pump(self, timeout=0):
         events = self.pipes.select(timeout)
         for key, _ in events:
             chunk = os.read(key.fd, 64 << 10)
-            if chunk:
+            if self.startup is not None and self.startup[0] is key.fileobj:
+                self.pump_startup(chunk)
+            elif chunk:
                 self.write(chunk)
-            else:
+            if not chunk:
                 self.pipes.unregister(key.fileobj)
                 key.fileobj.close()
         return bool(events)
+
+    def pump_startup(self, chunk: bytes) -> None:
+        _, marker = self.startup
+        data = self.startup_tail + chunk
+        prelude, found, output = data.partition(marker)
+        if found:
+            self.write(prelude)
+            self.started.write_text(str(self.stream.tell()))
+            self.startup = None
+            self.write(output)
+        elif chunk:
+            # A pipe read can split the sandbox's startup marker across two chunks.
+            split = max(0, len(data) - len(marker) + 1)
+            self.write(data[:split])
+            self.startup_tail = data[split:]
+        else:
+            self.startup = None
+            self.write(data)
 
     def write(self, data):
         if self.exceeded:
@@ -1782,7 +1815,7 @@ def remote_exec(base: Path) -> int:
     cfg = settings()
     try:
         with (base / "log").open("ab") as stream:
-            log = RemoteLog(stream)
+            log = RemoteLog(stream, base / "started")
             gate = HOME / ".local/bin/gate"
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
@@ -1804,7 +1837,8 @@ def remote_exec(base: Path) -> int:
                 log.write(b"gate: stopped before starting the remote command.\n")
                 code = 1
                 return code
-            child = log.start(installed_remote_command("job", base.name))
+            marker = f"\ngate-ready-{os.urandom(16).hex()}\n"
+            child = log.start(installed_remote_command("job", base.name, marker), marker=marker)
             code = supervise(child, base, log, stopped,
                              lost=lambda: f"{HOST}'s gate let go of the slot" if holder.poll() is not None else "")
             if code == 124:
@@ -1841,7 +1875,7 @@ def publish_remote_exit(base: Path, code: int) -> None:
     shutil.rmtree(base, ignore_errors=True)
 
 
-def remote_job(base: Path) -> int:
+def remote_job(base: Path, marker: str) -> int:
     """Run the data-only remote request inside the installed sandbox."""
     require_remote_unit(base.name)
     spec = json.loads((base / "spec.json").read_text())
@@ -1856,8 +1890,8 @@ def remote_job(base: Path) -> int:
     sandbox = sandbox_argv(work, (address_space, int(cfg["remote_tasks_max"])))
     if sandbox is None:
         raise ValueError("no bwrap on this host")
-    argv = [*sandbox, "/bin/sh", "-c", SNAPSHOT, "sh", str(REMOTE_JOB_ROOT), spec["cwd"], spec["command"]]
-    return remote_limit(spec["limit_s"], argv, base / "started")
+    argv = [*sandbox, "/bin/sh", "-c", SNAPSHOT, "sh", str(REMOTE_JOB_ROOT), spec["cwd"], spec["command"], marker]
+    return remote_limit(spec["limit_s"], argv)
 
 
 def remote_cgroup(run_id: str) -> Path:
@@ -1908,14 +1942,9 @@ def memory_bytes(size: str | int) -> int:
     return int(float(match.group(1)) * 1024 ** " KMGT".index(match.group(2).upper() or " "))
 
 
-def remote_limit(seconds: float, argv: list[str], started: Path) -> int:
+def remote_limit(seconds: float, argv: list[str]) -> int:
     """`timeout -k 10 SECONDS ARGV`, which macOS lacks: exit 124 when the time limit ends the command."""
-    started.touch()
-    try:
-        child = subprocess.Popen(argv)
-    except OSError:
-        started.unlink(missing_ok=True)
-        raise
+    child = subprocess.Popen(argv)
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: child.send_signal(number))
     try:
@@ -1991,8 +2020,13 @@ def remote_poll(base: Path, offset: int) -> int:
         data = log.read(1 << 20)
     if data and code is not None and len(data) == 1 << 20:
         code = None  # more output to fetch first
+    try:
+        command_start = int((base / "started").read_text())
+    except (OSError, ValueError):
+        command_start = None
+    prelude = len(data) if command_start is None else min(len(data), max(0, command_start - offset))
     print(json.dumps({"data": base64.b64encode(data).decode(), "next": offset + len(data),
-                      "code": code, "started": (base / "started").exists()}))
+                      "code": code, "started": command_start is not None, "prelude": prelude}))
     return 0
 
 
@@ -2021,7 +2055,8 @@ def remote_probe() -> int:
     slots = int(cfg["heavy_slots"])
     free = 0 if reasons or waiting else max(0, slots - active - 1)
     if not free:
-        reasons.append(f"{active} of {slots} heavy slots held, {waiting} local waiters")
+        waiters = "waiter" if waiting == 1 else "waiters"
+        reasons.append(f"{active} of {slots} heavy slots held, {waiting} local {waiters}")
     if slots - active < 2:
         reasons.append("the last free slot is reserved for local work")
     problem = remote_support_problem()
@@ -2136,7 +2171,7 @@ def remote_side_main(args: argparse.Namespace) -> int:
                 "start": lambda: remote_start(base, read_remote_spec()),
                 "exec": lambda: remote_exec(base),
                 "hold": lambda: remote_hold(base),
-                "job": lambda: remote_job(base),
+                "job": lambda: remote_job(base, args.extra[0] if args.extra else ""),
                 "poll": lambda: remote_poll(base, int(args.extra[0])),
                 "stop": lambda: remote_stop(base)}[args.op]()
     except (OSError, ValueError, IndexError) as exc:
