@@ -1488,11 +1488,9 @@ def album_follow_up(store: DurableStore, binding: SurfaceBinding, job_id: int, a
     Telegram sends an album as one message per image. The image that carries
     the reply ticket is the first one actually delivered, not the first one
     seen: an image that was refused as busy, or one that arrives after the
-    album's reply was sent, opens a turn of its own.
+    album's reply was sent, opens a turn of its own. Call it once per image,
+    before its delivery.
     """
-    own = read_state(store, f"herdr-turn:{job_id}")
-    if own is not None:  # a retry keeps the role it was delivered with
-        return bool(own.get("album_follow_up"))
     key = f"herdr-album:{binding.binding_id}:{album}"
     owner = read_state(store, key)
     turn = read_state(store, f"herdr-turn:{owner['job_id']}") if owner else None

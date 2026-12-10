@@ -6152,7 +6152,12 @@ def handle_herdr_topic(message: dict) -> bool:
         herdr_telegram.queue_text_receipt(store, binding, job_id, message_id)
         album_follow_up = False
         try:
-            if image is not None:
+            delivered = herdr_telegram.read_state(store, f"herdr-turn:{job_id}")
+            if image is not None and delivered is not None:
+                # A replayed job: forward_input answers from the recorded turn,
+                # so the image is not fetched or staged a second time.
+                album_follow_up = bool(delivered.get("album_follow_up"))
+            elif image is not None:
                 path = herdr_telegram.session_image_path(binding, persist_inbound_attachment(image))
                 text = attachment_prompt(Path(path), str(message.get("caption") or ""), "image")
                 album = message.get("media_group_id")

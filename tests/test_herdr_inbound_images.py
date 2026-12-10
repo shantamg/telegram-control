@@ -144,6 +144,12 @@ class HerdrInboundImageTests(unittest.TestCase):
         self.assertIn("/peer/home/herdr-inbound/abc.jpg", deliver["prompt"])
         self.assertIn("From the peer topic", deliver["prompt"])
 
+        def peer_down(alias, request, **_):
+            raise StoreError("The Herdr relay did not respond.")
+
+        self.send(self.photo(64, caption="From the peer topic"), job_id=52, binding=binding, relay=peer_down)
+        self.assertIsNone(handoff.read_state(self.store, "herdr-voice-pending:52:4"))
+
     def test_peer_stages_an_image_privately_and_refuses_anything_else(self):
         def serve(request):
             with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "telegram-control"}), patch.object(
