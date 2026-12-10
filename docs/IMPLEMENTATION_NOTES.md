@@ -4208,11 +4208,13 @@ that does not. On import it:
 - puts stand-ins for `systemctl`, `systemd-run`, `loginctl` and `launchctl` at
   the front of PATH. A stand-in records the call, prints it on stderr and
   exits 1;
-- refuses, at `subprocess.Popen`, to start a real one however it is named: by
-  absolute path, through a PATH that skips the stand-ins, or at a system path
-  where the binary does not exist (`/bin/launchctl` on Linux, so a Linux run
-  catches what a macOS run would reach). It records the call and raises
-  `PermissionError`;
+- refuses, at `subprocess.Popen`, to start a real one however it is named. It
+  resolves the program the way POSIX `Popen` does (`args` as a list, string or
+  path; `executable=`; a relative path against `cwd`; a bare name through
+  `os.get_exec_path(env)`, so `env={}` searches the default path) and refuses
+  a real binary, or a manager CLI at a system path where the binary does not
+  exist (`/bin/launchctl` on Linux, so a Linux run catches what a macOS run
+  would reach). It records the call and raises `PermissionError`;
 - points `XDG_RUNTIME_DIR` at an empty directory and `DBUS_SYSTEM_BUS_ADDRESS`
   at a socket that does not exist, and drops `DBUS_SESSION_BUS_ADDRESS`, so a
   real manager CLI that a child process starts by itself reports "Failed to
@@ -4235,10 +4237,12 @@ detached, and the run completes. The cgroup check itself keeps its fixture
 tests. The test config flag is now `test_systemd_run`, and the unit check is
 always stubbed, since no test has a real unit.
 
-Known limit: a child process that starts a real manager CLI by itself (not
-through the test's own `Popen`) is not named by the guard. It reaches no
-manager, and the journal count before and after a suite run is the check that
-catches it end to end.
+Known limits: the guard names only what goes through `subprocess.Popen` in
+the test process. A child process that starts a real manager CLI by itself, a
+shell string doing its own lookup, `os.exec*`, `os.posix_spawn` or a call
+through `ctypes` is not named. Children inherit the scratch runtime directory
+and system bus and reach no manager. The end-to-end check is the journal's
+`Reloading requested` count, unchanged over a full suite run.
 
 Verified on hq-bot (2026-12-10): the guard named the eight install tests and
 fourteen gate tests before the fixes. After them, one full
@@ -4253,3 +4257,13 @@ suite (851 tests in `tests/` and the vendor suite, two parallel workers on
 hq-bot's gate, 2026-12-10 21:26Z–21:44Z) again left `Reloading requested` at
 785 before and after. mmc-bot's gate refused the run twice (its last heavy
 slot is reserved for local work), so hq-bot ran it under the desk rule.
+
+The second review found four `Popen` routes the first lookup missed: a
+string or `Path` as the whole command, a program path relative to `cwd`, and
+a bare name with `env={}`. All four were the same class: the guard
+re-implemented the executable lookup and differed from `Popen`'s. It now
+resolves the program as `Popen` does. `test_live_manager_guard` runs nine
+routes with `Popen`'s own initializer mocked to fail, so a missed route fails
+the test without starting anything. The full suite on this code (851 tests, two
+workers on hq-bot's gate, 2026-12-10 21:56Z–22:13Z) left `Reloading requested`
+at 785 before and after.

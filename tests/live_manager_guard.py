@@ -24,6 +24,8 @@ A test that needs a manager CLI puts its own fake ahead of these on PATH, or
 injects a runner.
 """
 
+from __future__ import annotations
+
 import atexit
 import os
 import shutil
@@ -83,15 +85,37 @@ def calls() -> list[str]:
 _popen_init = subprocess.Popen.__init__
 
 
-def _refuse_real_managers(self, args, *rest, **options):
-    if not options.get("shell") and isinstance(args, (list, tuple)) and args:
-        program = os.fspath(options.get("executable") or args[0])
-        path = (options.get("env") or os.environ).get("PATH", os.defpath)
-        found = program if os.sep in program else shutil.which(program, path=path)
-        if found and (found in REAL or os.path.realpath(found) in REAL):
-            record(" ".join(map(str, args)))
-            raise PermissionError(f"live-manager guard: refused to run the real {program}; use a fake or a runner")
-    _popen_init(self, args, *rest, **options)
+def _program(args, executable, options) -> str | None:
+    """The file Popen would execute for these arguments, resolved the way POSIX Popen resolves it."""
+    if options.get("shell"):
+        return None  # the shell is the program; what it starts is a child's own call
+    if isinstance(args, (str, bytes, os.PathLike)):
+        first = args
+    elif isinstance(args, (list, tuple)) and args:
+        first = args[0]
+    else:
+        return None
+    program = os.fsdecode(executable if executable is not None else first)
+    if "/" in program:
+        cwd = options.get("cwd")
+        return os.path.join(os.fsdecode(cwd), program) if cwd is not None else program
+    directories = os.get_exec_path(options.get("env"))
+    for directory in directories:
+        candidate = os.path.join(directory, program)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    if program in MANAGER_COMMANDS:  # absent here, but another host would find it in a system directory
+        return next((os.path.join(d, program) for d in directories if d in SYSTEM_DIRS), None)
+    return None
+
+
+def _refuse_real_managers(self, args, bufsize=-1, executable=None, *rest, **options):
+    found = _program(args, executable, options)
+    if found and (os.path.abspath(found) in REAL or os.path.realpath(found) in REAL):
+        call = args if isinstance(args, (str, bytes, os.PathLike)) else " ".join(map(str, args))
+        record(os.fsdecode(call))
+        raise PermissionError(f"live-manager guard: refused to run the real {found}; use a fake or a runner")
+    _popen_init(self, args, bufsize, executable, *rest, **options)
 
 
 subprocess.Popen.__init__ = _refuse_real_managers

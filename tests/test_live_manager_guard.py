@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import unittest
+from unittest import mock
 
 GUARD_IMPORT = "from tests import live_manager_guard"
 
@@ -42,23 +43,35 @@ class LiveManagerGuardTest(unittest.TestCase):
         self.assertEqual(name, "test_reload")
         self.assertIn("reached the live service manager: systemctl --user daemon-reload", trace)
 
-    def test_the_real_binary_is_refused_by_absolute_path_and_on_a_path_without_the_stand_ins(self):
+    def test_the_real_binary_is_refused_however_popen_would_find_it(self):
         real = self.real_systemctl()
+        directory, name = os.path.split(real)
+        routes = {
+            "absolute": lambda: subprocess.run([real, "--user", "daemon-reload"]),
+            "string": lambda: subprocess.run(real),
+            "path_object": lambda: subprocess.run(Path(real)),
+            "executable": lambda: subprocess.run(["anything", "--user", "daemon-reload"], executable=real),
+            "relative_to_cwd": lambda: subprocess.run([f"./{name}", "--user", "daemon-reload"], cwd=directory),
+            "path_without_stand_ins": lambda: subprocess.run([name, "--user", "daemon-reload"],
+                                                             env={**os.environ, "PATH": directory}),
+            "empty_env": lambda: subprocess.run([name, "--user", "daemon-reload"], env={}),
+            "launchctl_where_absent": lambda: subprocess.run(["launchctl", "print", "gui/0"], env={}),
+            "launchctl_system_path": lambda: subprocess.run(["/bin/launchctl", "print", "gui/0"]),
+        }
 
-        class Reaches(unittest.TestCase):
-            def test_absolute(self):
+        def refused(route):
+            def test(self):
                 with self.assertRaises(PermissionError):
-                    subprocess.run([real, "--user", "daemon-reload"])
+                    route()
+            return test
 
-            def test_bare_path(self):
-                with self.assertRaises(PermissionError):
-                    subprocess.run(["systemctl", "--user", "daemon-reload"],
-                                   env={**os.environ, "PATH": "/usr/bin:/bin"})
-
-        failures = self.failures(Reaches)
-        self.assertEqual(sorted(name for name, _ in failures), ["test_absolute", "test_bare_path"])
-        for _, trace in failures:
-            self.assertIn("systemctl --user daemon-reload", trace)
+        Reaches = type("Reaches", (unittest.TestCase,), {f"test_{key}": refused(route) for key, route in routes.items()})
+        # A route the guard missed reaches Popen's own initializer: fail there, before anything runs.
+        with mock.patch.object(guard, "_popen_init", side_effect=AssertionError("reached Popen")):
+            failures = dict(self.failures(Reaches))
+        self.assertEqual(sorted(failures), sorted(f"test_{key}" for key in routes))
+        for trace in failures.values():
+            self.assertIn("reached the live service manager", trace)
 
     def test_a_real_manager_cli_in_a_child_finds_no_manager(self):
         self.assertEqual(os.environ["XDG_RUNTIME_DIR"], str(guard.RUNTIME))
