@@ -4046,3 +4046,43 @@ spawn` and `desk renew` keep their own check only as an earlier error. Tests
 cover each path refusing Personal under cutover and leaving other desks and
 `cutover: false` unchanged, the worktree-to-desk mapping, an unreadable
 policy, and the template requirement.
+
+## A native Claude install no longer blocks self-update, and a failed update is recorded (December 2026)
+
+A host whose `~/.local/bin/claude` was the link of Claude's native installer
+(to `~/.local/share/claude/versions/<version>`) stopped taking releases on
+December 8, 2026: the launcher check added with the account cutover refused
+that link, `install` exited before writing anything, and the only trace was a
+line on the stderr of whichever terminal ran a launcher.
+
+`herdr-host.py install` now classifies the path with `claude_launcher(home)`:
+`missing`, `managed`, `legacy` (the old link to
+`~/.local/share/herdr-tools/bin/claude`, which install replaces with the
+managed launcher), `native`, or `custom`.
+
+- `native` without account routing: the link is left alone and no managed
+  Claude launcher is written. Claude's installer makes that link again at each
+  Claude update, so a file written there would not last. Everything else in
+  the release installs. The report carries `"claude_launcher": "native"`.
+- `native` on a host that routes accounts (`~/.config/desk/accounts.json`
+  exists, or `~/.config/ai-accounts/accounts` holds a profile): refused, with
+  the reason and the path that configures routing. There a bare `claude` in a
+  Herdr terminal must go through the managed launcher to pass
+  `herdr_accounts.launch_profile`.
+- `custom` (any other link or file): refused as before.
+
+`herdr-run.py` records a failed self-update in
+`~/.local/share/telegram-control/.update-failed`, a JSON object with
+`revision` (null when origin could not be read), `error`, `first_failed` and
+`last_failed`. The updater captures the installer's stderr, so `error` holds
+the installer's reason. A failure is retried every five minutes as before; its
+reason is printed once, when `revision` or `error` changes, and later
+identical failures only move `last_failed`. The next successful check removes
+the file. `herdr-host.py check` reports the record as `update_failed` and
+exits 5. An update the installed release cannot record (the running
+`herdr-run.py` is the old release's) still installs normally.
+
+Verified by `tests/test_herdr_host.py`: a native link with and without
+account routing, the legacy link, a managed file, other custom launchers, and
+an update that fails, is reported once, fails again silently, then succeeds
+and clears the record.

@@ -321,8 +321,9 @@ their checkout’s Git origin for the latest commit on `main`. Direct receiver
 and relay invocations also check. If an update is available, the host downloads
 a separate checkout with its pinned submodules, installs its skills and tools,
 and runs the requested command from the new release. Simultaneous checks share
-a host lock. A failed check prints a warning and continues with the active
-installation. The Linux receiver requests a drained supervisor reload.
+a host lock. A failed check prints a warning once and continues with the active
+installation. It is recorded in `~/.local/share/telegram-control/.update-failed`
+until a check succeeds. The Linux receiver requests a drained supervisor reload.
 
 Install the fleet package once on each new host. Older installations need one
 manual upgrade to a release with the updater. To inspect the active revision:
@@ -342,6 +343,8 @@ the system default. Agents started through the installed launchers still put
 `~/.local/bin` first, but a plain shell in a terminal does not find `hc`,
 `gate` or `desk`. To fix it at the source, start the Herdr Core server again
 from a login shell when no terminals need it.
+Exit code 5 means the last self-update failed; the `update_failed` object
+holds the revision it wanted and the installer's reason.
 
 The installer also moves a receiver’s packaged `on_message.py` configuration
 to the stable `app/on_message.py` path. The host check verifies this incoming

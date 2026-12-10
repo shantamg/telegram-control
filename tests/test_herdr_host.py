@@ -294,6 +294,195 @@ class HerdrHostInstallTest(unittest.TestCase):
             git(release / "vendor/ai-accounts", "fsck", "--no-progress")
 
 
+class HerdrHostClaudeLauncherTest(unittest.TestCase):
+    MARKER = "# Herdr managed Claude launcher"
+
+    def host(self, directory: str) -> Path:
+        home = Path(directory).resolve()
+        binary = home / ".local/bin"
+        binary.mkdir(parents=True)
+        (binary / "hc").write_text("#!/bin/sh\nexit 0\n")
+        (binary / "hc").chmod(0o755)
+        cli = home / ".local/share/herdr-tools/bin/codex"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("#!/bin/sh\necho --no-daemon\n")
+        cli.chmod(0o755)
+        return home
+
+    def native_link(self, home: Path) -> Path:
+        version = home / ".local/share/claude/versions/2.1.340"
+        version.parent.mkdir(parents=True)
+        version.write_text("#!/bin/sh\necho native\n")
+        version.chmod(0o755)
+        (home / ".local/bin/claude").symlink_to(version)
+        return version
+
+    def install(self, home: Path) -> dict:
+        with patch.dict("os.environ", {"XDG_CONFIG_HOME": "", "XDG_DATA_HOME": ""}):
+            herdr_host.base_paths(home)[2].mkdir(parents=True, exist_ok=True)
+            return herdr_host.install(home)
+
+    def installed_release(self, home: Path) -> Path:
+        return (home / ".local/share/telegram-control/app").resolve()
+
+    def test_native_link_without_account_routing_is_left_alone_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = self.host(directory)
+            version = self.native_link(home)
+            report = self.install(home)
+            wrapper = home / ".local/bin/claude"
+            self.assertTrue(wrapper.is_symlink())
+            self.assertEqual(wrapper.readlink(), version)
+            self.assertEqual(report["claude_launcher"], "native")
+            self.assertTrue(report["tools"]["claude"])
+            self.assertEqual(self.installed_release(home), herdr_host.ROOT)
+            # The rest of the release is installed.
+            self.assertTrue((home / ".local/bin/herdr-account").is_file())
+
+    def test_native_link_with_account_routing_is_refused_with_the_reason(self):
+        for routing in ("desk/accounts.json", "ai-accounts/accounts/work"):
+            with self.subTest(routing=routing), tempfile.TemporaryDirectory() as directory:
+                home = self.host(directory)
+                self.native_link(home)
+                configured = home / ".config" / routing
+                if routing.endswith(".json"):
+                    configured.parent.mkdir(parents=True)
+                    configured.write_text("{}")
+                else:
+                    configured.mkdir(parents=True)
+                with self.assertRaises(ValueError) as refused:
+                    self.install(home)
+                self.assertIn("native installer", str(refused.exception))
+                self.assertIn(str(home / ".config" / routing.rsplit("/", 1)[0]), str(refused.exception))
+                self.assertTrue((home / ".local/bin/claude").is_symlink())
+                self.assertFalse((home / ".local/share/telegram-control/app").exists())
+
+    def test_legacy_link_becomes_the_managed_launcher_and_keeps_its_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = self.host(directory)
+            cli = home / ".local/share/herdr-tools/bin/claude"
+            cli.write_text("#!/bin/sh\necho cli\n")
+            (home / ".local/bin/claude").symlink_to(cli)
+            report = self.install(home)
+            wrapper = home / ".local/bin/claude"
+            self.assertFalse(wrapper.is_symlink())
+            self.assertIn(self.MARKER, wrapper.read_text())
+            self.assertEqual(cli.read_text(), "#!/bin/sh\necho cli\n")
+            self.assertEqual(report["claude_launcher"], "managed")
+
+    def test_managed_file_and_missing_launcher_install_the_managed_launcher(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = self.host(directory)
+            self.assertEqual(self.install(home)["claude_launcher"], "managed")
+            wrapper = home / ".local/bin/claude"
+            wrapper.write_text("#!/bin/sh\n" + self.MARKER + "\nexec old\n")
+            self.assertEqual(self.install(home)["claude_launcher"], "managed")
+            self.assertIn("herdr-run.py claude", wrapper.read_text())
+
+    def test_other_custom_launchers_are_refused(self):
+        for kind in ("file", "link"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                home = self.host(directory)
+                wrapper = home / ".local/bin/claude"
+                if kind == "file":
+                    wrapper.write_text("#!/bin/sh\nexec something\n")
+                else:
+                    # A link beside the native versions folder is not the native installer's.
+                    target = home / ".local/share/claude/other/claude"
+                    target.parent.mkdir(parents=True)
+                    target.write_text("#!/bin/sh\n")
+                    wrapper.symlink_to(target)
+                before = wrapper.read_text()
+                with self.assertRaises(ValueError) as refused:
+                    self.install(home)
+                self.assertIn("Review the existing custom Claude launcher", str(refused.exception))
+                self.assertEqual(wrapper.read_text(), before)
+                self.assertEqual(wrapper.is_symlink(), kind == "link")
+
+    def test_failed_update_is_recorded_printed_once_and_cleared_by_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = self.host(str(root / "home"))
+            deploy = home / ".local/share/telegram-control"
+            deploy.mkdir(parents=True)
+            binary = home / ".local/bin"
+            (binary / "systemctl").write_text("#!/bin/sh\nexit 1\n")
+            (binary / "systemctl").chmod(0o755)
+            env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME="", XDG_DATA_HOME="")
+            env["PATH"] = str(binary) + os.pathsep + env["PATH"]
+            repo = root / "upstream"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True,
+                                               stderr=subprocess.PIPE).strip()
+
+            git("init", "-b", "main")
+            git("config", "user.email", "host@example.test")
+            git("config", "user.name", "Host test")
+            for folder in ("deploy", "skills"):
+                shutil.copytree(herdr_host.ROOT / folder, repo / folder)
+            (repo / "vendor/ai-accounts").mkdir(parents=True)
+            (repo / "vendor/ai-accounts/README").touch()
+            (repo / "telegram_control.py").touch()
+            (repo / "herdr_telegram.py").write_text("print('ran')\n")
+            git("add", ".")
+            git("commit", "-m", "First release")
+            first = deploy / "app-first"
+            git("clone", str(repo), str(first))
+            host_script = "deploy/herdr-host.py"
+            subprocess.run([sys.executable, str(first / host_script), "install"],
+                           check=True, env=env, stdout=subprocess.PIPE)
+            git("commit", "--allow-empty", "-m", "Second release")
+            revision = git("rev-parse", "HEAD")
+            # Claude's native installer takes the launcher path on a host that routes accounts.
+            (binary / "claude").unlink()
+            self.native_link(home)
+            policy = home / ".config/desk/accounts.json"
+            policy.parent.mkdir(parents=True)
+            policy.write_text("{}")
+            failed = deploy / ".update-failed"
+
+            def invoke():
+                (deploy / ".last-update-check").unlink(missing_ok=True)
+                return subprocess.run([str(binary / "herdr-telegram")], text=True,
+                                      capture_output=True, env=env, check=True)
+
+            def check():
+                return subprocess.run([sys.executable, str(first / host_script), "check"],
+                                      text=True, capture_output=True, env=env)
+
+            self.assertEqual(check().returncode, 0)
+            result = invoke()
+            self.assertEqual(result.stdout, "ran\n")
+            self.assertIn("Using the installed release", result.stderr)
+            self.assertIn("native installer", result.stderr)
+            record = json.loads(failed.read_text())
+            self.assertEqual(record["revision"], revision)
+            self.assertIn("native installer", record["error"])
+            self.assertEqual(self.installed_release(home), first)
+            reported = check()
+            self.assertEqual(reported.returncode, 5)
+            self.assertEqual(json.loads(reported.stdout)["update_failed"]["revision"], revision)
+            self.assertIn("The last self-update failed", reported.stderr)
+            # The retry fails the same way: recorded, not printed again.
+            record["first_failed"] = "2026-01-01T00:00:00Z"
+            failed.write_text(json.dumps(record))
+            self.assertEqual(invoke().stderr, "")
+            again = json.loads(failed.read_text())
+            self.assertEqual(again["first_failed"], "2026-01-01T00:00:00Z")
+            self.assertNotEqual(again["last_failed"], again["first_failed"])
+            policy.unlink()
+            result = invoke()
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(self.installed_release(home), deploy / ("app-" + revision))
+            self.assertFalse(failed.exists())
+            self.assertTrue((binary / "claude").is_symlink())
+            succeeded = check()
+            self.assertEqual(succeeded.returncode, 0, succeeded.stderr)
+            self.assertNotIn("update_failed", json.loads(succeeded.stdout))
+
+
 class HerdrHostSkillCheckTest(unittest.TestCase):
     def make_skill(self, home, relative, name, text):
         folder = home / relative / name
