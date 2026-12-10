@@ -1283,6 +1283,8 @@ if config.get("test_holder_exits_early") and sys.argv[1:3] == ["run", "--pool"]:
     sys.exit(0)
 gate.HEARTBEAT_S = float(config.get("test_heartbeat_s", 60))
 gate.REMOTE_LOG_BYTES = int(config.get("test_log_bytes", gate.REMOTE_LOG_BYTES))
+if config.get("test_prelude"):
+    gate.SNAPSHOT = "printf 'sandbox setup warning\\n' >&2\n" + gate.SNAPSHOT
 
 def sandbox(work, limits=None):
     gate.REMOTE_JOB_ROOT = work
@@ -1421,8 +1423,16 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("the command runs in pkg/deep/ (the caller's directory, not the root)", done.stderr)
         (sub / "here.txt").unlink()  # nothing tracked is left there, so the directory is not shipped
         missing = run("true")
-        self.assertEqual(missing.returncode, 1, missing.stderr)
-        self.assertIn("the caller's directory (pkg/deep) is not in the shipped tree", missing.stdout + missing.stderr)
+        self.assertEqual((missing.returncode, missing.stdout), (1, ""), missing.stderr)
+        self.assertIn("the caller's directory (pkg/deep) is not in the shipped tree", missing.stderr)
+        self.assertIn("the command did not start", missing.stderr)
+
+    def test_setup_diagnostics_and_command_output_keep_their_streams(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_prelude": True}))
+        done = self.gate("--remote", "bot-a", "--wait", "echo command-output")
+        self.assertEqual((done.returncode, done.stdout), (0, "command-output\n"), done.stderr)
+        self.assertIn("sandbox setup warning\n", done.stderr)
 
     def test_uses_the_installed_runner_and_sends_only_request_data(self):
         result = self.gate("--remote", "bot-a", "echo from-installed-runner")
