@@ -6157,12 +6157,9 @@ def handle_herdr_topic(message: dict) -> bool:
                 text = attachment_prompt(Path(path), str(message.get("caption") or ""), "image")
                 album = message.get("media_group_id")
                 if album:
-                    # Telegram sends an album as one message per image.
-                    album_key = f"herdr-album:{binding.binding_id}:{album}"
-                    herdr_telegram.reserve_state(store, album_key, {"job_id": job_id})
-                    album_follow_up = herdr_telegram.read_state(store, album_key)["job_id"] != job_id
+                    album_follow_up = herdr_telegram.album_follow_up(store, binding, job_id, str(album))
                     if not album_follow_up:
-                        text += "\n\nThis is the first image of an album; the others follow as separate messages."
+                        text += "\n\nThis image is part of an album; the others arrive as separate messages."
             status = herdr_telegram.forward_input(
                 store, binding, job_id, message_id, text, voice=False, album_follow_up=album_follow_up,
             )

@@ -1482,6 +1482,27 @@ def queue_text_receipt(store: DurableStore, binding: SurfaceBinding, job_id: int
     )
 
 
+def album_follow_up(store: DurableStore, binding: SurfaceBinding, job_id: int, album: str) -> bool:
+    """Whether this album image only adds to a turn the agent already has open.
+
+    Telegram sends an album as one message per image. The image that carries
+    the reply ticket is the first one actually delivered, not the first one
+    seen: an image that was refused as busy, or one that arrives after the
+    album's reply was sent, opens a turn of its own.
+    """
+    own = read_state(store, f"herdr-turn:{job_id}")
+    if own is not None:  # a retry keeps the role it was delivered with
+        return bool(own.get("album_follow_up"))
+    key = f"herdr-album:{binding.binding_id}:{album}"
+    owner = read_state(store, key)
+    turn = read_state(store, f"herdr-turn:{owner['job_id']}") if owner else None
+    if turn and turn.get("delivery_status") and not turn.get("reply_queued"):
+        return True
+    reserve_state(store, key, {"job_id": job_id})
+    write_state(store, key, {"job_id": job_id})
+    return False
+
+
 def forward_input(
     store: DurableStore,
     binding: SurfaceBinding,
@@ -1519,7 +1540,7 @@ def forward_input(
         "message_id": message_id,
         "created_at": time.time(),
         # No reply is owed for a follow-up, so it never counts as an open turn.
-        **({"reply_queued": True} if album_follow_up else {}),
+        **({"reply_queued": True, "album_follow_up": True} if album_follow_up else {}),
     }
     if not reserve_state(store, key, state):
         raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
@@ -1534,8 +1555,8 @@ def forward_input(
     )
     prompt = (
         f"{text}\n\n[Telegram Control handoff]\n"
-        "This image belongs to the Telegram album whose first image you were just sent. "
-        "Answer once for the whole album, with the reply command given with that first image."
+        "This image belongs to the Telegram album you were just sent another image of. "
+        "Answer once for the whole album, with the reply command given with that earlier image."
     ) if album_follow_up else (
         f"{text}\n\n[Telegram Control handoff]\n"
         "The user sent this from the Telegram topic linked to your Herdr session. "

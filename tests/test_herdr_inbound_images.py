@@ -38,7 +38,7 @@ class HerdrInboundImageTests(unittest.TestCase):
         (self.root / "config").mkdir()
         self.downloads = {"photo-large": JPEG, "png-file": PNG, "second": JPEG + b"2", "pdf": b"%PDF-1.7"}
 
-    def send(self, message, *, job_id, binding=None, relay=None):
+    def send(self, message, *, job_id, binding=None, relay=None, status="idle", exit_code=0):
         """Run one Telegram update through the handler; return (prompts, notices)."""
         binding = binding or self.binding
         environment = {
@@ -63,7 +63,8 @@ class HerdrInboundImageTests(unittest.TestCase):
         ), patch.object(
             on_message.bridge, "download_telegram_file", side_effect=download
         ), patch.object(handoff.helper_paths, "CONFIG_DIR", self.root / "config"), patch.object(
-            handoff, "inspect_terminal", return_value=self.terminal
+            handoff, "inspect_terminal",
+            return_value=handoff.Terminal("t1", self.terminal.target_id, self.root, status),
         ), patch.object(
             handoff, "peer_terminal", return_value=self.remote
         ), patch.object(handoff, "relay_configuration", return_value=relay_config), patch.object(
@@ -71,7 +72,7 @@ class HerdrInboundImageTests(unittest.TestCase):
         ), patch.object(handoff, "hc", return_value={"started": True}) as hc, patch(
             "sys.stdin", io.StringIO(json.dumps({"message": message}))
         ):
-            self.assertEqual(on_message.main(), 0)
+            self.assertEqual(on_message.main(), exit_code)
         return [call.args[-1] for call in hc.call_args_list], notices
 
     def photo(self, message_id, file_id="photo-large", **extra):
@@ -177,6 +178,26 @@ class HerdrInboundImageTests(unittest.TestCase):
         ticket = re.search(r"reply (53:[a-f0-9]{32})", first[0])[1]
         handoff.queue_reply(self.store, ticket, "They match.", self.terminal)
         handoff.require_standalone_key(self.store, self.binding, "status")
+
+    def test_album_image_refused_as_busy_does_not_keep_the_reply_ticket(self):
+        busy = handoff.bridge.HERDR_BUSY_HANDLER_EXIT
+        album = {"media_group_id": "g2"}
+        refused, _ = self.send(self.photo(72, caption="Two shots", **album), job_id=55, status="blocked", exit_code=busy)
+        overtaking, _ = self.send(self.photo(73, file_id="second", **album), job_id=56)
+        retried, _ = self.send(self.photo(72, caption="Two shots", **album), job_id=55)
+
+        self.assertEqual(refused, [])
+        self.assertRegex(overtaking[0], r"reply 56:[a-f0-9]{32}")
+        self.assertNotRegex(retried[0], r"reply \d+:")
+        self.assertIn("Two shots", retried[0])
+
+    def test_album_image_arriving_after_the_reply_opens_its_own_turn(self):
+        first, _ = self.send(self.photo(74, media_group_id="g3"), job_id=57)
+        ticket = re.search(r"reply (57:[a-f0-9]{32})", first[0])[1]
+        handoff.queue_reply(self.store, ticket, "Looks fine.", self.terminal)
+        late, _ = self.send(self.photo(75, file_id="second", media_group_id="g3"), job_id=58)
+
+        self.assertRegex(late[0], r"reply 58:[a-f0-9]{32}")
 
 
 if __name__ == "__main__":
