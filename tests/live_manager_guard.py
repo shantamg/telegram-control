@@ -27,6 +27,7 @@ injects a runner.
 from __future__ import annotations
 
 import atexit
+import inspect
 import os
 import shutil
 import subprocess
@@ -83,25 +84,33 @@ def calls() -> list[str]:
 
 
 _popen_init = subprocess.Popen.__init__
+_popen_signature = inspect.signature(_popen_init)
 
 
-def _program(args, executable, options) -> str | None:
-    """The file Popen would execute for these arguments, resolved the way POSIX Popen resolves it."""
+def _program(call: inspect.BoundArguments) -> str | None:
+    """The file POSIX Popen would execute for these bound arguments."""
+    options = {**call.arguments, **call.arguments.get("kwargs", {})}
+    args, executable, cwd = options["args"], options.get("executable"), options.get("cwd")
     if options.get("shell"):
-        return None  # the shell is the program; what it starts is a child's own call
-    if isinstance(args, (str, bytes, os.PathLike)):
+        first = None  # the shell runs, and any lookup it does is a child's own call
+    elif isinstance(args, (str, bytes, os.PathLike)):
         first = args
     elif isinstance(args, (list, tuple)) and args:
         first = args[0]
     else:
         return None
+    if executable is None and first is None:
+        return None
     program = os.fsdecode(executable if executable is not None else first)
+
+    def in_child(path: str) -> str:  # the child resolves a relative path after it enters cwd
+        return os.path.join(os.fsdecode(cwd), path) if cwd is not None else path
+
     if "/" in program:
-        cwd = options.get("cwd")
-        return os.path.join(os.fsdecode(cwd), program) if cwd is not None else program
+        return in_child(program)
     directories = os.get_exec_path(options.get("env"))
     for directory in directories:
-        candidate = os.path.join(directory, program)
+        candidate = in_child(os.path.join(directory, program))
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
     if program in MANAGER_COMMANDS:  # absent here, but another host would find it in a system directory
@@ -109,13 +118,15 @@ def _program(args, executable, options) -> str | None:
     return None
 
 
-def _refuse_real_managers(self, args, bufsize=-1, executable=None, *rest, **options):
-    found = _program(args, executable, options)
+def _refuse_real_managers(self, *args, **options):
+    call = _popen_signature.bind(self, *args, **options)
+    found = _program(call)
     if found and (os.path.abspath(found) in REAL or os.path.realpath(found) in REAL):
-        call = args if isinstance(args, (str, bytes, os.PathLike)) else " ".join(map(str, args))
-        record(os.fsdecode(call))
+        command = call.arguments["args"]
+        record(os.fsdecode(command) if isinstance(command, (str, bytes, os.PathLike))
+               else " ".join(map(str, command)))
         raise PermissionError(f"live-manager guard: refused to run the real {found}; use a fake or a runner")
-    _popen_init(self, args, bufsize, executable, *rest, **options)
+    _popen_init(self, *args, **options)
 
 
 subprocess.Popen.__init__ = _refuse_real_managers

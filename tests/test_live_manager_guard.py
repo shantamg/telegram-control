@@ -57,6 +57,13 @@ class LiveManagerGuardTest(unittest.TestCase):
             "empty_env": lambda: subprocess.run([name, "--user", "daemon-reload"], env={}),
             "launchctl_where_absent": lambda: subprocess.run(["launchctl", "print", "gui/0"], env={}),
             "launchctl_system_path": lambda: subprocess.run(["/bin/launchctl", "print", "gui/0"]),
+            "relative_path_entry": lambda: subprocess.run([name, "--user", "daemon-reload"], cwd="/",
+                                                          env={"PATH": os.path.relpath(directory, "/")}),
+            "positional_options": lambda: subprocess.Popen(
+                [name, "--user", "daemon-reload"], -1, None, None, None, None, None, True, False, None,
+                {"PATH": directory}),
+            "shell_with_manager_executable": lambda: subprocess.run("--user daemon-reload", shell=True,
+                                                                    executable=real),
         }
 
         def refused(route):
