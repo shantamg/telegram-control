@@ -299,11 +299,8 @@ Issues, focused pull requests, and forks are welcome. Please read
 changing core behavior. User preferences should normally become explicit,
 layered configuration rather than new universal defaults.
 
-Run the dependency-free test suite with:
-
-```sh
-/usr/bin/python3 -m unittest discover -s tests -v
-```
+Run the tests for what you changed. CI runs the full suite. See
+[CONTRIBUTING.md](CONTRIBUTING.md#verification).
 
 ## Security
 
