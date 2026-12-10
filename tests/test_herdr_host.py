@@ -422,6 +422,19 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
                     self.install(home)
                 self.assertIn("Review the existing custom Claude launcher", str(refused.exception))
                 self.assertFalse((home / ".local/share/telegram-control/app").exists())
+        for folder in ("claude/versions", "claude"):
+            # The exact spelling, but a folder on the way is a link to somewhere else.
+            with self.subTest(linked_folder=folder), tempfile.TemporaryDirectory() as directory:
+                home = self.host(directory)
+                self.native_link(home)
+                real = home / ".local/share" / folder
+                real.rename(home / "elsewhere")
+                real.symlink_to(home / "elsewhere")
+                self.assertTrue(os.access(home / ".local/bin/claude", os.X_OK))
+                with self.assertRaises(ValueError) as refused:
+                    self.install(home)
+                self.assertIn("Review the existing custom Claude launcher", str(refused.exception))
+                self.assertFalse((home / ".local/share/telegram-control/app").exists())
         with tempfile.TemporaryDirectory() as directory:
             home = self.host(directory)
             self.native_link(home)

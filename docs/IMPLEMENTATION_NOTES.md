@@ -4061,9 +4061,11 @@ line on the stderr of whichever terminal ran a launcher.
 managed launcher), `native`, or `custom`.
 `legacy` and `native` are recognised by the link's target exactly as it is
 written, absolute or relative to `~/.local/bin`, and `native` also needs that
-target to be an executable regular file. A chain, a dangling link, a folder,
-a path through another link, or a target written any other way (a trailing
-slash, `missing/..`, `/./`) is `custom`.
+target to be an executable regular file whose real path lies directly inside
+the real `~/.local/share/claude/versions`: neither the file nor any folder on
+the way to it may be a link. A chain, a dangling link, a folder, a path
+through a linked folder, or a target written any other way (a trailing slash,
+`missing/..`, `/./`) is `custom`.
 
 - `native` without account routing: the link is left alone and no managed
   Claude launcher is written. Claude's installer makes that link again at each

@@ -160,8 +160,10 @@ def claude_launcher(home: Path) -> str:
             return "legacy"
         # Only the installer's own shape: one link, written straight to a version that runs.
         version = home / ".local/share/claude/versions" / os.path.basename(raw)
-        native = (written_as(version) and not version.is_symlink() and version.is_file()
-                  and os.access(wrapper, os.X_OK))
+        # No folder on the way may be a link either: the file that runs is the one named.
+        real = Path(os.path.realpath(home)) / ".local/share/claude/versions" / os.path.basename(raw)
+        native = (written_as(version) and Path(os.path.realpath(version)) == real
+                  and version.is_file() and os.access(wrapper, os.X_OK))
         return "native" if native else "custom"
     if not wrapper.exists():
         return "missing"
