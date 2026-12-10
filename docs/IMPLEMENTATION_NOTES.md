@@ -4208,24 +4208,37 @@ that does not. On import it:
 - puts stand-ins for `systemctl`, `systemd-run`, `loginctl` and `launchctl` at
   the front of PATH. A stand-in records the call, prints it on stderr and
   exits 1;
-- points `XDG_RUNTIME_DIR` at an empty directory and drops
-  `DBUS_SESSION_BUS_ADDRESS`, so a real `systemctl --user` reached through a
-  PATH that skips the stand-ins reports "Failed to connect to bus". A child
-  started with an environment built from scratch has no `XDG_RUNTIME_DIR`
-  and cannot connect either (systemd 255: "No medium found");
-- wraps `unittest.TestCase.run`, so a test during which a stand-in was called
-  fails with the calls it made, whatever its own assertions said.
+- refuses, at `subprocess.Popen`, to start a real one however it is named: by
+  absolute path, through a PATH that skips the stand-ins, or at a system path
+  where the binary does not exist (`/bin/launchctl` on Linux, so a Linux run
+  catches what a macOS run would reach). It records the call and raises
+  `PermissionError`;
+- points `XDG_RUNTIME_DIR` at an empty directory and `DBUS_SYSTEM_BUS_ADDRESS`
+  at a socket that does not exist, and drops `DBUS_SESSION_BUS_ADDRESS`, so a
+  real manager CLI that a child process starts by itself reports "Failed to
+  connect to bus". A child started with an environment built from scratch has
+  no `XDG_RUNTIME_DIR` and cannot connect either (systemd 255: "No medium
+  found");
+- wraps `unittest.TestCase.run`, so a test during which a stand-in ran or a
+  real CLI was refused fails with the calls it made, whatever its own
+  assertions said.
 
 A test that needs one of these commands puts its own fake ahead on PATH. The
-install tests now share `FakeSystemctl`, and `GateProcessTest` gives the gate a
-HOME of its own. The live remote-run test is removed: it needs a real manager
-to check the unit's cgroup limits, and a unit test must not touch one.
-`test_a_linux_host_whose_systemd_run_fails_refuses_the_run` still covers the
-refused path with a fake `systemd-run`.
+install tests now share `FakeSystemctl`; `GateProcessTest` gives the gate a
+HOME of its own; the corrupt-database `status` test mocks
+`bridge.launchctl`, which it used to reach as `/bin/launchctl print`. The live
+remote-run test is replaced by
+`test_a_linux_run_starts_in_its_own_limited_unit_of_gate_background_slice`: a
+fake `systemd-run` records the unit gate asks for (its name, slice, MemoryMax,
+MemorySwapMax, TasksMax, OOMPolicy and runner) and starts the runner
+detached, and the run completes. The cgroup check itself keeps its fixture
+tests. The test config flag is now `test_systemd_run`, and the unit check is
+always stubbed, since no test has a real unit.
 
-Not covered: a call by absolute path (`/bin/launchctl` in
-`telegram_bridge.py`) skips the PATH stand-ins. On Linux that path does not
-exist, and the tests that reach it on macOS mock `telegram_bridge.launchctl`.
+Known limit: a child process that starts a real manager CLI by itself (not
+through the test's own `Popen`) is not named by the guard. It reaches no
+manager, and the journal count before and after a suite run is the check that
+catches it end to end.
 
 Verified on hq-bot (2026-12-10): the guard named the eight install tests and
 fourteen gate tests before the fixes. After them, one full
@@ -4234,3 +4247,9 @@ journal's `Reloading requested` count at 785 before and after, and the user
 manager started no unit during the run besides the gate's own scope. The run's
 three voice failures and one `test_ai_accounts` error fail the same way on
 main `5f09733` on this host.
+
+After the first independent review found the `/bin/launchctl` call, the full
+suite (851 tests in `tests/` and the vendor suite, two parallel workers on
+hq-bot's gate, 2026-12-10 21:26Z–21:44Z) again left `Reloading requested` at
+785 before and after. mmc-bot's gate refused the run twice (its last heavy
+slot is reserved for local work), so hq-bot ran it under the desk rule.
