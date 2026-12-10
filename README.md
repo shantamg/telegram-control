@@ -171,7 +171,7 @@ the bot or delete the group in Telegram after cleanup finishes.
   `unlink` keeps it, and `prune` closes it only when the desk is gone.
   The receiver's `herdr-relay.json` chooses each topic's group by desk
   (`desk_groups`), then Herdr space (`spaces`); `herdr-telegram check-groups`
-  checks both maps against the bound groups (see
+  checks both maps against the bound groups and reports the bot’s group rights (see
   [linux-herdr](docs/getting-started/linux-herdr.md)).
   A Herdr host that cannot reach the receiver can still be a peer: it spools
   its requests and the receiver collects them (`"hub_mode": "pull"`, see

@@ -2311,7 +2311,7 @@ def main() -> int:
     retire_mode.add_argument("--delete", action="store_true", help="Delete every topic listed by the dry run.")
     commands.add_parser(
         "check-groups",
-        help="On the receiver: check the desk_groups and spaces maps against the bound groups; change nothing.")
+        help="On the receiver: check group maps and the bot's group rights; change nothing.")
     alert = commands.add_parser(
         "alert-owner",
         help="From an unattended job: message only the owner when a watched state changes.",
@@ -2481,9 +2481,33 @@ def check_groups(store: DurableStore) -> dict:
                 spaces[space] = resolve(f"spaces {space}", group)
             else:
                 problems.append(f"spaces value for {space!r} is not a group name; ignored.")
+    rights = []
+    if bound:
+        try:
+            token = bridge.read_token()
+            bot_id = int(bridge.api_call(token, "getMe")["id"])
+        except (bridge.BridgeError, KeyError, TypeError, ValueError):
+            bot_id = None
+            problems.append("Could not identify the receiver bot; group rights unavailable.")
+        for chat_id, name in bound:
+            row = {"group": name, "chat_id": chat_id, "bound": True,
+                   "status": None, "can_manage_topics": None, "can_change_info": None}
+            if bot_id is not None:
+                try:
+                    member = bridge.api_call(token, "getChatMember", chat_id=chat_id, user_id=bot_id)
+                    row["status"] = member.get("status") if member.get("status") in (
+                        "member", "administrator", "creator", "restricted", "left", "kicked",
+                    ) else None
+                    for field in ("can_manage_topics", "can_change_info"):
+                        if isinstance(member.get(field), bool):
+                            row[field] = member[field]
+                except bridge.BridgeError:
+                    problems.append(f"Could not read bot rights for {name!r} ({chat_id}).")
+            rights.append(row)
     return {
         "desk_groups": desks, "spaces": spaces,
-        "bound_groups": [name for _, name in bound], "problems": problems,
+        "bound_groups": [name for _, name in bound],
+        "bound_group_rights": rights, "problems": problems,
     }
 
 
