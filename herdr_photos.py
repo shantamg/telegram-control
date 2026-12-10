@@ -5,10 +5,13 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 
 
 MAX_BYTES = 10_000_000
 DIRECTORY = "herdr-photos"
+INBOUND_DIRECTORY = "herdr-inbound"
+INBOUND_DAYS = 7
 STAGED_NAME = re.compile(r"[a-f0-9]{64}\.(png|jpg)")
 
 
@@ -38,8 +41,11 @@ def read_photo(path: Path) -> bytes:
 
 
 def stage_photo(database: Path, digest: str, data: bytes) -> Path:
+    return stage_in(database.parent.resolve() / DIRECTORY, digest, data)
+
+
+def stage_in(directory: Path, digest: str, data: bytes) -> Path:
     _, extension = photo_type(data)
-    directory = database.parent.resolve() / DIRECTORY
     directory.mkdir(mode=0o700, exist_ok=True)
     details = directory.lstat()
     if (
@@ -59,6 +65,23 @@ def stage_photo(database: Path, digest: str, data: bytes) -> Path:
         finally:
             temporary.unlink(missing_ok=True)
     return destination
+
+
+def stage_inbound_photo(root: Path, digest: str, data: bytes) -> Path:
+    """Keep an image a Telegram user sent where the linked agent can read it.
+
+    The agent reads it whenever it gets to the prompt, so nothing removes it on
+    delivery; images older than INBOUND_DAYS go when the next one arrives.
+    """
+    staged = stage_in(root.resolve() / INBOUND_DIRECTORY, digest, data)
+    oldest = time.time() - INBOUND_DAYS * 24 * 3600
+    for other in staged.parent.iterdir():
+        try:
+            if STAGED_NAME.fullmatch(other.name) and other.lstat().st_mtime < oldest:
+                other.unlink()
+        except OSError:
+            continue
+    return staged
 
 
 def remove_staged_photo(database: Path, path: str) -> None:

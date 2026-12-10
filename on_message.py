@@ -19,6 +19,7 @@ import codex_sessions
 import detached_worker
 import discovery
 import helper_paths
+import herdr_photos
 import herdr_telegram
 import local_actions
 import provider_adapters
@@ -6027,6 +6028,16 @@ def send_direct_mode_home() -> None:
     )
 
 
+def herdr_inbound_image(message: dict) -> Optional[dict]:
+    """The photo, or the document Telegram calls an image, that a Herdr topic accepts."""
+    attachment = inbound_attachment(message)
+    if attachment is None:
+        return None
+    if attachment["kind"] != "image" and not str(attachment.get("mime_type", "")).startswith("image/"):
+        return None
+    return attachment
+
+
 def handle_herdr_topic(message: dict) -> bool:
     """Handle a linked topic before normal topic provisioning or agent routing."""
     database = Path(os.environ["TELEGRAM_CONTROL_DB"])
@@ -6129,14 +6140,34 @@ def handle_herdr_topic(message: dict) -> bool:
         return True
 
     text = str(message.get("text") or "").strip()
-    if not text:
-        send_message("Send text or a voice note to this Herdr topic.")
+    image = None if text else herdr_inbound_image(message)
+    if not text and image is None:
+        send_message("Send text, a voice note or an image to this Herdr topic.")
+        return True
+    if image is not None and int(image.get("file_size", 0)) > herdr_photos.MAX_BYTES:
+        send_message("Send an image of up to 10 MB to this Herdr topic.")
         return True
     with DurableStore(database) as store:
         message_id = int(message["message_id"])
         herdr_telegram.queue_text_receipt(store, binding, job_id, message_id)
+        album_follow_up = False
         try:
-            status = herdr_telegram.forward_input(store, binding, job_id, message_id, text, voice=False)
+            delivered = herdr_telegram.read_state(store, f"herdr-turn:{job_id}")
+            if image is not None and delivered is not None:
+                # A replayed job: forward_input answers from the recorded turn,
+                # so the image is not fetched or staged a second time.
+                album_follow_up = bool(delivered.get("album_follow_up"))
+            elif image is not None:
+                path = herdr_telegram.session_image_path(binding, persist_inbound_attachment(image))
+                text = attachment_prompt(Path(path), str(message.get("caption") or ""), "image")
+                album = message.get("media_group_id")
+                if album:
+                    album_follow_up = herdr_telegram.album_follow_up(store, binding, job_id, str(album))
+                    if not album_follow_up:
+                        text += "\n\nThis image is part of an album; the others arrive as separate messages."
+            status = herdr_telegram.forward_input(
+                store, binding, job_id, message_id, text, voice=False, album_follow_up=album_follow_up,
+            )
         except herdr_telegram.HerdrBusy:
             store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.WAITING, {
                 "text": "Queued. Herdr is blocked in its pane. I’ll retry delivery."
@@ -6146,7 +6177,12 @@ def handle_herdr_topic(message: dict) -> bool:
             store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.FAILED, {
                 "text": str(exc) if isinstance(exc, StoreError) else "Delivery to Herdr is unconfirmed. Check its pane."
             })
+        except (bridge.BridgeError, ValueError) as exc:
+            # The image could not be fetched or is not a PNG or JPEG.
+            store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.FAILED, {"text": f"❌ {exc}"})
         else:
+            if album_follow_up:
+                status = "Delivered to Herdr with the rest of the album."
             store.stage_herdr_receipt_edit(job_id, HerdrReceiptStage.WORKING, {"text": status})
     return True
 

@@ -398,7 +398,7 @@ WATCH_SECONDS = 900  # a watch session ends so the next one runs current code
 WATCH_HEARTBEAT = 20.0
 WATCH_LINE_LIMIT = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT + 4096
 WATCH_PROTOCOL = 1
-PEER_RELAY_ACTIONS = ("inspect", "deliver", "desk", "watch", "answer")
+PEER_RELAY_ACTIONS = ("inspect", "deliver", "desk", "watch", "answer", "stage-image")
 
 
 def spool_dir() -> Path:
@@ -1482,6 +1482,27 @@ def queue_text_receipt(store: DurableStore, binding: SurfaceBinding, job_id: int
     )
 
 
+def album_follow_up(store: DurableStore, binding: SurfaceBinding, job_id: int, album: str) -> bool:
+    """Whether this album image only adds to a turn the agent already has open.
+
+    Telegram sends an album as one message per image. The image that carries
+    the reply ticket is the first one actually delivered, not the first one
+    seen: an image that was refused as busy, or one that arrives after the
+    album's reply was sent, opens a turn of its own. Call it once per image,
+    before its delivery.
+    """
+    key = f"herdr-album:{binding.binding_id}:{album}"
+    owner = read_state(store, key)
+    turn = read_state(store, f"herdr-turn:{owner['job_id']}") if owner else None
+    # The answer can still be sent while this image is on its way, which is
+    # why a follow-up carries a ticket of its own as well.
+    if turn and turn.get("delivery_status") and not turn.get("reply_queued"):
+        return True
+    reserve_state(store, key, {"job_id": job_id})
+    write_state(store, key, {"job_id": job_id})
+    return False
+
+
 def forward_input(
     store: DurableStore,
     binding: SurfaceBinding,
@@ -1490,7 +1511,14 @@ def forward_input(
     text: str,
     *,
     voice: bool,
+    album_follow_up: bool = False,
 ) -> str:
+    """Send one Telegram message to the linked agent, once.
+
+    An album is several Telegram messages but one request: its first image
+    carries the reply ticket, and each `album_follow_up` adds its image and owes no reply. Its own ticket
+    is for the case where the answer went out before the image arrived.
+    """
     key = f"herdr-turn:{job_id}"
     previous = read_state(store, key)
     if previous is not None:
@@ -1512,6 +1540,7 @@ def forward_input(
         "voice": voice,
         "message_id": message_id,
         "created_at": time.time(),
+        **({"album_follow_up": True} if album_follow_up else {}),
     }
     if not reserve_state(store, key, state):
         raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
@@ -1525,6 +1554,11 @@ def forward_input(
         f"For a requested spoken answer, use {command}:voice instead."
     )
     prompt = (
+        f"{text}\n\n[Telegram Control handoff]\n"
+        "This image belongs to the Telegram album you were just sent another image of. "
+        "Answer once for the whole album, with the reply command given with that earlier image. "
+        f"Only if you have already used that command, run {command} with your reply on stdin instead."
+    ) if album_follow_up else (
         f"{text}\n\n[Telegram Control handoff]\n"
         "The user sent this from the Telegram topic linked to your Herdr session. "
         "When you finish this request (or need the user's answer), use your terminal tool to "
@@ -1659,6 +1693,7 @@ def require_standalone_key(store: DurableStore, binding: SurfaceBinding, key: st
             AND json_extract(turn.value, '$.binding_id') = ?
             AND json_extract(turn.value, '$.created_at') >= ?
             AND coalesce(json_extract(turn.value, '$.reply_queued'), 0) = 0
+            AND coalesce(json_extract(turn.value, '$.album_follow_up'), 0) = 0
             AND NOT EXISTS (
                 SELECT 1 FROM outbox_messages WHERE operation_id = turn.key || ':reply:text:0'
             )
@@ -1825,6 +1860,43 @@ def queue_voice(store: DurableStore, terminal: Terminal, key: str, text: str) ->
     return store.outbox_operation_state(operation) or "queued"
 
 
+def decode_photo(encoded: object) -> bytes:
+    """The PNG or JPEG bytes of a relayed image, or a refusal."""
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= PHOTO_BASE64_LIMIT:
+        raise StoreError("The image must be between 1 byte and 10 MB.")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise StoreError("The photo upload is invalid.") from None
+    if not 0 < len(data) <= herdr_photos.MAX_BYTES:
+        raise StoreError("The image must be between 1 byte and 10 MB.")
+    herdr_photos.photo_type(data)
+    return data
+
+
+def stage_inbound_image(data: bytes) -> str:
+    """Keep the image on this host; the path is what the agent here is told to read."""
+    return str(herdr_photos.stage_inbound_photo(
+        helper_paths.CONFIG_DIR, hashlib.sha256(data).hexdigest(), data,
+    ))
+
+
+def session_image_path(binding: SurfaceBinding, image: Path) -> str:
+    """Put a downloaded Telegram image on the host of the linked session; return its path there."""
+    data = herdr_photos.read_photo(image)
+    machine, separator, _ = binding.target_id.split(":", 1)[0].partition("/")
+    if not separator:
+        return stage_inbound_image(data)
+    peer = relay_configuration().get("peers", {}).get(machine)
+    if peer is None:
+        raise StoreError(STALE_LINK)
+    result = relay_call(peer["ssh"], {"action": "stage-image", "image": base64.b64encode(data).decode("ascii")})
+    path = result.get("path")
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise StoreError("The Herdr relay did not store the image.")
+    return path
+
+
 def photo_request(file: Path, caption: str, key: str | None) -> dict:
     return {
         "action": "photo",
@@ -1841,16 +1913,7 @@ def queue_photo(store: DurableStore, terminal: Terminal, request: dict) -> dict:
         raise StoreError("Use a photo caption of up to 1,024 characters.")
     if key is not None and (not isinstance(key, str) or not MESSAGE_KEY.fullmatch(key)):
         raise StoreError("Use a lowercase photo key of up to 64 letters, digits or hyphens.")
-    encoded = request.get("image")
-    if not isinstance(encoded, str) or not 0 < len(encoded) <= PHOTO_BASE64_LIMIT:
-        raise StoreError("The image must be between 1 byte and 10 MB.")
-    try:
-        data = base64.b64decode(encoded, validate=True)
-    except (ValueError, binascii.Error):
-        raise StoreError("The photo upload is invalid.") from None
-    if not 0 < len(data) <= herdr_photos.MAX_BYTES:
-        raise StoreError("The image must be between 1 byte and 10 MB.")
-    herdr_photos.photo_type(data)
+    data = decode_photo(request.get("image"))
     if key is None:
         key = hashlib.sha256(caption.encode() + b"\0" + data).hexdigest()
 
@@ -2051,13 +2114,17 @@ def serve_relay(peer: str | None) -> dict | None:
     mac_bot.refuse_relay()
     if os.environ.get("SSH_ORIGINAL_COMMAND") != "telegram-control":
         raise StoreError("The Herdr relay requires its dedicated SSH command.")
-    size_limit = RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT if peer is not None else RELAY_TEXT_LIMIT
-    request, size = read_relay_request(size_limit)
+    request, size = read_relay_request(RELAY_TEXT_LIMIT + PHOTO_BASE64_LIMIT)
     if peer is not None:
         return serve_peer_request(peer, request, size=size)
     action = request.get("action")
+    if action != "stage-image" and size > RELAY_TEXT_LIMIT:
+        raise StoreError("The Herdr relay request exceeds the size limit.")
     if action not in PEER_RELAY_ACTIONS:
         raise StoreError(f"This Herdr peer's relay supports only: {', '.join(PEER_RELAY_ACTIONS)}.")
+    if action == "stage-image":
+        # The receiver hands over an image its user sent to a session here.
+        return {"path": stage_inbound_image(decode_photo(request.get("image")))}
     if action == "watch":
         sys.stdout.flush()
         serve_watch(LineChannel(sys.stdin.fileno(), sys.stdout.fileno()))

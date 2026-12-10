@@ -2388,6 +2388,38 @@ directs the agent to its reply ticket. Independent posts initiated in Herdr
 can use an explicit `standalone-` key. Tests cover both input types, an
 attempted standalone post, and a repeated final confirmation.
 
+A Herdr-linked topic accepts images. Before December 10, 2026 its handler
+read only `text` and `voice`, so a photo, whose words are in `caption`, got
+"Send text or a voice note to this Herdr topic." The handler now takes a
+photo, or a document whose Telegram MIME type is `image/*`, of up to 10 MB.
+The receiver downloads it once to the job's attachment folder, checks that
+the bytes are PNG or JPEG, and puts a copy on the host where the linked
+session runs: `herdr-inbound/<sha256>.<ext>` in that host's configuration
+folder, private to the user. For a session on a peer it sends the bytes over
+the relay with the new peer action `stage-image`, which returns the path on
+the peer; only that action may exceed the relay's text size limit. The agent
+then gets the usual handoff prompt with that path and the caption. Staging is
+keyed by content, so a retried job reuses the file, and images older than
+seven days are removed when the next one arrives. Other documents, stickers
+and larger images are refused with one message.
+
+Telegram sends an album as one message per image, and the inbox handles them
+one at a time. The first image actually delivered opens the turn and carries
+the reply ticket. An image of the same `media_group_id` that arrives while
+that turn is delivered and unanswered is a follow-up: it names its path, asks
+for one answer on the earlier ticket, and never counts as an open turn. It
+still carries a ticket of its own, for the case where the answer went out
+while the image was on its way. An image refused as busy holds no claim, so one that overtakes it
+gets the ticket, and an image that arrives after the reply opens its own turn. Its receipt ends at
+"Delivered to Herdr with the rest of the album."
+
+Mixed versions: a peer that has not yet updated refuses `stage-image` (or
+the request's size), and the receipt shows that refusal; nothing reaches the
+agent. `tests/test_herdr_inbound_images.py` covers a captioned photo, an
+image document without a caption, the refusals, a peer session, the peer's
+`stage-image`, and an album including a retried first image. Telegram, Herdr
+and the relay are mocked in these tests.
+
 Herdr voice status edits display the transcript preview as `You said: “…”`.
 The routing test verifies the quoted preview in the sending and working edits
 and the original words at the start of the agent prompt.

@@ -153,8 +153,10 @@ the bot or delete the group in Telegram after cleanup finishes.
 - Agents can create more conversational topics when asked.
 - In a local Herdr agent, say **Continue this in Telegram**. The installed
   `herdr-telegram-handoff` skill opens a topic in your bound private project
-  group and returns its link. Text and whole voice notes continue the running
-  conversation. Voice turns receive the answer as text and a playable reply.
+  group and returns its link. Text, images and whole voice notes continue
+  the running conversation. A photo, a PNG or JPEG file up to 10 MB or an
+  album is saved on the machine where the agent runs, and the agent gets its
+  path with your caption. Voice turns receive the answer as text and a playable reply.
   Say **Remove this Telegram topic** in that Herdr conversation, or use
   `/teardown` in Telegram. Confirm the permanent deletion of the topic and
   its history. The agent keeps running in Herdr. To end both, ask the linked
