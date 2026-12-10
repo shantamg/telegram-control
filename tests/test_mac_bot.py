@@ -295,13 +295,96 @@ class MacBotSetupTests(unittest.TestCase):
         with self.assertRaises(StoreError):
             mac_bot.refuse_relay()
 
+    def bad_configs(self):
+        """Write each config.json that exists but cannot say whether this is a Mac bot."""
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        path = self.config_dir / "config.json"
+        for label, text in (
+            ("not JSON", '{"mac_bot": true'),
+            ("not an object", "[]"),
+            ("not UTF-8", b"\xff\xfe"),
+            ("flag of the wrong kind", '{"mac_bot": "true"}'),
+            ("flag that is null", '{"mac_bot": null}'),
+        ):
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
+            yield label
+        path.unlink()
+        path.symlink_to(self.config_dir / "moved-away.json")
+        yield "a link to a missing file"
+        path.unlink()
+        if os.geteuid() != 0:
+            path.write_text(json.dumps(MAC_CONFIG))
+            path.chmod(0o000)
+            self.addCleanup(path.chmod, 0o600)
+            yield "unreadable"
+            path.chmod(0o600)
+
+    def test_a_config_that_cannot_be_read_refuses_the_relay(self):
+        for label in self.bad_configs():
+            with self.subTest(label):
+                with self.assertRaises(StoreError) as caught:
+                    mac_bot.refuse_relay()
+                self.assertIn("config.json", str(caught.exception))
+                with self.assertRaises(StoreError):
+                    mac_bot.enabled()
+                with self.assertRaises(StoreError):
+                    handoff.hub_configured()
+                with patch.object(handoff.subprocess, "run") as run, patch.object(handoff, "deliver_prompt") as deliver:
+                    with self.assertRaises(StoreError):
+                        handoff.serve_relay(None)
+                    with self.assertRaises(StoreError):
+                        handoff.relay_call("hub", {"action": "status"})
+                    with self.assertRaises(StoreError):
+                        handoff.hub_call({"action": "status"})
+                run.assert_not_called()
+                deliver.assert_not_called()
+
+    def test_a_config_that_cannot_be_read_never_falls_back_to_the_legacy_token_or_is_rewritten(self):
+        for label in self.bad_configs():
+            if label.startswith("flag"):
+                continue  # The file itself reads there, and it names no token service.
+            with self.subTest(label):
+                before = (self.config_dir / "config.json").lstat()
+                with self.assertRaises(StoreError):
+                    mac_bot.token_service(bridge.KEYCHAIN_TOKEN_SERVICE)
+                with patch.object(bridge.helper_paths, "IS_LINUX", False), patch.object(
+                    bridge.subprocess, "run",
+                ) as run:
+                    with self.assertRaises(bridge.BridgeError):
+                        bridge.read_token()
+                    with self.assertRaises(bridge.BridgeError):
+                        bridge.store_token("1:token")
+                run.assert_not_called()
+                with patch.object(mac_bot.sys, "platform", "darwin"), patch.object(bridge, "save_config") as save, \
+                        patch.object(bridge, "setup_command") as setup, patch("sys.stderr", new_callable=io.StringIO):
+                    self.assertEqual(mac_bot.main(["setup"]), 1)
+                    self.assertEqual(mac_bot.main(["check"]), 1)
+                save.assert_not_called()
+                setup.assert_not_called()
+                after = (self.config_dir / "config.json").lstat()
+                self.assertEqual((before.st_mtime_ns, before.st_size), (after.st_mtime_ns, after.st_size))
+
     def test_the_token_lives_in_the_mac_bots_own_keychain_item(self):
         default = bridge.KEYCHAIN_TOKEN_SERVICE
         self.assertEqual(mac_bot.token_service(default), default)
         self.write_config({"token_keychain_service": mac_bot.TOKEN_SERVICE})
         self.assertEqual(mac_bot.token_service(default), "telegram-control-mac-bot-token")
-        self.write_config({"token_keychain_service": "-a evil"})
+        self.write_config({"mac_bot": False})
         self.assertEqual(mac_bot.token_service(default), default)
+        # A service name that cannot be used never means the earlier receiver's Keychain item.
+        for config in ({"token_keychain_service": "-a evil"}, {"token_keychain_service": 7},
+                       {"token_keychain_service": None}, {"mac_bot": True},
+                       {"mac_bot": True, "token_keychain_service": ""}):
+            with self.subTest(config=config):
+                self.write_config(config)
+                with self.assertRaises(StoreError):
+                    mac_bot.token_service(default)
+                with patch.object(bridge.helper_paths, "IS_LINUX", False), patch.object(
+                    bridge.subprocess, "run",
+                ) as run:
+                    with self.assertRaises(bridge.BridgeError):
+                        bridge.read_token()
+                run.assert_not_called()
         self.write_config({"token_keychain_service": mac_bot.TOKEN_SERVICE})
         with patch.object(bridge.helper_paths, "IS_LINUX", False), patch.object(
             bridge.subprocess, "run",

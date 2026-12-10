@@ -104,10 +104,10 @@ else
     "$account_check" --check "$agent" "$cwd" || exit 2
   fi
   if [ -x "$gate" ]; then
-    # Only a refusal (75) stops the legacy spawn; a broken gate must not.
+    # A refusal (75) and a gate config that cannot be used (78) stop the legacy spawn; another gate fault must not.
     gate_rc=0
     "$gate" check spawn ${on:+--on "$on"} >&2 || gate_rc=$?
-    [ "$gate_rc" -ne 75 ] || exit 75
+    case $gate_rc in 75|78) exit "$gate_rc" ;; esac
   fi
   out=$("$hc" "$@" "$agent" "$task")
 fi

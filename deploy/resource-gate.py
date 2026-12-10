@@ -42,6 +42,7 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "resou
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "resource-gate"
 OFF = CONFIG / "off"
 REFUSED = 75
+CONFIG_ERROR = 78  # not REFUSED: a caller that waits for room must not wait on a file that needs fixing
 REMOTE_CHECK = "[ ! -x ~/.local/bin/gate ] || ~/.local/bin/gate check spawn"
 LINUX = sys.platform.startswith("linux")
 CPUS = os.cpu_count() or 1
@@ -90,11 +91,69 @@ def hc_command() -> str:
     return str(installed) if os.access(installed, os.X_OK) else "hc"
 
 
-def settings() -> dict:
+class ConfigError(Exception):
+    """config.json is there but cannot be used. The gate refuses instead of guessing limits."""
+
+
+NUMBER_KEYS = ("heavy_slots", "job_slots", "cpu_pressure_pct", "load_per_cpu", "min_mem_available_pct",
+               "max_disk_used_pct", "long_hold_minutes", "remote_time_limit_minutes", "remote_tasks_max")
+NAME_LIST_KEYS = ("remote_order", "remote_repos")
+
+
+def gate_off() -> bool:
     try:
-        cfg = {**DEFAULTS, **json.loads((CONFIG / "config.json").read_text())}
-    except (OSError, ValueError):
+        return OFF.exists()
+    except OSError as exc:
+        raise ConfigError(f"gate: cannot tell whether the gate is off on {HOST}: cannot read {CONFIG} "
+                          f"({type(exc).__name__}). Fix that folder; the gate admits nothing until then.") from None
+
+
+def config_path() -> Path:
+    return CONFIG / "config.json"
+
+
+def defaults_note() -> str | None:
+    """Said wherever the gate admits work, so built-in limits are never used silently."""
+    if config_path().exists() or config_path().is_symlink():
+        return None
+    return (f"gate: no {config_path()} on {HOST}; using the built-in limits ({DEFAULTS['heavy_slots']} heavy "
+            f"slots, CPU pressure {DEFAULTS['cpu_pressure_pct']:.0f}%, memory {DEFAULTS['min_mem_available_pct']:.0f}% "
+            f"available, disk {DEFAULTS['max_disk_used_pct']:.0f}% used).")
+
+
+def settings() -> dict:
+    """The limits. Only a config.json that does not exist means the built-in ones; one that cannot be read,
+    parsed or has a value of the wrong kind raises ConfigError, so no work is admitted on guessed limits."""
+    path = config_path()
+    fix = f"Fix or remove {path}; the gate admits nothing on {HOST} until then."
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ConfigError(f"gate: {path} is a link to a file that does not exist. {fix}") from None
         return dict(DEFAULTS)
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"gate: cannot read {path} ({type(exc).__name__}). {fix}") from None
+    try:
+        loaded = json.loads(text)
+    except ValueError as exc:
+        raise ConfigError(f"gate: {path} is not valid JSON ({exc}). {fix}") from None
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"gate: {path} must hold a JSON object, not {type(loaded).__name__}. {fix}")
+    cfg = {**DEFAULTS, **loaded}
+    for key in NUMBER_KEYS:
+        value = cfg[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or abs(value) == float("inf"):
+            raise ConfigError(f"gate: {key} in {path} must be a number, not {value!r}. {fix}")
+    for key in NAME_LIST_KEYS:
+        value = cfg.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ConfigError(f"gate: {key} in {path} must be a list of names, not {value!r}. {fix}")
+    try:
+        memory_bytes(cfg["remote_memory_max"])
+    except ValueError:
+        raise ConfigError(f"gate: remote_memory_max in {path} must be a size such as \"2G\", "
+                          f"not {cfg['remote_memory_max']!r}. {fix}") from None
     poll, stale = cfg["wait_poll_s"], cfg["stale_wait_s"]
     def positive(value) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
@@ -185,6 +244,19 @@ def alive(pid: int) -> bool:
     return True
 
 
+def is_lease(lease: object) -> bool:
+    """Whether a state file has the shape lease_record writes, so no reader of a lease has to guard a field."""
+    def number(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < float("inf")
+    return (isinstance(lease, dict)
+            and type(lease.get("pid")) is int and 0 < lease["pid"] < 2 ** 31
+            and isinstance(lease.get("pool"), str) and number(lease.get("started"))
+            and isinstance(lease.get("terminal"), str)
+            and all(isinstance(lease.get(key, ""), str) for key in ("name", "command", "cwd", "source", "job_control"))
+            and (lease.get("slot") is None or type(lease["slot"]) is int)
+            and ("acquired" not in lease or number(lease["acquired"])))
+
+
 def leases() -> list[dict]:
     """Live leases. A lease whose process died is reclaimed here."""
     found = []
@@ -193,6 +265,8 @@ def leases() -> list[dict]:
             lease = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
+        if not is_lease(lease):
+            continue  # not a lease this gate wrote; the slot itself is held by its lock file, not this record
         if alive(lease["pid"]):
             found.append(lease)
             continue
@@ -772,26 +846,42 @@ def deny(reason: str) -> None:
 
 
 def hook() -> int:
-    if OFF.exists():
-        return 0
     try:
         call = json.load(sys.stdin)
         command = call.get("tool_input", {}).get("command")
-    except ValueError:
+    except (ValueError, AttributeError):
         return 0
     if not isinstance(command, str):
         return 0
     kind = classify(command)
     if kind in (None, "gated"):
         return 0
+    # From here the command is one the gate decides on. A gate that cannot decide denies it; only a command the
+    # gate does not handle passes a broken gate. `gate off` is the way out while the fault is fixed.
+    try:
+        return decide(kind, command)
+    except ConfigError as exc:
+        deny(f"{exc}\nThis is {kind} work, and the gate cannot check the host without its limits.")
+    except Exception as exc:
+        deny(f"gate: cannot check {HOST} for this {kind} command ({type(exc).__name__}: {exc}), so it is refused. "
+             f"Fix the gate's state under {STATE} or its config under {CONFIG}; operator kill switch: gate off \"reason\".")
+    return 0
+
+
+def decide(kind: str, command: str) -> int:
+    if gate_off():
+        return 0
     cfg = settings()
     quoted = shlex.quote(command)
     if kind == "spawn":
         machine = target_host(command)
         if machine:
-            check = subprocess.run([hc_command(), "exec", "--on", machine, REMOTE_CHECK],
-                                   capture_output=True, text=True, timeout=20)
-            if check.returncode == REFUSED:
+            try:
+                check = subprocess.run([hc_command(), "exec", "--on", machine, REMOTE_CHECK],
+                                       capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.SubprocessError):
+                return 0  # the other machine could not be asked; its own gate still checks the launch
+            if check.returncode in (REFUSED, CONFIG_ERROR):
                 deny(check.stdout + check.stderr)
             return 0
         reasons = overloads(snapshot(), cfg, "spawn")
@@ -871,7 +961,7 @@ def run_local(args: argparse.Namespace, command: list[str],
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
     lifetime = getattr(args, "job_lifetime", None)
-    if lifetime is None and (OFF.exists() or held_by_ancestor()):
+    if lifetime is None and (gate_off() or held_by_ancestor()):
         os.execvp(argv[0], argv)
     scratch = STATE / "jobs"
     if lifetime is not None:
@@ -884,6 +974,8 @@ def run_local(args: argparse.Namespace, command: list[str],
 def run_with_lease(args, argv, text, retry_remote, lifetime, control):
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
+    if defaults_note():
+        print(defaults_note(), file=sys.stderr)
     name = args.name or os.path.basename(os.getcwd())
     record = lease_record(pool, name, text)
     if control:
@@ -1118,7 +1210,7 @@ def installed_version() -> tuple[int, int] | None:
 
 def wait_spawn(args: argparse.Namespace) -> int:
     cfg = settings()
-    while not OFF.exists():
+    while not gate_off():
         reasons = overloads(snapshot(), cfg, "spawn")
         if not reasons:
             return 0
@@ -1129,7 +1221,7 @@ def wait_spawn(args: argparse.Namespace) -> int:
 def check_spawn(args: argparse.Namespace) -> int:
     if args.on:
         return subprocess.run([hc_command(), "exec", "--on", args.on, REMOTE_CHECK]).returncode
-    if OFF.exists():
+    if gate_off():
         return 0
     cfg = settings()
     reasons = overloads(snapshot(), cfg, "spawn")
@@ -1176,11 +1268,13 @@ def launch_spawn(args: argparse.Namespace) -> int:
         except BlockingIOError:
             print(f"gate: another terminal is starting on {HOST}; retry after it starts.", file=sys.stderr)
             return REFUSED
-        if OFF.exists():
+        if gate_off():
             print(f"gate: resource admission is off on {HOST}; restore it before starting a worker.",
                   file=sys.stderr)
             return REFUSED
         cfg = settings()
+        if defaults_note():
+            print(defaults_note(), file=sys.stderr)
         reasons = overloads(snapshot(), cfg, "spawn")
         if reasons:
             print(refusal("spawn", reasons, "", cfg), file=sys.stderr)
@@ -1224,6 +1318,7 @@ def job(args: argparse.Namespace) -> int:
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,40}", args.name) or not command:
         sys.exit("gate job: give a short name (letters, digits, . _ -) and a command")
+    settings()  # an unusable config refuses here, not inside the unit where nobody reads it
     inner = [sys.executable, str(Path(__file__).resolve()), "run", "--wait", "--pool", "job",
              "--job-lifetime", str(args.max_lifetime), "--name", args.name, "--", *command]
     if LINUX and shutil.which("systemd-run"):
@@ -1256,17 +1351,19 @@ def status(args: argparse.Namespace) -> int:
         now = time.time()
         held = [{**{k: v for k, v in lease.items() if k != "job_control"},
                  "age_s": now - lease.get("acquired", lease["started"]), "long": is_long(lease, cfg)} for lease in held]
-        print(json.dumps({**snap, "off": OFF.exists(), "limits": cfg, "leases": held,
+        print(json.dumps({**snap, "off": gate_off(), "limits": cfg, "leases": held,
                           "overloaded": overloads(snap, cfg, "heavy"),
                           "spawn_overloaded": overloads(snap, cfg, "spawn")}, indent=2))
         return 0
     print(describe(snap) + ".")
-    if OFF.exists():
+    if gate_off():
         print(f"Gate is OFF: {OFF.read_text().strip() or 'no reason given'}  (turn on: gate on)")
     reasons = overloads(snap, cfg, "heavy")
     print("Overloaded: " + "; ".join(reasons) if reasons else "Room for new work.")
     used = {pool: len([l for l in held if l["pool"] == pool]) for pool in ("heavy", "job")}
     print(f"Heavy slots {used['heavy']}/{cfg['heavy_slots']}, background slots {used['job']}/{cfg['job_slots']}.")
+    if defaults_note():
+        print(defaults_note())
     if held:
         print("Leases (slot, terminal, name, age, command):")
         print("\n".join(holder_lines(held, cfg)))
@@ -1533,8 +1630,9 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
     terminal = os.environ.get("HC_TERMINAL_ID", "").removeprefix(f"{HOST}/")
     source = f"{HOST}/{terminal}" if re.fullmatch(r"t[0-9a-z]+", terminal) else HOST
     cwd = os.path.relpath(os.getcwd(), top)
+    time_limit = settings()["remote_time_limit_minutes"] if args.time_limit is None else args.time_limit
     spec = {"repo": repo, "command": text, "cwd": cwd, "wait": args.wait,
-            "limit_s": int(args.time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{source}:{top}"}
+            "limit_s": int(time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{source}:{top}"}
     if args.needs:
         spec["needs"] = args.needs
     spec_data = json.dumps(spec).encode()
@@ -1882,7 +1980,7 @@ def remote_job(base: Path, marker: str) -> int:
     work = base / "work"
     cfg = settings()
     holder = int((base / "held").read_text())
-    if OFF.exists() or not alive(holder) or (base / "release").exists():
+    if gate_off() or not alive(holder) or (base / "release").exists():
         raise ValueError("remote job has no active resource admission")
     address_space = memory_bytes(cfg["remote_memory_max"])
     if spec.get("needs") == "browser":
@@ -1922,7 +2020,7 @@ def unit_oom_kills(run_id: str) -> int:
 
 def remote_hold(base: Path) -> int:
     """Run through the host's gate: hold its heavy slot until the runner releases it, ends, or the run dir goes."""
-    if OFF.exists() or not held_by_ancestor():
+    if gate_off() or not held_by_ancestor():
         raise ValueError("remote job has no active resource admission")
     (base / "held").write_text(str(os.getpid()))
     try:
@@ -2039,7 +2137,7 @@ def remote_stop(base: Path) -> int:
 
 
 def remote_support_problem() -> str:
-    if OFF.exists():
+    if gate_off():
         return "destination resource gate is off"
     if not LINUX or not shutil.which("systemd-run"):
         return "remote runs require Linux systemd resource controls"
@@ -2130,7 +2228,7 @@ def stage_remote_tree(base: Path, offset: int) -> int:
     chunk = sys.stdin.buffer.read(UPLOAD_CHUNK + 1)
     if not chunk or len(chunk) > UPLOAD_CHUNK or offset < 0 or offset + len(chunk) > REMOTE_TREE_BYTES:
         raise ValueError("invalid worktree chunk size")
-    if OFF.exists():
+    if gate_off():
         raise ValueError("destination resource gate is off")
     check_remote_disk(base, len(chunk))
     with (base / "upload.lock").open("a") as lock:
@@ -2153,7 +2251,7 @@ def remote_side_main(args: argparse.Namespace) -> int:
         base = REMOTE_DIR / args.run_id
         os.umask(0o077)
         if args.op == "prepare":
-            if OFF.exists():
+            if gate_off():
                 raise ValueError("destination resource gate is off")
             REMOTE_DIR.mkdir(parents=True, exist_ok=True)
             check_remote_disk(REMOTE_DIR, 0)
@@ -2409,8 +2507,8 @@ def main() -> int:
     p.add_argument("--needs", choices=["browser"],
                    help="use the remote browser profile and prefer free hosts with cached Chromium in auto mode")
     p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # always refused, with the reason
-    p.add_argument("--time-limit", type=float, metavar="MINUTES", default=settings()["remote_time_limit_minutes"],
-                   help="with --remote: end the command after this long")
+    p.add_argument("--time-limit", type=float, metavar="MINUTES",
+                   help="with --remote: end the command after this long (default: remote_time_limit_minutes)")
     p.add_argument("command", nargs=argparse.REMAINDER)
     p.set_defaults(func=run)
     p = sub.add_parser("remote-v2")  # internal destination protocol for `gate run --remote`
@@ -2458,11 +2556,15 @@ def main() -> int:
     if sys.argv[1:2] == ["hook"]:
         try:
             return hook()
-        except Exception as exc:  # A broken gate must never block the agent's shell.
+        except Exception as exc:  # Before the command is known to be gated, a fault must not block the shell.
             print(f"gate hook error (allowed): {exc}", file=sys.stderr)
             return 0
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return CONFIG_ERROR
 
 
 if __name__ == "__main__":

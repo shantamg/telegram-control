@@ -47,7 +47,7 @@ are not valid in workspace settings:
 
 | Field | Shape | Purpose |
 | --- | --- | --- |
-| `discovery_roots` | Array of absolute directory paths | Bounds exact-path validation and the optional Control agent's read-only workspace discovery. Defaults to the current user's home directory. |
+| `discovery_roots` | Array of absolute directory paths | Bounds exact-path validation and the optional Control agent's read-only workspace discovery. Without the key, the current user's home directory. A config that is absent or unreadable, or a value that is not a non-empty array of path strings, refuses every bind instead of widening to home. |
 | `handy_binary` | Absolute executable path | Overrides Handy discovery for local voice transcription. |
 | `ffmpeg_binary` | Absolute executable path | Overrides `ffmpeg` discovery for voice input and spoken replies. |
 | `herdr_core_binary` | Absolute executable path | Overrides `hc` discovery for Herdr Telegram handoffs. |
