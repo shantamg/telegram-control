@@ -81,6 +81,15 @@ def main_revision(app):
     return revision
 
 
+def step(name, script, *args):
+    """Run one of the release's scripts. Its last stderr line is the reason in the failure record."""
+    result = subprocess.run([sys.executable, script, *args], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False)
+    if result.returncode:
+        detail = (result.stderr.strip().splitlines() or ["no output"])[-1]
+        raise ValueError(f"{name} exited {result.returncode}: {detail}")
+
+
 def install_revision(deploy, app, revision, restart):
     if git(app, "rev-parse", "HEAD") != revision:
         release = deploy / ("app-" + revision)
@@ -99,17 +108,10 @@ def install_revision(deploy, app, revision, restart):
         ).is_file():
             # A Mac bot's long-running workers reload when they are idle.
             restart.touch()
-        installed = subprocess.run([sys.executable, str(release / "deploy/herdr-host.py"), "install"],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.PIPE, text=True, check=False)
-        if installed.returncode:
-            # The installer's last line is its reason; it goes into the failure record.
-            detail = (installed.stderr.strip().splitlines() or ["no output"])[-1]
-            raise ValueError(f"install of {revision} exited {installed.returncode}: {detail}")
+        step(f"install of {revision}", str(release / "deploy/herdr-host.py"), "install")
     if restart.exists():
-        subprocess.run([sys.executable, str(app / "telegram_control.py"), "request-restart",
-                        "--reason", "Apply updated Herdr integration"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+        step("restart request", str(app / "telegram_control.py"), "request-restart",
+             "--reason", "Apply updated Herdr integration")
         restart.unlink()
 
 

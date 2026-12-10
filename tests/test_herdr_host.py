@@ -358,7 +358,8 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
                 self.assertFalse((home / ".local/share/telegram-control/app").exists())
 
     def test_account_routing_is_found_when_xdg_config_home_is_elsewhere(self):
-        for routing in ("xdg/desk/accounts.json", ".config/ai-accounts/accounts/work"):
+        for routing in ("xdg/desk/accounts.json", ".config/desk/accounts.json",
+                        ".config/ai-accounts/accounts/work"):
             with self.subTest(routing=routing), tempfile.TemporaryDirectory() as directory:
                 home = self.host(directory)
                 self.native_link(home)
@@ -395,7 +396,10 @@ class HerdrHostClaudeLauncherTest(unittest.TestCase):
             version.chmod(0o644)
             return version
 
-        for shape in (chain, inner_link, dangling, folder, not_executable):
+        def through_a_missing_folder(home, version):
+            return version.parent / "missing/.." / version.name
+
+        for shape in (chain, inner_link, dangling, folder, not_executable, through_a_missing_folder):
             with self.subTest(shape=shape.__name__), tempfile.TemporaryDirectory() as directory:
                 home = self.host(directory)
                 version = self.native_link(home)
@@ -696,6 +700,43 @@ class HerdrRunPathTest(unittest.TestCase):
             failed.write_text("not json")
             self.assertTrue(herdr_run.record_failure(failed, None, "second reason", 300))
             self.assertEqual(list(failed.parent.iterdir()), [failed])
+
+    def test_refused_restart_request_is_recorded_with_its_reason_and_printed_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            deploy = Path(directory)
+            app = deploy / "app"
+            app.mkdir()
+            (app / "telegram_control.py").write_text(
+                "import sys\nprint('receiver restart refused', file=sys.stderr)\nsys.exit(3)\n")
+            restart = deploy / ".receiver-reload-pending"
+            restart.touch()
+            revision = "a" * 40
+            script = (f"import importlib.util, sys\n"
+                      f"spec = importlib.util.spec_from_file_location('run', {str(RUN_SPEC.origin)!r})\n"
+                      "run = importlib.util.module_from_spec(spec); spec.loader.exec_module(run)\n"
+                      f"run.main_revision = lambda app: {revision!r}\n"
+                      f"run.git = lambda *a, **k: {revision!r}\n"
+                      "try:\n    run.refresh(run.Path(sys.argv[1]))\n"
+                      "except ValueError as exc:\n    print('raised', exc)\n")
+
+            def refresh():
+                return subprocess.run([sys.executable, "-c", script, str(deploy)],
+                                      capture_output=True, text=True, check=True)
+
+            first = refresh()
+            self.assertIn("raised restart request exited 3: receiver restart refused", first.stdout)
+            self.assertEqual(first.stderr, "")
+            record = json.loads((deploy / ".update-failed").read_text())
+            self.assertEqual((record["revision"], record["error"]),
+                             (revision, "restart request exited 3: receiver restart refused"))
+            # The pending restart is tried again at once, and the same refusal stays quiet.
+            again = refresh()
+            self.assertEqual((again.stdout, again.stderr), ("", ""))
+            self.assertTrue(restart.exists())
+            (app / "telegram_control.py").write_text("")
+            self.assertEqual((refresh().stdout, refresh().stderr), ("", ""))
+            self.assertFalse(restart.exists())
+            self.assertFalse((deploy / ".update-failed").exists())
 
     def test_dispatched_command_runs_with_local_bin_on_path(self):
         launched = {}

@@ -152,9 +152,11 @@ def claude_launcher(home: Path) -> str:
         if wrapper.readlink() in (cli, Path(os.path.relpath(cli, wrapper.parent))):
             return "legacy"
         # Only the installer's own shape: one link, straight to a version it can run.
-        target = Path(os.path.normpath(wrapper.parent / wrapper.readlink()))
-        native = (target.parent == home / ".local/share/claude/versions" and not target.is_symlink()
-                  and target.is_file() and os.access(target, os.X_OK))
+        # The path is followed as the system follows it: `missing/..` in it leaves it dangling.
+        target = wrapper.parent / wrapper.readlink()
+        versions = (home / ".local/share/claude/versions").resolve()
+        native = (not target.is_symlink() and target.is_file() and os.access(target, os.X_OK)
+                  and target.resolve().parent == versions)
         return "native" if native else "custom"
     if not wrapper.exists():
         return "missing"
@@ -167,9 +169,10 @@ def claude_launcher(home: Path) -> str:
 
 def account_routing(home: Path, config: Path) -> str:
     """The account routing this host has configured, as a path to show, or ""."""
-    policy = config / "desk/accounts.json"
-    if policy.exists():
-        return str(policy)
+    # Either place counts: a launch may run with another XDG_CONFIG_HOME than this install.
+    for policy in (config / "desk/accounts.json", home / ".config/desk/accounts.json"):
+        if policy.exists():
+            return str(policy)
     # ai-accounts keeps profiles under ~/.config whatever XDG_CONFIG_HOME says.
     profiles = home / ".config/ai-accounts/accounts"
     if profiles.is_dir() and any(entry.is_dir() for entry in profiles.iterdir()):

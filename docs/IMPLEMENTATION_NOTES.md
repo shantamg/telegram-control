@@ -4060,15 +4060,16 @@ line on the stderr of whichever terminal ran a launcher.
 `~/.local/share/herdr-tools/bin/claude`, which install replaces with the
 managed launcher), `native`, or `custom`.
 `native` is only the installer's own shape: one link straight to an executable
-file in the versions folder. A chain, a dangling link or a folder is `custom`.
+file in the versions folder. A chain, a dangling link (also one that only
+looks whole after `missing/..` is cancelled out) or a folder is `custom`.
 
 - `native` without account routing: the link is left alone and no managed
   Claude launcher is written. Claude's installer makes that link again at each
   Claude update, so a file written there would not last. Everything else in
   the release installs. The report carries `"claude_launcher": "native"`.
 - `native` on a host that routes accounts: refused, with the reason. A host
-  routes accounts when `desk/accounts.json` exists in the config folder
-  (`XDG_CONFIG_HOME`, else `~/.config`), or `~/.config/ai-accounts/accounts`
+  routes accounts when `desk/accounts.json` exists under `XDG_CONFIG_HOME` or
+  under `~/.config` (both are checked), or `~/.config/ai-accounts/accounts`
   holds a profile; ai-accounts reads that folder whatever `XDG_CONFIG_HOME`
   says. The refusal names the reason and the path that configures routing. There a bare `claude` in a
   Herdr terminal must go through the managed launcher to pass
@@ -4078,8 +4079,9 @@ file in the versions folder. A chain, a dangling link or a folder is `custom`.
 `herdr-run.py` records a failed self-update in
 `~/.local/share/telegram-control/.update-failed`, a JSON object with
 `revision` (null when origin could not be read), `error`, `first_failed` and
-`last_failed`. The updater captures the installer's stderr, so `error` holds
-the installer's reason. A failure is retried every five minutes as before; its
+`last_failed`. The updater captures the stderr of the installer and of the
+restart request, so `error` holds their reason and a repeated failure prints
+nothing. A failure is retried every five minutes as before; its
 reason is printed once, when `revision` or `error` changes, and later
 identical failures only move `last_failed`. The next successful check removes
 the file. `herdr-host.py check` reports the record as `update_failed` and
