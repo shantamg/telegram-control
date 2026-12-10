@@ -1224,13 +1224,19 @@ class CodexTrustTest(unittest.TestCase):
 
 FAKE_HC = r'''#!/usr/bin/env python3
 """hc for tests: `machine ls` from $FAKE_HC_MACHINES; `exec --on M` runs locally with HOME=$FAKE_HC_ROOT/m/M."""
-import json, os, subprocess, sys
+import base64, json, os, subprocess, sys
 args = sys.argv[1:]
 if args[:2] == ["machine", "ls"]:
     names = [m for m in os.environ.get("FAKE_HC_MACHINES", "").split(",") if m]
     print(json.dumps({"machines": [{"name": m, "state": "connected"} for m in names]}))
     sys.exit(0)
-args, on, piped = args[1:], None, False
+def result(code, stdout=b"", stderr=b""):
+    print(json.dumps({"code": code, "signal": None, "timed_out": False, "truncated": False,
+                      "stdout": base64.b64encode(stdout).decode(), "stderr": base64.b64encode(stderr).decode()}))
+    sys.exit(0)  # hc exec --json reports the destination status inside its result
+
+assert args[:2] == ["exec", "--json"], args
+args, on, piped = args[2:], None, False
 while args and args[0] != "--":
     arg = args.pop(0)
     if arg == "--on":
@@ -1251,12 +1257,13 @@ if args[5:7] == ["probe", "-"] and on == os.environ.get("FAKE_HC_OPENS"):
     except FileExistsError:
         pass
     else:
-        print(json.dumps({"protocol": 2, "sandbox": True, "bounded_writes": True,
-                          "free": 0, "heavy_slots": 1, "cpus": 8}))
-        sys.exit(0)
+        result(0, json.dumps({"protocol": 2, "sandbox": True, "bounded_writes": True,
+                              "free": 0, "heavy_slots": 2, "cpus": 8}).encode())
 with open(os.path.join(os.environ["FAKE_HC_ROOT"], "calls.jsonl"), "a") as trace:
     trace.write(json.dumps({"argv": args[1:], "stdin": piped}) + "\n")
-sys.exit(subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL).returncode)
+done = subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL,
+                      capture_output=True)
+result(done.returncode, done.stdout, done.stderr)
 '''
 
 REMOTE_TEST_RUNNER = r"""
@@ -1272,8 +1279,12 @@ spec = importlib.util.spec_from_file_location("test_gate", source)
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 config = json.loads((Path.home() / ".config/resource-gate/config.json").read_text())
+if config.get("test_holder_exits_early") and sys.argv[1:3] == ["run", "--pool"]:
+    sys.exit(0)
 gate.HEARTBEAT_S = float(config.get("test_heartbeat_s", 60))
 gate.REMOTE_LOG_BYTES = int(config.get("test_log_bytes", gate.REMOTE_LOG_BYTES))
+if config.get("test_prelude"):
+    gate.SNAPSHOT = "printf 'sandbox setup warning\\n' >&2\n" + gate.SNAPSHOT
 
 def sandbox(work, limits=None):
     gate.REMOTE_JOB_ROOT = work
@@ -1288,8 +1299,13 @@ launch_systemd = gate.launch_remote_unit
 def launch(unit, runner):
     if config.get("test_real_systemd"):
         return launch_systemd(unit, runner)
-    subprocess.Popen(runner, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    if config.get("test_never_launch"):
+        # Simulate a unit acknowledged by systemd that never ran. Skip the startup grace.
+        spec_file = gate.REMOTE_DIR / runner[-1] / "spec.json"
+        os.utime(spec_file, (0, 0))
+    else:
+        subprocess.Popen(runner, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
     print(json.dumps({"launch": "test"}))
     return 0
 
@@ -1323,8 +1339,11 @@ class RemoteRunTest(unittest.TestCase):
         hc.chmod(0o755)
         (self.local / ".config/desk").mkdir(parents=True)
         (self.local / ".config/desk/machine").write_text("caller-box\n")  # the desk machine name beats the hostname
-        self.bots = {"bot-a": self.home(self.root / "m/bot-a", heavy_slots=1),
+        self.bots = {"bot-a": self.home(self.root / "m/bot-a", heavy_slots=2),
                      "bot-b": self.home(self.root / "m/bot-b", heavy_slots=3)}
+        for bot, home in self.bots.items():
+            (home / ".config/desk").mkdir()
+            (home / ".config/desk/machine").write_text(bot + "\n")
         self.repo = self.root / "work/telegram-control"
         self.repo.mkdir(parents=True)
         git = lambda *a: subprocess.run(["git", "-C", str(self.repo), *a], check=True, capture_output=True)
@@ -1346,7 +1365,7 @@ class RemoteRunTest(unittest.TestCase):
         (self.repo / "new.txt").write_text("new\n")
         (self.repo / "ignored.log").write_text("ignored\n")
         self.env = {key: value for key, value in os.environ.items()
-                    if key not in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", gate.NESTED)}
+                    if key not in ("XDG_STATE_HOME", "XDG_CONFIG_HOME", "HC_TERMINAL_ID", gate.NESTED)}
         self.env.update(HOME=str(self.local), FAKE_HC_ROOT=str(self.root), FAKE_HC_MACHINES="bot-a,bot-b",
                         SECRET_TOKEN="leaked-secret")
 
@@ -1376,7 +1395,7 @@ class RemoteRunTest(unittest.TestCase):
         state = self.bots["bot-b"] / ".local/state/resource-gate/heavy-1.json"
         done = self.gate("--remote", "auto", f"cat vendor/lib/inner.txt committed.txt new.txt; ls; git status --short | wc -l | tr -d ' '; cat {state}; exit 3")
         self.assertEqual(done.returncode, 3, done.stderr)
-        self.assertIn("running on bot-b: 3 free heavy slot(s) of 3", done.stderr)
+        self.assertIn("running on bot-b: 2 free heavy slot(s) of 3", done.stderr)
         self.assertIn("inner\nchanged\nnew\n", done.stdout)
         listed = done.stdout.split("new\n", 1)[1]
         self.assertNotIn("ignored.log", listed)
@@ -1404,8 +1423,16 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("the command runs in pkg/deep/ (the caller's directory, not the root)", done.stderr)
         (sub / "here.txt").unlink()  # nothing tracked is left there, so the directory is not shipped
         missing = run("true")
-        self.assertEqual(missing.returncode, 1, missing.stderr)
-        self.assertIn("the caller's directory (pkg/deep) is not in the shipped tree", missing.stdout + missing.stderr)
+        self.assertEqual((missing.returncode, missing.stdout), (1, ""), missing.stderr)
+        self.assertIn("the caller's directory (pkg/deep) is not in the shipped tree", missing.stderr)
+        self.assertIn("the command did not start", missing.stderr)
+
+    def test_setup_diagnostics_and_command_output_keep_their_streams(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_prelude": True}))
+        done = self.gate("--remote", "bot-a", "--wait", "echo command-output")
+        self.assertEqual((done.returncode, done.stdout), (0, "command-output\n"), done.stderr)
+        self.assertIn("sandbox setup warning\n", done.stderr)
 
     def test_uses_the_installed_runner_and_sends_only_request_data(self):
         result = self.gate("--remote", "bot-a", "echo from-installed-runner")
@@ -1451,7 +1478,7 @@ class RemoteRunTest(unittest.TestCase):
         shim.write_text(shim.read_text().replace("gate.HEARTBEAT_S =", "gate.REMOTE_EXPANDED_BYTES = 1\ngate.HEARTBEAT_S ="))
         done = self.gate("--remote", "bot-a", "echo should-not-run")
         self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertIn("expanded worktree is too large", done.stdout)
+        self.assertIn("expanded worktree is too large", done.stderr)
         self.assertNotIn("should-not-run", done.stdout)
         self.assertEqual(self.leftovers("bot-a"), [])
 
@@ -1505,10 +1532,10 @@ class RemoteRunTest(unittest.TestCase):
         while not (state / "heavy-1.json").exists() and time.time() < deadline:
             time.sleep(0.1)
         done = self.gate("--remote", "auto", "true")
-        self.assertIn("running on bot-b:", done.stderr)  # bot-a's only slot is held
+        self.assertIn("running on bot-b:", done.stderr)  # bot-a's remaining slot is reserved
         down = self.gate("--remote", "auto", "echo local", FAKE_HC_DOWN="bot-b")
         self.assertEqual((down.returncode, down.stdout), (1, ""))
-        self.assertIn("bot-a: no free heavy slot (0 of 1): 1 of 1 heavy slots held", down.stderr)
+        self.assertIn("bot-a: no free heavy slot (0 of 2): 1 of 2 heavy slots held", down.stderr)
         self.assertIn("bot-b: exit 1: hc: machine is not connected", down.stderr)
 
     def test_auto_ignores_stale_wait_markers_when_counting_free_slots(self):
@@ -1578,7 +1605,7 @@ class RemoteRunTest(unittest.TestCase):
         (units / "gate.slice").write_text("[Slice]\n")  # so the bot's gate runs what it admits in a scope of gate.slice
         state = self.bots["bot-a"] / ".local/state/resource-gate/heavy-1.json"
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_real_systemd": True}))
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_real_systemd": True}))
         env = dict(self.env)
         done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a",
                                f"cat /proc/$$/cgroup; cat {state}"],
@@ -1598,7 +1625,7 @@ class RemoteRunTest(unittest.TestCase):
         (fake / "systemd-run").write_text("#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n")
         (fake / "systemd-run").chmod(0o755)
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_real_systemd": True}))
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_real_systemd": True}))
         env = dict(self.env)
         env["PATH"] = f"{fake}:{env['PATH']}"
         done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo ran"],
@@ -1617,7 +1644,7 @@ class RemoteRunTest(unittest.TestCase):
 
     def test_excess_combined_output_stops_only_the_job_and_reports_the_limit(self):
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_log_bytes": 4096}))
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_log_bytes": 4096}))
         done = self.gate("--remote", "bot-a",
                          "python3 -c 'import os,time; os.write(1,b\"a\"*2300); os.write(2,b\"b\"*2300); time.sleep(40)'")
         self.assertEqual(done.returncode, gate.REMOTE_OUTPUT_EXCEEDED, done.stderr)
@@ -1637,11 +1664,83 @@ class RemoteRunTest(unittest.TestCase):
 
     def test_a_remote_refusal_is_relayed(self):
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**OVERLOADED, "heavy_slots": 1}))
-        done = self.gate("--remote", "bot-a", "true")
-        self.assertEqual(done.returncode, gate.REFUSED)
-        self.assertIn("heavy work refused", done.stdout)
+        config.write_text(json.dumps({**OVERLOADED, "heavy_slots": 2}))
+        done = self.gate("--remote", "bot-a", "--wait", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (gate.REFUSED, ""))
+        self.assertIn("heavy work refused", done.stderr)
         self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_staging_refusal_uses_the_destination_status_and_stderr(self):
+        root = self.bots["bot-a"] / ".cache/gate-remote-v2"
+        for index in range(gate.REMOTE_MAX_STAGED):
+            (root / f"20261210T000000-{index:08x}").mkdir(parents=True)
+        done = self.gate("--remote", "bot-a", "--wait", "echo should-not-run")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, "")
+        self.assertIn("too many staged or running jobs", done.stderr)
+        calls = [json.loads(row)["argv"][4] for row in (self.root / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual(calls, ["probe", "prepare"])
+
+    def test_a_command_that_never_starts_cannot_pass(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        for fault in ("test_never_launch", "test_holder_exits_early"):
+            with self.subTest(fault=fault):
+                config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, fault: True}))
+                done = self.gate("--remote", "bot-a", "--wait", "echo should-not-run")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertEqual(done.stdout, "")
+                self.assertIn("command did not start on bot-a", done.stderr)
+                self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_a_guest_cannot_use_a_single_slot_host(self):
+        dest = self.bots["bot-a"]
+        (dest / ".config/resource-gate/config.json").write_text(json.dumps({**RELAXED, "heavy_slots": 1}))
+        done = self.gate("--remote", "bot-a", "--wait", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (gate.REFUSED, ""), done.stderr)
+        self.assertIn("reserves its last free heavy slot", done.stderr)
+        local = subprocess.run([sys.executable, str(GATE), "run", "--pool", "heavy", "--", "echo", "local"],
+                               env={**self.env, "HOME": str(dest)}, capture_output=True, text=True, timeout=10)
+        self.assertEqual((local.returncode, local.stdout), (0, "local\n"), local.stderr)
+
+    def test_a_guest_leaves_a_slot_for_local_work(self):
+        dest = self.bots["bot-a"]
+        local_env = {**self.env, "HOME": str(dest)}
+        hold = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "--wait",
+                                 "echo admitted; exec sleep 40"], cwd=self.repo,
+                                env={**self.env, "HC_TERMINAL_ID": "caller-box/t123"},
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            lease = dest / ".local/state/resource-gate/heavy-1.json"
+            deadline = time.monotonic() + 10
+            while not lease.exists() and hold.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(lease.exists())
+            self.assertEqual(json.loads(lease.read_text())["source"], f"caller-box/t123:{self.repo}")
+            done = self.gate("--remote", "bot-a", "--wait", "echo should-not-run")
+            self.assertEqual((done.returncode, done.stdout), (gate.REFUSED, ""), done.stderr)
+            self.assertIn("reserves its last free heavy slot", done.stderr)
+            local = subprocess.run([sys.executable, str(GATE), "run", "--wait", "--max-wait", "5",
+                                    "--pool", "heavy", "--", "echo", "local"],
+                                   env=local_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual((local.returncode, local.stdout), (0, "local\n"), local.stderr)
+        finally:
+            if hold.poll() is None:
+                hold.terminate()
+            hold.communicate(timeout=45)
+
+    def test_a_guest_yields_to_a_local_waiter_even_with_two_free_slots(self):
+        state = self.bots["bot-a"] / ".local/state/resource-gate"
+        state.mkdir(parents=True)
+        pid = os.getpid()
+        (state / f"wait-{pid}.json").write_text(json.dumps({"pool": "wait:narrow",
+            "pid": pid, "started": time.time(), "terminal": "", "name": "local", "command": "test",
+            "slot": None}))
+        done = self.gate("--remote", "bot-a", "--wait", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (gate.REFUSED, ""), done.stderr)
+        self.assertIn("local requests are waiting for the host's gate", done.stderr)
+        fallback = self.gate("--remote", "auto", "--wait", "echo local", FAKE_HC_MACHINES="bot-a")
+        self.assertEqual((fallback.returncode, fallback.stdout), (0, "local\n"), fallback.stderr)
+        self.assertIn("running on caller-box's gate instead", fallback.stderr)
 
     def test_killing_the_caller_stops_the_remote_command_and_cleans_up(self):
         caller = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo $$; exec sleep 60"],
@@ -1660,7 +1759,7 @@ class RemoteRunTest(unittest.TestCase):
 
     def test_a_caller_that_stops_polling_ends_the_remote_run_and_its_run_dir(self):
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "heavy_slots": 1, "test_heartbeat_s": 3}))
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_heartbeat_s": 3}))
         env = dict(self.env)
         caller = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo $$; exec sleep 60"],
                                   cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
