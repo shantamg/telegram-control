@@ -1,3 +1,4 @@
+from tests import live_manager_guard  # noqa: F401
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path

@@ -1,5 +1,6 @@
 """A modal Claude Code does not report to Herdr is read from the screen."""
 
+from tests import live_manager_guard  # noqa: F401
 from pathlib import Path
 import unittest
 from unittest.mock import patch

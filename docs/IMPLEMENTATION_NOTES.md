@@ -4186,3 +4186,51 @@ temporary home. The new tests fail on
 main `5a53c37`. The macOS paths (Keychain, `mac_bot.py setup`) are exercised
 with fakes on Linux only.
 
+
+## Tests never reach the live service manager (December 2026)
+
+Some tests ran the real `systemctl --user daemon-reload` on the owner's
+running user manager. `herdr_host.install` runs `resource-gate.py install`,
+which writes the gate slices into the test's temporary HOME and then reloads
+the manager; HOME does not scope `systemctl --user`, so the reload landed on
+the live one. Eight `test_herdr_host.py` tests did this on every run. A reload
+re-arms every path unit on the machine, and on 2026-12-07 one failed
+`desk-deliver.path` for good. Separately, `GateProcessTest` ran the gate with
+the real HOME, so on a host with `~/.config/systemd/user/gate.slice` each test
+run started a transient scope on the live manager. One remote-run test started
+a real `gate-remote-*` unit on purpose, after an import-time
+`systemctl --user show-environment` probe.
+
+`tests/live_manager_guard.py` closes the class, not only the cases. Every test
+module imports it first, and `tests/test_live_manager_guard.py` fails a module
+that does not. On import it:
+
+- puts stand-ins for `systemctl`, `systemd-run`, `loginctl` and `launchctl` at
+  the front of PATH. A stand-in records the call, prints it on stderr and
+  exits 1;
+- points `XDG_RUNTIME_DIR` at an empty directory and drops
+  `DBUS_SESSION_BUS_ADDRESS`, so a real `systemctl --user` reached through a
+  PATH that skips the stand-ins reports "Failed to connect to bus". A child
+  started with an environment built from scratch has no `XDG_RUNTIME_DIR`
+  and cannot connect either (systemd 255: "No medium found");
+- wraps `unittest.TestCase.run`, so a test during which a stand-in was called
+  fails with the calls it made, whatever its own assertions said.
+
+A test that needs one of these commands puts its own fake ahead on PATH. The
+install tests now share `FakeSystemctl`, and `GateProcessTest` gives the gate a
+HOME of its own. The live remote-run test is removed: it needs a real manager
+to check the unit's cgroup limits, and a unit test must not touch one.
+`test_a_linux_host_whose_systemd_run_fails_refuses_the_run` still covers the
+refused path with a fake `systemd-run`.
+
+Not covered: a call by absolute path (`/bin/launchctl` in
+`telegram_bridge.py`) skips the PATH stand-ins. On Linux that path does not
+exist, and the tests that reach it on macOS mock `telegram_bridge.launchctl`.
+
+Verified on hq-bot (2026-12-10): the guard named the eight install tests and
+fourteen gate tests before the fixes. After them, one full
+`gate run 'python3 -m unittest discover -s tests'` (842 tests) left the
+journal's `Reloading requested` count at 785 before and after, and the user
+manager started no unit during the run besides the gate's own scope. The run's
+three voice failures and one `test_ai_accounts` error fail the same way on
+main `5f09733` on this host.

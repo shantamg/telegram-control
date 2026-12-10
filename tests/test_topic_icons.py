@@ -1,6 +1,7 @@
 """Hub cutover: record topic icons, delete every topic in one explicit step, reuse the icons."""
 
 from __future__ import annotations
+from tests import live_manager_guard  # noqa: F401
 
 import json
 from pathlib import Path
