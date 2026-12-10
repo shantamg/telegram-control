@@ -1496,6 +1496,8 @@ def album_follow_up(store: DurableStore, binding: SurfaceBinding, job_id: int, a
     key = f"herdr-album:{binding.binding_id}:{album}"
     owner = read_state(store, key)
     turn = read_state(store, f"herdr-turn:{owner['job_id']}") if owner else None
+    # The answer can still be sent while this image is on its way, which is
+    # why a follow-up carries a ticket of its own as well.
     if turn and turn.get("delivery_status") and not turn.get("reply_queued"):
         return True
     reserve_state(store, key, {"job_id": job_id})
@@ -1516,7 +1518,8 @@ def forward_input(
     """Send one Telegram message to the linked agent, once.
 
     An album is several Telegram messages but one request: its first image
-    carries the reply ticket, and each `album_follow_up` only adds its image.
+    carries the reply ticket, and each `album_follow_up` adds its image and owes no reply. Its own ticket
+    is for the case where the answer went out before the image arrived.
     """
     key = f"herdr-turn:{job_id}"
     previous = read_state(store, key)
@@ -1539,8 +1542,7 @@ def forward_input(
         "voice": voice,
         "message_id": message_id,
         "created_at": time.time(),
-        # No reply is owed for a follow-up, so it never counts as an open turn.
-        **({"reply_queued": True, "album_follow_up": True} if album_follow_up else {}),
+        **({"album_follow_up": True} if album_follow_up else {}),
     }
     if not reserve_state(store, key, state):
         raise StoreError("Delivery to Herdr is unconfirmed. Check the pane before sending again.")
@@ -1556,7 +1558,8 @@ def forward_input(
     prompt = (
         f"{text}\n\n[Telegram Control handoff]\n"
         "This image belongs to the Telegram album you were just sent another image of. "
-        "Answer once for the whole album, with the reply command given with that earlier image."
+        "Answer once for the whole album, with the reply command given with that earlier image. "
+        f"Only if you have already used that command, run {command} with your reply on stdin instead."
     ) if album_follow_up else (
         f"{text}\n\n[Telegram Control handoff]\n"
         "The user sent this from the Telegram topic linked to your Herdr session. "
@@ -1692,6 +1695,7 @@ def require_standalone_key(store: DurableStore, binding: SurfaceBinding, key: st
             AND json_extract(turn.value, '$.binding_id') = ?
             AND json_extract(turn.value, '$.created_at') >= ?
             AND coalesce(json_extract(turn.value, '$.reply_queued'), 0) = 0
+            AND coalesce(json_extract(turn.value, '$.album_follow_up'), 0) = 0
             AND NOT EXISTS (
                 SELECT 1 FROM outbox_messages WHERE operation_id = turn.key || ':reply:text:0'
             )

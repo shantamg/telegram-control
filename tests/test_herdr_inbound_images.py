@@ -173,11 +173,22 @@ class HerdrInboundImageTests(unittest.TestCase):
         self.assertRegex(first[0], r"reply 53:[a-f0-9]{32}")
         self.assertEqual(self.image_path(second[0]).read_bytes(), JPEG + b"2")
         self.assertNotEqual(self.image_path(first[0]), self.image_path(second[0]))
-        self.assertNotRegex(second[0], r"reply \d+:")
-        self.assertIn("album", second[0])
+        self.assertIn("Answer once for the whole album", second[0])
         ticket = re.search(r"reply (53:[a-f0-9]{32})", first[0])[1]
         handoff.queue_reply(self.store, ticket, "They match.", self.terminal)
         handoff.require_standalone_key(self.store, self.binding, "status")
+
+    def test_album_image_delivered_as_the_reply_goes_out_can_still_be_answered(self):
+        first, _ = self.send(self.photo(76, media_group_id="g4"), job_id=59)
+        follow_up, _ = self.send(self.photo(77, file_id="second", media_group_id="g4"), job_id=60)
+        handoff.queue_reply(
+            self.store, re.search(r"reply (59:[a-f0-9]{32})", first[0])[1], "One image so far.", self.terminal,
+        )
+
+        ticket = re.search(r"reply (60:[a-f0-9]{32})", follow_up[0])[1]
+        handoff.queue_reply(self.store, ticket, "And the second one.", self.terminal)
+        answered = handoff.read_state(self.store, "herdr-voice-pending:60:5")
+        self.assertEqual(answered["params"]["text"], "And the second one.")
 
     def test_album_image_refused_as_busy_does_not_keep_the_reply_ticket(self):
         busy = handoff.bridge.HERDR_BUSY_HANDLER_EXIT
@@ -188,7 +199,7 @@ class HerdrInboundImageTests(unittest.TestCase):
 
         self.assertEqual(refused, [])
         self.assertRegex(overtaking[0], r"reply 56:[a-f0-9]{32}")
-        self.assertNotRegex(retried[0], r"reply \d+:")
+        self.assertIn("Answer once for the whole album", retried[0])
         self.assertIn("Two shots", retried[0])
 
     def test_album_image_arriving_after_the_reply_opens_its_own_turn(self):

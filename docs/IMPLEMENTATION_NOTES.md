@@ -2407,8 +2407,9 @@ Telegram sends an album as one message per image, and the inbox handles them
 one at a time. The first image actually delivered opens the turn and carries
 the reply ticket. An image of the same `media_group_id` that arrives while
 that turn is delivered and unanswered is a follow-up: it names its path, asks
-for no reply, and its turn state is marked answered so it never counts as an
-open turn. An image refused as busy holds no claim, so one that overtakes it
+for one answer on the earlier ticket, and never counts as an open turn. It
+still carries a ticket of its own, for the case where the answer went out
+while the image was on its way. An image refused as busy holds no claim, so one that overtakes it
 gets the ticket, and an image that arrives after the reply opens its own turn. Its receipt ends at
 "Delivered to Herdr with the rest of the album."
 
