@@ -143,8 +143,12 @@ def lead_key(terminal: Terminal) -> str:
 
 
 def lead_topic_name(terminal: Terminal) -> str:
-    name = terminal.name or Path(terminal.desk or "/desk").name or "desk"
-    return name if "lead" in name.casefold() else f"{name} (lead)"
+    """A desk lead's topic is named after its desk ("lovely lead"), never its session.
+
+    The topic belongs to the desk and outlives each lead session, so a
+    renewal or takeover (a session named "lovely-lead-renew") never shows.
+    """
+    return f"{Path(terminal.desk or '/desk').name or 'desk'} lead"
 
 
 def hc(*args: str, timeout: int = 8) -> dict:
@@ -873,6 +877,13 @@ def find_linked_topic(store: DurableStore, terminal: Terminal) -> SurfaceBinding
 TOPIC_NAME_LIMIT = 128
 
 
+def topic_name(title: str) -> str:
+    name = " ".join(title.split())
+    if not name or len(name) > TOPIC_NAME_LIMIT:
+        raise StoreError("Choose a Telegram topic name of 1 to 128 characters.")
+    return name
+
+
 def outbound_topic_name(name: str, peer: str) -> str:
     """Name an outbound peer's topic so it shows, before anyone types, that it only receives posts.
 
@@ -889,9 +900,7 @@ def link_topic(
     outbound_only: bool = False, default_group: str | None = None, lead_desk: str | None = None,
     notes: list[str] | None = None,
 ) -> SurfaceBinding:
-    name = " ".join(title.split())
-    if not name or len(name) > TOPIC_NAME_LIMIT:
-        raise StoreError("Choose a Telegram topic name of 1 to 128 characters.")
+    name = topic_name(title)
     if outbound_only:
         name = outbound_topic_name(name, terminal.address.partition("/")[0])
     existing = find_linked_topic(store, terminal)
@@ -1144,6 +1153,36 @@ def link_lead_topic(
     )
     record_lead(store, terminal, binding)
     return binding
+
+
+def rename_topic(store: DurableStore, terminal: Terminal, title: str) -> SurfaceBinding:
+    """Rename the topic linked to this session with editForumTopic, then record the name.
+
+    Renaming to the current name changes nothing and calls nothing.
+    Telegram's TOPIC_NOT_MODIFIED (the name was set and its answer lost)
+    counts as done. A lead topic still held by an earlier lead session is
+    not this session's to rename: `link --lead` takes it over first.
+    """
+    name = topic_name(title)
+    binding = find_linked_topic(store, terminal)
+    if binding is None:
+        raise StoreError(
+            "No Telegram topic is linked to this session."
+            + (" Run herdr-telegram link --lead first: it takes over the desk's lead topic." if is_lead(terminal) else "")
+        )
+    if binding.display_name == name:
+        return binding
+    try:
+        bridge.api_call(
+            bridge.read_token(), "editForumTopic",
+            chat_id=binding.chat_id, message_thread_id=binding.message_thread_id, name=name,
+        )
+    except bridge.BridgeError as exc:
+        if "TOPIC_NOT_MODIFIED" not in str(exc):
+            raise
+    return store.rename_surface_binding(
+        binding.binding_id, binding.chat_id, binding.message_thread_id, binding.display_name, name,
+    )
 
 
 def take_over_lead_topic(store: DurableStore, binding: SurfaceBinding, terminal: Terminal) -> SurfaceBinding:
@@ -1981,6 +2020,11 @@ def handle_action(
             "topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding),
             "lead": True, "handover": "moved",
         }
+    if action == "rename":
+        if outbound_only:
+            raise StoreError("This outbound-only session can only post; rename its topic in Telegram.")
+        binding = rename_topic(store, terminal, request.get("name") or "")
+        return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding), "rename": "done"}
     if action == "reply":
         answer = request["text"]
         if not answer or len(answer) > 40_000:
@@ -2248,7 +2292,7 @@ def dispatch_installed_script(script: Path, command: str) -> None:
 NOT_CONFIGURED = "Telegram is not configured on this host; nothing to do"
 EXPLICIT_REFUSAL = (
     "--terminal names another session only for the lead-topic actions "
-    "`link --lead --terminal tN` and `handover --from tOld --to tNew`."
+    "`link --lead --terminal tN`, `rename --lead --terminal tN` and `handover --from tOld --to tNew`."
 )
 
 
@@ -2258,7 +2302,7 @@ def telegram_configured() -> bool:
 
 
 def lead_action(args: argparse.Namespace) -> bool:
-    return args.command == "handover" or (args.command == "link" and args.lead)
+    return args.command == "handover" or (args.command in {"link", "rename"} and args.lead)
 
 
 def main() -> int:
@@ -2275,6 +2319,12 @@ def main() -> int:
                       help="Require the desk's lead topic (automatic in a terminal labelled role=lead).")
     link.add_argument("--terminal", metavar="tN",
                       help="With --lead: link the lead topic of this local terminal, not the caller's own.")
+    rename = commands.add_parser(
+        "rename", help="Rename this Herdr agent's linked Telegram topic (a desk lead's: after its desk).")
+    rename.add_argument("--name", help="New topic name. Optional for a desk lead: '<desk> lead'.")
+    rename.add_argument("--lead", action="store_true", help="Require the desk's lead topic.")
+    rename.add_argument("--terminal", metavar="tN",
+                        help="With --lead: rename the lead topic of this local terminal, not the caller's own.")
     handover = commands.add_parser(
         "handover", help="As a desk's new lead, take over the lead topic of the previous lead's terminal.")
     handover.add_argument("--from", dest="previous", required=True, metavar="tN")
@@ -2340,7 +2390,7 @@ def main() -> int:
             return 1 if report["problems"] else 0
         if args.terminal is not None and not lead_action(args):
             raise StoreError(EXPLICIT_REFUSAL)
-        if lead_action(args) and not telegram_configured():
+        if lead_action(args) and args.command != "rename" and not telegram_configured():
             # desk renew calls these on every host; without Telegram there is nothing to move.
             print(NOT_CONFIGURED)
             return 0
@@ -2362,6 +2412,13 @@ def main() -> int:
                 raise StoreError("Pass --name for the topic.")
             # An older hub requires a name and links an ordinary topic.
             request["name"] = args.name or lead_topic_name(terminal)
+        elif args.command == "rename":
+            if args.lead and not is_lead(terminal):
+                raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+            if not args.name and not is_lead(terminal):
+                raise StoreError("Pass --name for the topic.")
+            request["name"] = topic_name(args.name or lead_topic_name(terminal))
+            request.pop("lead", None)
         elif args.command == "handover" and not is_lead(terminal):
             raise StoreError("Only a desk lead session can take over a lead topic.")
         if args.command in {"reply", "voice", "text", "ask"}:
@@ -2380,6 +2437,10 @@ def main() -> int:
                     raise StoreError(
                         "The Telegram hub runs an older Telegram Control without unlink. "
                         "The topic stays open until the hub is updated and prunes it."
+                    ) from None
+                if args.command == "rename" and str(exc).startswith(OLD_HUB_REFUSALS):
+                    raise StoreError(
+                        "The Telegram hub runs an older Telegram Control without rename. Nothing was renamed."
                     ) from None
                 if args.command == "handover" and str(exc).startswith(OLD_HUB_REFUSALS):
                     raise StoreError(

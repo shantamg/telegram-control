@@ -3129,8 +3129,8 @@ normal Herdr binding and ignores the new state key (only
 an error otherwise) goes through `link_lead_topic`: an active lead binding
 already on this target is returned; one on another target is taken over;
 otherwise a topic this session already had becomes the lead topic, or a new
-one is created (name defaults to the lead's name, "(lead)" appended unless it
-says lead; group as for any link). The CLI fills the default name itself, so
+one is created (name defaults to `<desk folder name> lead`, never the
+session's name, so a renewal's "-renew" never shows; group as for any link). The CLI fills the default name itself, so
 an older hub, which requires one, links an ordinary topic and the CLI adds a
 `note` saying so.
 
@@ -3212,6 +3212,37 @@ by its machine; outbound and worker sessions cannot claim a lead topic; the
 CLI defaults the lead's name, adds the older-hub note, and refuses `--lead`,
 a missing `--name` and `handover` outside a lead. Nothing was run against a
 real receiver.
+
+**`rename`** (2026-12-11, owner's request from Lovely's topic) renames the
+topic linked to the calling session: `rename_topic` finds the session's one
+active binding, calls `editForumTopic` on the receiver with its own bot
+client, then `rename_surface_binding` records the name (guarded on the old
+name; a `surface_renamed` event). The same name again calls nothing;
+Telegram's `TOPIC_NOT_MODIFIED` (an applied rename whose answer was lost)
+counts as done; any other error records nothing. A lead whose desk topic is
+still bound to an earlier session is told to `link --lead` first, since the
+topic is not yet its own. `--name` is optional for a lead (`<desk> lead`);
+`rename --lead --terminal tN` is the explicit path `desk` uses, refused for a
+non-lead like the others. Outbound-only sessions are refused. A hub without
+the action answers "Unsupported Herdr action.", which the CLI turns into "an
+older Telegram Control without rename. Nothing was renamed." Takeover and
+`handover` keep the topic's current name. Verified with
+`tests/test_herdr_telegram.py` (`HerdrLeadTopicTests`, fake Bot API): the
+edit's chat, thread and name, the recorded name surviving a takeover, the
+no-op, not-modified and failure paths, name limits, the not-yet-held lead,
+worker and outbound refusals, and the CLI's desk-name default, older-hub
+message and `--terminal` refusals. Not run against the real bot.
+
+**Why Lovely's topic stayed on the old session (2026-12-11).** Not `desk
+renew` (its last Lovely renewal was 2026-12-05, t3t to t54, and that one runs
+`handover` itself). A host restart resumed t54 as t129 (`agent.resumed_from`,
+`lead_proof=pending`), so its start hook left the link to the proof. HQ's
+watch proved it and ran `desk lead-proven` on lovely-bot through `hc exec`,
+which started `link --lead --terminal t129` detached; `hc exec` ends
+everything its command started, so the link died with it (reproduced on
+mmc-bot: a `start_new_session` child is gone once `hc exec` returns; a
+`systemd-run --user` unit survives). The fix is in workflow-desks
+(`start_lead_link` runs the link in its own `systemd-run --user` unit).
 
 ## Pull relay: a hub no peer can reach (hq-bot)
 
