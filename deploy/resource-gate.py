@@ -300,31 +300,24 @@ def is_guest(record: dict) -> bool:
     return bool(source) and source.split(":", 1)[0].split("/", 1)[0] != HOST
 
 
-def take_slot(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
-    """Lock a slot and, for a guest, prove there is another free slot before admitting it."""
-    STATE.mkdir(parents=True, exist_ok=True)
-    # Serialize slot selection, including a guest's temporary lock on the spare slot.
-    with (STATE / f".{pool}-admission.lock").open("a") as admission:
-        fcntl.flock(admission, fcntl.LOCK_EX)
-        return lock_slots(pool, slots, record, cfg)
-
-
 def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     guest = pool == "heavy" and is_guest(record)
-    # A holder keeps its lock when the configured range shrinks. Charge those
-    # locks against capacity even though their slot numbers are out of range.
-    outside = 0
+    # A holder keeps its lock when the configured range shrinks.
+    held = 0
     for path in STATE.glob(f"{pool}-*.lock"):
-        suffix = path.stem.removeprefix(f"{pool}-")
-        if suffix.isdecimal() and int(suffix) > slots:
+        if path.stem.removeprefix(f"{pool}-").isdecimal():
             with path.open("r+") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    outside += 1
+                    held += 1
+    if guest and slots - held < 2:
+        return None, ["the host reserves its last free heavy slot for local work"]
+    if held >= slots:
+        return None, [f"all {slots} {pool} slots are in use"]
     available = []
     try:
-        for slot in range(1, slots - outside + 1):
+        for slot in range(1, slots + 1):
             fd = os.open(STATE / f"{pool}-{slot}.lock", os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -354,20 +347,26 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Return (lock fd or -1 for slotless pools, refusal reasons)."""
     if pool != "spawn":
         stop_orphan_jobs(leases())
-    reasons = overloads(snapshot(), cfg, pool)
-    if reasons:
-        return None, reasons
     key = POOLS[pool]["slots"]
-    guest = pool == "heavy" and is_guest(record)
-    reasons = queue_reasons(pool, record["pid"], cfg) if key and not guest else []
-    if reasons:
-        return None, reasons
-    if key is None:
+    if key is not None:
+        STATE.mkdir(parents=True, exist_ok=True)
+    with ((STATE / f".{pool}-admission.lock").open("a") if key is not None else nullcontext()) as admission:
+        if admission is not None:
+            fcntl.flock(admission, fcntl.LOCK_EX)
+            cfg = settings()
+        reasons = overloads(snapshot(), cfg, pool)
+        if reasons:
+            return None, reasons
+        if key is not None:
+            if not (pool == "heavy" and is_guest(record)):
+                reasons = queue_reasons(pool, record["pid"], cfg)
+                if reasons:
+                    return None, reasons
+            return lock_slots(pool, int(cfg[key]), record, cfg)
         if pool != "spawn":
             record["acquired"] = time.time()
             write_json(STATE / f"{pool}-{os.getpid()}.json", record)
         return -1, []
-    return take_slot(pool, int(cfg[key]), record, cfg)
 
 
 def polling(pid: int, cfg: dict) -> bool:

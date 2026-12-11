@@ -2856,7 +2856,9 @@ settings, lovely-bot raised `job_slots` from 2 to 4 and `heavy_slots` from 4
 to 6 on 2026-12-11 while nine requests waited. The oldest requests still
 counted 2 and 4 and kept new arrivals queued behind them. When a limit drops,
 existing holders keep their locks and count toward the new limit even when
-their slot numbers are above it. Waiters take free capacity in queue order.
+their slot numbers are above it. After taking the pool's admission mutex,
+the gate validates the config again and counts all held slot locks for that
+pool. Waiters take free capacity in queue order.
 
 An unusable config ends the wait with exit 78, including at the maximum-wait
 or job-lifetime boundary. Remote retries validate the local config again
@@ -2864,8 +2866,9 @@ after probing and use the result only if the settings still match. A
 maximum-wait refusal uses the current config and drops the previous refusal
 reason if its settings changed. The resource-gate suite covers slot raises
 in both pools, a slot reduction with slot 2 still occupied and two FIFO
-waiters, invalid config after a poll and at both deadlines, remote retry,
-and queue order across a gate update.
+waiters, a reduction from 3 to 2 with slots 2 and 3 held, invalid config
+while blocked on the admission mutex, invalid config after a poll and at
+both deadlines, remote retry, and queue order across a gate update.
 
 ## The gate's hook is approved in Codex at install
 

@@ -1,3 +1,5 @@
+from contextlib import ExitStack
+import fcntl
 import importlib.util
 import json
 import os
@@ -1048,6 +1050,56 @@ class GateProcessTest(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate()
                 process.communicate(timeout=10)
+
+    def test_lowering_slots_counts_held_locks_on_both_sides_of_the_limit(self):
+        self.limits(RELAXED, heavy_slots=3)
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        ran = Path(self.directory.name) / "ran"
+        with ExitStack() as locks:
+            slots = [locks.enter_context((state / f"heavy-{slot}.lock").open("a")) for slot in (1, 2, 3)]
+            for slot in slots:
+                fcntl.flock(slot, fcntl.LOCK_EX)
+            with subprocess.Popen([sys.executable, str(GATE), "run", "--pool", "heavy", "--wait",
+                                   "--max-wait", "2", "--", "touch", str(ran)],
+                                  env=self.env, stderr=subprocess.PIPE, text=True) as waiter:
+                try:
+                    self.read_until(waiter, "gate: waiting")
+                    self.limits(RELAXED, heavy_slots=2)
+                    fcntl.flock(slots[0], fcntl.LOCK_UN)
+                    _, err = waiter.communicate(timeout=10)
+                    self.assertEqual((waiter.returncode, ran.exists()), (gate.REFUSED, False), err)
+                finally:
+                    waiter.kill()
+
+    def test_config_broken_while_waiting_for_admission_mutex_prevents_admission(self):
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        ran = Path(self.directory.name) / "ran"
+        with (state / "heavy-1.lock").open("a") as slot, (state / ".heavy-admission.lock").open("a") as mutex:
+            fcntl.flock(slot, fcntl.LOCK_EX)
+            with subprocess.Popen([sys.executable, str(GATE), "run", "--pool", "heavy", "--wait",
+                                   "--max-wait", "10", "--", "touch", str(ran)],
+                                  env=self.env, stderr=subprocess.PIPE, text=True) as waiter:
+                try:
+                    self.read_until(waiter, "gate: waiting")
+                    fcntl.flock(mutex, fcntl.LOCK_EX)
+                    marker = state / f"wait-{waiter.pid}.json"
+                    previous = marker.stat().st_mtime_ns
+                    deadline = time.monotonic() + 5
+                    while marker.stat().st_mtime_ns == previous:
+                        self.assertLess(time.monotonic(), deadline, "queued waiter stopped polling")
+                        time.sleep(0.02)
+                    (self.config / "config.json").write_text("{not json")
+                    fcntl.flock(slot, fcntl.LOCK_UN)
+                    fcntl.flock(mutex, fcntl.LOCK_UN)
+                    _, err = waiter.communicate(timeout=10)
+                    self.assertEqual((waiter.returncode, ran.exists()), (gate.CONFIG_ERROR, False), err)
+                    self.assertIn("is not valid JSON", err)
+                    self.assertFalse(list(state.glob("*.json")))
+                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    waiter.kill()
 
     def test_timed_out_waiter_does_not_list_itself(self):
         holder = self.hold_slot()
