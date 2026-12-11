@@ -770,15 +770,35 @@ class GateProcessTest(unittest.TestCase):
             holder.wait()
 
     def test_wait_runs_once_the_slot_frees(self):
-        holder = self.hold_slot("3")
-        started = time.time()
-        waited = self.gate("run", "--wait", "--", "echo", "ran")
-        self.assertEqual(waited.returncode, 0, waited.stderr)
-        self.assertEqual(waited.stdout.strip(), "ran")
-        self.assertIn("gate: waiting", waited.stderr)
-        self.assertRegex(waited.stderr, r"admitted after \d+s\.")
-        self.assertGreater(time.time() - started, 2)
-        holder.wait()
+        release = Path(self.directory.name) / "release"
+        holder_command = (
+            "import sys; from pathlib import Path; sys.stdin.read(); "
+            "Path(sys.argv[1]).write_text('released')"
+        )
+        with subprocess.Popen(
+            [sys.executable, str(GATE), "run", "--name", "holder", "--",
+             sys.executable, "-c", holder_command, str(release)],
+            env=self.env, stdin=subprocess.PIPE,
+        ) as holder:
+            try:
+                self.await_status("holder")
+                with subprocess.Popen(
+                    [sys.executable, str(GATE), "run", "--wait", "--",
+                     "cat", str(release)],
+                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ) as waiter:
+                    try:
+                        waiting = self.read_until(waiter, "gate: waiting")
+                        holder.stdin.close()
+                        stdout, stderr = waiter.communicate(timeout=60)
+                        self.assertEqual(waiter.returncode, 0, waiting + stderr)
+                        self.assertEqual(stdout, "released")
+                        self.assertRegex(waiting + stderr, r"admitted after \d+s\.")
+                        self.assertEqual(holder.wait(timeout=10), 0)
+                    finally:
+                        waiter.kill()
+            finally:
+                holder.kill()
 
     def waiter(self, name, log, env=None, gate_file=GATE):
         return subprocess.Popen([sys.executable, str(gate_file), "run", "--wait", "--name", name, "--",
