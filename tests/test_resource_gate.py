@@ -897,6 +897,55 @@ class GateProcessTest(unittest.TestCase):
         holder.wait()
         self.assertEqual(log.read_text().split(), ["older", "newer"])
 
+    def test_raising_slots_admits_a_queued_waiter_while_the_holder_still_runs(self):
+        for pool, key in (("heavy", "heavy_slots"), ("job", "job_slots")):
+            with self.subTest(pool=pool):
+                self.env["XDG_STATE_HOME"] = str(Path(self.directory.name) / f"state-{pool}")
+                self.limits(RELAXED, **{key: 1})
+                log = Path(self.directory.name) / f"raised-{pool}"
+                holder = subprocess.Popen([sys.executable, str(GATE), "run", "--pool", pool, "--name", "holder",
+                                           "--", "sleep", "60"],
+                                          env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                waiter = None
+                try:
+                    self.await_status("holder")
+                    waiter = subprocess.Popen([sys.executable, str(GATE), "run", "--pool", pool, "--wait", "--name",
+                                               "queued", "--", "sh", "-c", f"echo queued >> {log}"],
+                                              env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                              text=True)
+                    self.read_until(waiter, "gate: waiting")
+                    self.await_status(f"wait:{pool}")
+                    self.limits(RELAXED, **{key: 2})
+                    _, err = waiter.communicate(timeout=30)
+                    self.assertEqual(waiter.returncode, 0, err)
+                    self.assertEqual(log.read_text().split(), ["queued"])
+                    self.assertIsNone(holder.poll(), "the holder ended, so the raise was not what admitted the waiter")
+                finally:
+                    if waiter:
+                        waiter.kill()
+                        waiter.communicate()
+                    holder.kill()
+                    holder.wait()
+
+    def test_a_config_broken_while_queued_ends_the_wait_without_running(self):
+        holder = self.hold_slot()
+        ran = Path(self.directory.name) / "ran"
+        waiter = subprocess.Popen([sys.executable, str(GATE), "run", "--wait", "--", "touch", str(ran)],
+                                  env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            self.read_until(waiter, "gate: waiting")
+            (self.config / "config.json").write_text("{not json")
+            _, err = waiter.communicate(timeout=30)
+            self.assertEqual(waiter.returncode, gate.CONFIG_ERROR, err)
+            self.assertIn("is not valid JSON", err)
+            self.assertFalse(ran.exists())
+            self.assertNotIn("wait:heavy", self.gate("status").stdout + self.gate("status").stderr)
+        finally:
+            waiter.kill()
+            waiter.communicate()
+            holder.kill()
+            holder.wait()
+
     def test_timed_out_waiter_does_not_list_itself(self):
         holder = self.hold_slot()
         try:

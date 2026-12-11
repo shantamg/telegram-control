@@ -2850,6 +2850,19 @@ marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
 
+A waiter reads `config.json` again whenever the file changes (its inode, mtime
+or size), so a slot change or other limit change reaches a request that is
+already queued. Before this change, a waiter kept the limits it read when it
+started. On lovely-bot on 2026-12-11, `job_slots` went from 2 to 4 and
+`heavy_slots` from 4 to 6 while 9 requests waited. Those waiters still counted
+2 and 4. Because the oldest waiter goes first, newer requests that saw the new
+counts queued behind them, and the new slots sat idle until the queue drained.
+A config that becomes unusable while a request waits ends the wait with exit
+78 and runs nothing, the same as a new request. Verified by
+`test_raising_slots_admits_a_queued_waiter_while_the_holder_still_runs`
+(heavy and job pools; it fails on the old code) and
+`test_a_config_broken_while_queued_ends_the_wait_without_running`.
+
 ## The gate's hook is approved in Codex at install
 
 Codex runs a hook from a home's `hooks.json` only when that home's

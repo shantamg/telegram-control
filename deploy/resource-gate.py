@@ -1158,8 +1158,12 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     deadline = time.time() + max_wait if max_wait else None
     last_note = time.time()
     loaded = installed_version()
+    seen = config_identity()
     try:
         while deadline is None or time.time() < deadline:
+            if config_identity() != seen:
+                # Limits changed while queued (an operator raised the slots): wait on them, not on the ones read at start.
+                seen, cfg = config_identity(), settings()
             poll = float(cfg["wait_poll_s"])
             if job_deadline is not None:
                 time.sleep(min(poll, max(0, job_deadline - time.monotonic())))
@@ -1195,6 +1199,15 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
         return None
     finally:
         marker.unlink(missing_ok=True)
+
+
+def config_identity() -> tuple[int, int, int] | None:
+    """Which config.json is in place now, so a waiter rereads it only when it changed; None when there is none."""
+    try:
+        info = config_path().stat()
+    except OSError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
 
 
 def installed_version() -> tuple[int, int] | None:
