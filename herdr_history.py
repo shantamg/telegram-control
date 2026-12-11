@@ -81,6 +81,7 @@ def placement_labels(spaces, address):
 
 
 def provider_home(pid, provider):
+    """Return a resolved override, empty for the observed CLI default, or None if unknown."""
     key = PROVIDER_HOME[provider]
     try:
         if sys.platform.startswith("linux"):
@@ -101,7 +102,9 @@ def provider_home(pid, provider):
             path = matches[-1][1] if matches else ""
         else:
             return None
-        directory = Path(path) if path else Path.home() / f".{provider}"
+        if not path:
+            return ""
+        directory = Path(path)
         if directory.is_absolute():
             return directory.resolve()
     except (OSError, subprocess.SubprocessError):
@@ -121,7 +124,7 @@ def live_session_id(row):
     try:
         pid = agent_process(row["pid"], app, caller=None)
         config_dir = provider_home(pid, provider)
-        identity = provider_session_id(pid, app, row.get("labels") or {}, config_dir=config_dir)
+        identity = provider_session_id(pid, app, row.get("labels") or {}, config_dir=config_dir or None)
     except (OSError, subprocess.SubprocessError, StoreError):
         return None
     if isinstance(identity, str) and SESSION_ID.fullmatch(identity):
@@ -147,8 +150,9 @@ def record_sessions():
             if session[2] or old.get("agent.config_dir"):
                 labels["agent.config_dir"] = str(session[2]) if session[2] else ""
             default = (Path.home() / f".{session[0]}").resolve()
-            if session[2] == default or old.get("agent.personal_home"):
-                labels["agent.personal_home"] = session[1] if session[2] == default else ""
+            personal = session[2] in ("", default)
+            if personal or old.get("agent.personal_home"):
+                labels["agent.personal_home"] = session[1] if personal else ""
         changed = {key: value for key, value in labels.items() if old.get(key) != value}
         if changed:
             changes.append(("terminal.label", {"terminal": address, "labels": changed}))

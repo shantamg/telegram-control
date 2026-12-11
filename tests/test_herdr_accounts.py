@@ -415,6 +415,25 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(self.run_params()["env"],
                          {"CODEX_HOME": self.cwd, herdr_accounts.PINNED_HOME: self.cwd})
 
+    def test_resume_does_not_pin_cli_default_home(self):
+        root = Path(self.cwd)
+        with mock.patch.object(Path, "home", return_value=root):
+            for kind, key in (("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")):
+                default = root / f".{kind}"
+                default.mkdir()
+                account = root / f"account-{kind}"
+                account.mkdir()
+                for saved, expected in (
+                    ("", {herdr_accounts.PINNED_HOME: ""}),
+                    (str(default), {herdr_accounts.PINNED_HOME: ""}),
+                    (str(account), {key: str(account), herdr_accounts.PINNED_HOME: str(account)}),
+                ):
+                    with self.subTest(kind=kind, saved=saved):
+                        self.calls.clear()
+                        self.fake_core(self.closed(None, {"agent.kind": kind, "agent.config_dir": saved}), {})
+                        self.resume.resume("t1k")
+                        self.assertEqual(self.run_params()["env"], expected)
+
     def test_resume_starts_through_the_account_launcher(self):
         local = Path(self.cwd) / "home/.local/bin"
         local.mkdir(parents=True)

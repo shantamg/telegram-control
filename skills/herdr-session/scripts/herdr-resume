@@ -100,7 +100,13 @@ def resume(target, defer_foreign_parent=False):
     if parent:
         carried["agent.parent"] = parent
     environment = {}
-    if config_dir := labels.get("agent.config_dir"):
+    config_dir = labels.get("agent.config_dir")
+    if config_dir and Path(config_dir).is_absolute() and (
+        Path(config_dir).resolve() == (Path.home() / f".{kind}").resolve()
+    ):
+        # Older recorders stored the CLI default as an explicit override.
+        config_dir = ""
+    if config_dir:
         if not Path(config_dir).is_absolute() or not Path(config_dir).is_dir():
             raise HistoryError(f"The original {kind} configuration directory is unavailable.")
         carried["agent.config_dir"] = config_dir
