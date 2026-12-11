@@ -442,7 +442,7 @@ class ResumeTest(unittest.TestCase):
     def test_explicit_claude_default_home_round_trips(self):
         import herdr_history as history
 
-        root = Path(self.cwd)
+        root = Path(self.cwd).resolve()
         default = root / ".claude"
         default.mkdir()
         closed = self.closed(None, {"agent.kind": "claude"})

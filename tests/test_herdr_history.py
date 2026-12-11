@@ -50,9 +50,10 @@ class HistoryRecorderTest(unittest.TestCase):
 
     def test_records_provider_homes_with_exact_session(self):
         with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
             for kind, identity in (("claude", CLAUDE_ID), ("codex", CODEX_ID)):
-                default = Path(directory) / f".{kind}"
-                account = Path(directory) / f"account-{kind}"
+                default = root / f".{kind}"
+                account = root / f"account-{kind}"
                 saved_default = "" if kind == "claude" else str(default)
                 for environ, expected, personal in (
                     (b"HOME=/unused\0", saved_default, identity),
@@ -68,7 +69,7 @@ class HistoryRecorderTest(unittest.TestCase):
                         with patch.object(history, "rpc", side_effect=[
                             [{"result": {"terminals": [row]}}, {"result": {"value": {}}}],
                             [{"result": {}}],
-                        ]) as rpc, patch.object(Path, "home", return_value=Path(directory)), patch.object(
+                        ]) as rpc, patch.object(Path, "home", return_value=root), patch.object(
                             history.sys, "platform", "linux"
                         ), patch.object(Path, "read_bytes", return_value=environ), patch(
                             "herdr_telegram.agent_process", return_value=456
