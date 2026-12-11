@@ -76,6 +76,7 @@ DEFAULTS = {
     "long_hold_minutes": 30,
     "remote_time_limit_minutes": 30,
     "remote_order": [],  # machines `gate run --remote auto` tries in turn; empty: the one with most free slots
+    "remote_auto_exclude": [],  # machines `--remote auto` never picks, even from remote_order; `--remote M` still can
     "remote_memory_max": "2G",  # systemd MemoryMax and TasksMax of a remote run on this host
     "remote_tasks_max": 512,
     "wait_poll_s": 5,  # how often `gate run --wait` looks again
@@ -97,7 +98,7 @@ class ConfigError(Exception):
 
 NUMBER_KEYS = ("heavy_slots", "job_slots", "cpu_pressure_pct", "load_per_cpu", "min_mem_available_pct",
                "max_disk_used_pct", "long_hold_minutes", "remote_time_limit_minutes", "remote_tasks_max")
-NAME_LIST_KEYS = ("remote_order", "remote_repos")
+NAME_LIST_KEYS = ("remote_order", "remote_auto_exclude", "remote_repos")
 
 
 def gate_off() -> bool:
@@ -1505,16 +1506,21 @@ def pick_machine(wanted: str, prefer_browser: bool = False, *, quick: bool = Fal
     """Return the machine, explanation and whether local fallback is allowed.
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
-    machine with the most free heavy slots. For browser jobs, try free hosts advertising Chromium first."""
-    listed = settings()["remote_order"] if wanted == "auto" else []
-    order = [m for m in listed if m != HOST]
+    machine with the most free heavy slots. `auto` never picks a machine in `remote_auto_exclude`.
+    For browser jobs, try free hosts advertising Chromium first."""
+    cfg = settings()
+    excluded = set(cfg["remote_auto_exclude"]) if wanted == "auto" else set()
+    listed = cfg["remote_order"] if wanted == "auto" else []
+    order = [m for m in listed if m != HOST and m not in excluded]
+    skipped = " outside remote_auto_exclude" if excluded else ""
     if listed and not order:
-        return None, f"remote_order lists no machine but {HOST}", True
+        return None, f"remote_order lists no machine but {HOST}{skipped}", True
     candidates = order or (machines() if wanted == "auto" else [wanted])
     if candidates is None:
         return None, "could not read the connected machine list", False
+    candidates = [m for m in candidates if m not in excluded]
     if not candidates:
-        return None, "no other machine is connected", True
+        return None, f"no other machine is connected{skipped}", True
     with ThreadPoolExecutor(len(candidates)) as pool:
         found = dict(zip(candidates, pool.map(lambda m: probe(m, quick), candidates)))
     usable = {m: info for m, (info, _why) in found.items() if info}
@@ -1604,6 +1610,11 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
     workspace = worktree_payload()
+    excluded = settings()["remote_auto_exclude"] if args.remote == "auto" else []
+    if excluded:
+        names = ", ".join(excluded)
+        print(f"gate: --remote auto never picks {names} (remote_auto_exclude in {config_path()}); "
+              f"name one with --remote to run there.", file=sys.stderr)
     machine, note, local_fallback = pick_machine(args.remote, prefer_browser=args.needs == "browser")
     if machine is None and (args.remote != "auto" or not local_fallback):
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
@@ -1615,7 +1626,7 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
                 return None
             return lambda: ship_remote(args, text, workspace, target, detail)
 
-        retry = retry_remote if args.wait and any(m != HOST for m in settings()["remote_order"]) else None
+        retry = retry_remote if args.wait and any(m != HOST and m not in excluded for m in settings()["remote_order"]) else None
         fallback = (f"trying {HOST}'s gate and rechecking remotes while queued"
                     if retry else f"running on {HOST}'s gate instead")
         print(f"gate: no remote run ({note}); {fallback}.", file=sys.stderr)
