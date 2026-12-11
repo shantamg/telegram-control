@@ -257,10 +257,10 @@ def is_lease(lease: object) -> bool:
             and ("acquired" not in lease or number(lease["acquired"])))
 
 
-def leases() -> list[dict]:
+def leases(pattern: str = "*.json") -> list[dict]:
     """Live leases. A lease whose process died is reclaimed here."""
     found = []
-    for path in sorted(STATE.glob("*.json")):
+    for path in sorted(STATE.glob(pattern)):
         try:
             lease = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -327,12 +327,10 @@ def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | No
             available.append((slot, fd))
             if guest and len(available) == 1:
                 continue
-            if guest and local_waiters(leases(), cfg):
+            if guest and local_waiters(leases("wait-*.json"), cfg):
                 return None, ["local requests are waiting for the host's gate"]
             slot, fd = available[0]
             record["slot"] = slot
-            record["acquired"] = time.time()
-            write_json(STATE / f"{pool}-{slot}.json", record)
             del available[0]
             return fd, []
     finally:
@@ -347,26 +345,40 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Return (lock fd or -1 for slotless pools, refusal reasons)."""
     if pool != "spawn":
         stop_orphan_jobs(leases())
+    snap = snapshot()
     key = POOLS[pool]["slots"]
-    if key is not None:
-        STATE.mkdir(parents=True, exist_ok=True)
-    with ((STATE / f".{pool}-admission.lock").open("a") if key is not None else nullcontext()) as admission:
-        if admission is not None:
-            fcntl.flock(admission, fcntl.LOCK_EX)
-            cfg = settings()
-        reasons = overloads(snapshot(), cfg, pool)
+    if key is None:
+        reasons = overloads(snap, cfg, pool)
         if reasons:
             return None, reasons
-        if key is not None:
+        fd = -1
+    else:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with (STATE / f".{pool}-admission.lock").open("a") as admission:
+            try:
+                fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None, [f"another request is checking {pool} admission"]
+            cfg = settings()
+            reasons = overloads(snap, cfg, pool)
+            if reasons:
+                return None, reasons
             if not (pool == "heavy" and is_guest(record)):
                 reasons = queue_reasons(pool, record["pid"], cfg)
                 if reasons:
                     return None, reasons
-            return lock_slots(pool, int(cfg[key]), record, cfg)
-        if pool != "spawn":
-            record["acquired"] = time.time()
-            write_json(STATE / f"{pool}-{os.getpid()}.json", record)
-        return -1, []
+            fd, reasons = lock_slots(pool, int(cfg[key]), record, cfg)
+            if fd is None:
+                return None, reasons
+    if pool != "spawn":
+        record["acquired"] = time.time()
+        try:
+            write_json(STATE / f"{pool}-{record['slot'] or os.getpid()}.json", record)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            raise
+    return fd, []
 
 
 def polling(pid: int, cfg: dict) -> bool:
@@ -384,7 +396,7 @@ def local_waiters(held: list[dict], cfg: dict) -> int:
 
 def queue_reasons(pool: str, pid: int, cfg: dict) -> list[str]:
     """Waiters are admitted oldest first, so a request is refused while anyone older waits for the pool."""
-    waiting = sorted((lease for lease in leases() if lease["pool"] == f"wait:{pool}"
+    waiting = sorted((lease for lease in leases("wait-*.json") if lease["pool"] == f"wait:{pool}"
                       and (lease["pid"] == pid or polling(lease["pid"], cfg))),
                      key=lambda lease: (lease["started"], lease["pid"]))
     pids = [lease["pid"] for lease in waiting]

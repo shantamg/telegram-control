@@ -875,6 +875,35 @@ class GateProcessTest(unittest.TestCase):
             stopped.kill()
             stopped.communicate()
 
+    def test_a_waiter_stopped_inside_snapshot_does_not_hold_the_line(self):
+        root = Path(self.directory.name)
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        instrumented = root / "resource-gate.py"
+        instrumented.write_text(GATE.read_text().replace(
+            "def snapshot() -> dict:\n",
+            "def snapshot() -> dict:\n"
+            '    if (STATE / f"wait-{os.getpid()}.json").exists():\n'
+            '        print("stopping in snapshot", file=sys.stderr, flush=True)\n'
+            "        os.kill(os.getpid(), signal.SIGSTOP)\n",
+            1,
+        ))
+        ran = root / "ran"
+        with (state / "heavy-1.lock").open("a") as slot:
+            fcntl.flock(slot, fcntl.LOCK_EX)
+            stopped = subprocess.Popen([sys.executable, str(instrumented), "run", "--wait", "--", "false"],
+                                       env=self.env, stderr=subprocess.PIPE, text=True)
+            try:
+                self.read_until(stopped, "stopping in snapshot")
+                fcntl.flock(slot, fcntl.LOCK_UN)
+                newer = subprocess.run([sys.executable, str(GATE), "run", "--wait", "--max-wait", "6",
+                                        "--", "touch", str(ran)],
+                                       env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual((newer.returncode, ran.exists()), (0, True), newer.stderr)
+            finally:
+                stopped.kill()
+                stopped.communicate(timeout=10)
+
     def test_waiter_keeps_its_place_across_a_gate_update(self):
         home = Path(self.directory.name) / "home"
         installed = home / ".local/share/herdr-tools/resource-gate.py"
@@ -1100,6 +1129,18 @@ class GateProcessTest(unittest.TestCase):
                     fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     waiter.kill()
+
+    def test_max_wait_expires_while_admission_mutex_is_held(self):
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        state.mkdir(parents=True)
+        ran = Path(self.directory.name) / "ran"
+        with (state / ".heavy-admission.lock").open("a") as mutex:
+            fcntl.flock(mutex, fcntl.LOCK_EX)
+            waiter = subprocess.run([sys.executable, str(GATE), "run", "--wait", "--max-wait", "1",
+                                     "--", "touch", str(ran)], env=self.env, capture_output=True,
+                                    text=True, timeout=5)
+        self.assertEqual((waiter.returncode, ran.exists()), (gate.REFUSED, False), waiter.stderr)
+        self.assertFalse(list(state.glob("wait-*.json")))
 
     def test_timed_out_waiter_does_not_list_itself(self):
         holder = self.hold_slot()
