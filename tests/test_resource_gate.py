@@ -532,7 +532,7 @@ class GateProcessTest(unittest.TestCase):
         self.directory.cleanup()
 
     def limits(self, values, **extra):
-        (self.config / "config.json").write_text(json.dumps({**FAST_WAITS, **values, **extra}))
+        gate.write_json(self.config / "config.json", {**FAST_WAITS, **values, **extra})
 
     def gate(self, *args, stdin=None):
         return subprocess.run([sys.executable, str(GATE), *args], env=self.env, input=stdin,
@@ -945,6 +945,109 @@ class GateProcessTest(unittest.TestCase):
             waiter.communicate()
             holder.kill()
             holder.wait()
+
+    def test_invalid_config_during_poll_prevents_admission(self):
+        self.assert_invalid_config_at_wake()
+
+    def test_invalid_config_at_max_wait_wins_over_timeout(self):
+        self.assert_invalid_config_at_wake(max_wait=0.1)
+
+    def test_invalid_config_at_job_deadline_wins_over_expiry(self):
+        self.assert_invalid_config_at_wake(job_lifetime=0.1)
+
+    def assert_invalid_config_at_wake(self, max_wait=None, job_lifetime=None):
+        self.limits(OVERLOADED, min_mem_available_pct=101)
+        pool = "job" if job_lifetime else "heavy"
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        record = gate.lease_record(pool, "queued", "true")
+        if job_lifetime:
+            record.update(job_control="control-queued", terminal="")
+        clock = [100.0]
+        record["started"] = clock[0]
+
+        def sleep(seconds):
+            (self.config / "config.json").write_text("{not json")
+            clock[0] += seconds
+
+        with (unittest.mock.patch.object(gate, "STATE", state),
+              unittest.mock.patch.object(gate, "CONFIG", self.config),
+              unittest.mock.patch.object(gate, "overloads", return_value=["still busy"] if max_wait else []),
+              unittest.mock.patch.object(gate.time, "sleep", side_effect=sleep),
+              unittest.mock.patch.object(gate.time, "time", side_effect=lambda: clock[0]),
+              unittest.mock.patch.object(gate.time, "monotonic", side_effect=lambda: clock[0]),
+              self.assertRaisesRegex(gate.ConfigError, "is not valid JSON")):
+            fd = gate.wait_for(pool, record, gate.settings(), ["busy"], max_wait, "true",
+                               job_deadline=clock[0] + job_lifetime if job_lifetime else None)
+            if fd is not None:
+                os.close(fd)
+        self.assertFalse(list(state.glob("*.json")))
+
+    def test_invalid_config_during_remote_probe_discards_ready_remote(self):
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        record = gate.lease_record("heavy", "queued", "true")
+        ship = unittest.mock.Mock(return_value=0)
+
+        def retry_remote():
+            (self.config / "config.json").write_text("{not json")
+            return ship
+
+        with (unittest.mock.patch.object(gate, "STATE", state),
+              unittest.mock.patch.object(gate, "CONFIG", self.config),
+              unittest.mock.patch.object(gate, "overloads", return_value=["busy"]),
+              self.assertRaisesRegex(gate.ConfigError, "is not valid JSON")):
+            result = gate.wait_for("heavy", record, gate.settings(), ["busy"], 3, "true", retry_remote)
+            if callable(result):
+                result()
+        ship.assert_not_called()
+        self.assertFalse(list(state.glob("wait-*.json")))
+
+    def test_lowering_slots_counts_a_holder_above_the_new_limit_and_preserves_fifo(self):
+        self.limits(RELAXED, heavy_slots=2)
+        log = Path(self.directory.name) / "order"
+        state = Path(self.env["XDG_STATE_HOME"]) / "resource-gate"
+        processes = []
+        try:
+            first = self.hold_slot()
+            processes.append(first)
+            second = subprocess.Popen([sys.executable, str(GATE), "run", "--name", "second-holder",
+                                       "--", "sleep", "30"], env=self.env)
+            processes.append(second)
+            self.await_status("second-holder")
+            older = self.waiter("older", log)
+            processes.append(older)
+            self.await_status("older")
+            newer = self.waiter("newer", log)
+            processes.append(newer)
+            self.await_status("newer")
+            self.limits(RELAXED, heavy_slots=1)
+            first.terminate()
+            first.wait(timeout=10)
+            self.assertTrue((state / "heavy-2.json").exists())
+            marker = state / f"wait-{older.pid}.json"
+            # Wait for two polls with the lowered limit before releasing slot 2.
+            previous = marker.stat().st_mtime_ns
+            deadline = time.monotonic() + 5
+            for _ in range(2):
+                while time.monotonic() < deadline:
+                    self.assertFalse(log.exists(), "a waiter ran while slot 2 was still held")
+                    current = marker.stat().st_mtime_ns
+                    if current != previous:
+                        previous = current
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("queued waiter stopped polling")
+            second.terminate()
+            second.wait(timeout=10)
+            for waiter in (older, newer):
+                _, err = waiter.communicate(timeout=10)
+                self.assertEqual(waiter.returncode, 0, err)
+            self.assertEqual(log.read_text().split(), ["older", "newer"])
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.terminate()
+                process.communicate(timeout=10)
 
     def test_timed_out_waiter_does_not_list_itself(self):
         holder = self.hold_slot()

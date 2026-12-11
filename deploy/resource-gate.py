@@ -303,18 +303,28 @@ def is_guest(record: dict) -> bool:
 def take_slot(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Lock a slot and, for a guest, prove there is another free slot before admitting it."""
     STATE.mkdir(parents=True, exist_ok=True)
-    # Local admissions must not see a guest's temporary lock on the spare slot.
-    with ((STATE / ".heavy-admission.lock").open("a") if pool == "heavy" else nullcontext()) as admission:
-        if admission is not None:
-            fcntl.flock(admission, fcntl.LOCK_EX)
+    # Serialize slot selection, including a guest's temporary lock on the spare slot.
+    with (STATE / f".{pool}-admission.lock").open("a") as admission:
+        fcntl.flock(admission, fcntl.LOCK_EX)
         return lock_slots(pool, slots, record, cfg)
 
 
 def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     guest = pool == "heavy" and is_guest(record)
+    # A holder keeps its lock when the configured range shrinks. Charge those
+    # locks against capacity even though their slot numbers are out of range.
+    outside = 0
+    for path in STATE.glob(f"{pool}-*.lock"):
+        suffix = path.stem.removeprefix(f"{pool}-")
+        if suffix.isdecimal() and int(suffix) > slots:
+            with path.open("r+") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    outside += 1
     available = []
     try:
-        for slot in range(1, slots + 1):
+        for slot in range(1, slots - outside + 1):
             fd = os.open(STATE / f"{pool}-{slot}.lock", os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1155,23 +1165,23 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
-    deadline = time.time() + max_wait if max_wait else None
+    deadline = time.monotonic() + max_wait if max_wait else None
     last_note = time.time()
     loaded = installed_version()
-    seen = config_identity()
+    refused_cfg = cfg
     try:
-        while deadline is None or time.time() < deadline:
-            if config_identity() != seen:
-                # Limits changed while queued (an operator raised the slots): wait on them, not on the ones read at start.
-                seen, cfg = config_identity(), settings()
+        while True:
             poll = float(cfg["wait_poll_s"])
-            if job_deadline is not None:
-                time.sleep(min(poll, max(0, job_deadline - time.monotonic())))
-                if time.monotonic() >= job_deadline:
-                    tell_job_holder(record, "maximum lifetime expired while waiting")
-                    return None
-            else:
-                time.sleep(poll)
+            for limit in (deadline, job_deadline):
+                if limit is not None:
+                    poll = min(poll, max(0, limit - time.monotonic()))
+            time.sleep(poll)
+            cfg = settings()
+            if job_deadline is not None and time.monotonic() >= job_deadline:
+                tell_job_holder(record, "maximum lifetime expired while waiting")
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             if job_deadline is None and loaded and installed_version() != loaded:
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
@@ -1179,6 +1189,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             marker.touch()  # heartbeat: a stopped waiter stops touching and loses its place (queue_reasons)
             fd, reasons = admit(pool, record, cfg)
+            refused_cfg = cfg
             if record.get("job_control") and job_stop_path(record).exists():
                 if fd is not None:
                     (STATE / f"{pool}-{record['slot']}.json").unlink(missing_ok=True)
@@ -1188,26 +1199,20 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
                 return fd
-            if retry_remote and (deadline is None or time.time() < deadline):
+            if retry_remote and (deadline is None or time.monotonic() < deadline):
                 ready = retry_remote()
-                if ready is not None and (deadline is None or time.time() < deadline):
+                cfg = settings()
+                if ready is not None and cfg == refused_cfg and (deadline is None or time.monotonic() < deadline):
                     return ready
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
+        if cfg != refused_cfg:
+            reasons = ["the maximum wait elapsed as the gate settings changed"]
         print(refusal(pool, reasons, command, cfg), file=sys.stderr)
         return None
     finally:
         marker.unlink(missing_ok=True)
-
-
-def config_identity() -> tuple[int, int, int] | None:
-    """Which config.json is in place now, so a waiter rereads it only when it changed; None when there is none."""
-    try:
-        info = config_path().stat()
-    except OSError:
-        return None
-    return info.st_ino, info.st_mtime_ns, info.st_size
 
 
 def installed_version() -> tuple[int, int] | None:
@@ -2576,6 +2581,8 @@ def main() -> int:
     try:
         return args.func(args)
     except ConfigError as exc:
+        if os.environ.get("GATE_WAIT_SINCE"):
+            (STATE / f"wait-{os.getpid()}.json").unlink(missing_ok=True)
         print(exc, file=sys.stderr)
         return CONFIG_ERROR
 

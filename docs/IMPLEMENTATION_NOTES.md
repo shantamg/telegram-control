@@ -2850,18 +2850,22 @@ marker is older than 30 s, so a waiter that is suspended (Ctrl-Z, SIGSTOP) or
 hung loses its place instead of blocking everyone behind it. When it resumes,
 its next touch puts it back at its original position.
 
-A waiter reads `config.json` again whenever the file changes (its inode, mtime
-or size), so a slot change or other limit change reaches a request that is
-already queued. Before this change, a waiter kept the limits it read when it
-started. On lovely-bot on 2026-12-11, `job_slots` went from 2 to 4 and
-`heavy_slots` from 4 to 6 while 9 requests waited. Those waiters still counted
-2 and 4. Because the oldest waiter goes first, newer requests that saw the new
-counts queued behind them, and the new slots sat idle until the queue drained.
-A config that becomes unusable while a request waits ends the wait with exit
-78 and runs nothing, the same as a new request. Verified by
-`test_raising_slots_admits_a_queued_waiter_while_the_holder_still_runs`
-(heavy and job pools; it fails on the old code) and
-`test_a_config_broken_while_queued_ends_the_wait_without_running`.
+A waiter reads `config.json` after each sleep, before checking deadlines,
+re-executing updated code, or attempting admission. Before waiters reloaded
+settings, lovely-bot raised `job_slots` from 2 to 4 and `heavy_slots` from 4
+to 6 on 2026-12-11 while nine requests waited. The oldest requests still
+counted 2 and 4 and kept new arrivals queued behind them. When a limit drops,
+existing holders keep their locks and count toward the new limit even when
+their slot numbers are above it. Waiters take free capacity in queue order.
+
+An unusable config ends the wait with exit 78, including at the maximum-wait
+or job-lifetime boundary. Remote retries validate the local config again
+after probing and use the result only if the settings still match. A
+maximum-wait refusal uses the current config and drops the previous refusal
+reason if its settings changed. The resource-gate suite covers slot raises
+in both pools, a slot reduction with slot 2 still occupied and two FIFO
+waiters, invalid config after a poll and at both deadlines, remote retry,
+and queue order across a gate update.
 
 ## The gate's hook is approved in Codex at install
 
