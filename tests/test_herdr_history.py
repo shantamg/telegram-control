@@ -48,13 +48,15 @@ class HistoryRecorderTest(unittest.TestCase):
             self.assertIsNone(history.live_session_id(row))
 
 
-    def test_records_unset_provider_home_as_default_with_exact_session(self):
+    def test_records_provider_homes_with_exact_session(self):
         with tempfile.TemporaryDirectory() as directory:
             for kind, identity in (("claude", CLAUDE_ID), ("codex", CODEX_ID)):
                 default = Path(directory) / f".{kind}"
                 account = Path(directory) / f"account-{kind}"
+                saved_default = "" if kind == "claude" else str(default)
                 for environ, expected, personal in (
-                    (b"HOME=/unused\0", "", identity),
+                    (b"HOME=/unused\0", saved_default, identity),
+                    (f"{history.PROVIDER_HOME[kind]}={default}\0".encode(), saved_default, identity),
                     (f"{history.PROVIDER_HOME[kind]}={account}\0".encode(), str(account), ""),
                 ):
                     with self.subTest(kind=kind, expected=expected):

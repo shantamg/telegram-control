@@ -2492,22 +2492,24 @@ binding refuses the launch with the ai-accounts error. Templates run on the
 target host, so `herdr-spawn`, including `--on`, gets the same behavior. `install`
 prefixes the host's own `claude.md` template command with `herdr-account
 claude`, once, and saves the original as `claude.md.before-herdr-account`.
-The history recorder reads the provider home override from the process and
-records `agent.config_dir`. An unset override is recorded as the empty
-(default-home) value, clearing any stale directory label while retaining
+The history recorder reads the provider home from the process and records
+`agent.config_dir`. For Claude, a home equal to the CLI default is recorded
+as empty, clearing any stale directory label while retaining
 `agent.personal_home` for the verified session.
 
 A resumed conversation must reopen in the home it was recorded in, not in the
 directory's current binding. `herdr-resume` passes `HERDR_AGENT_HOME` with the
 recorded directory, or empty for the CLI default when no directory was
-recorded. Legacy directory labels that resolve to the CLI default are treated
-as empty as well. This matters for Claude: explicitly setting
+recorded. Legacy Claude directory labels that resolve to the CLI default are
+treated as empty as well. Explicitly setting
 `CLAUDE_CONFIG_DIR` to `~/.claude` changes its global configuration file from
 `~/.claude.json` to `~/.claude/.claude.json`. Both provider launchers apply the
 pin instead of the current binding and remove it from the agent's environment.
-Named account homes retain their explicit provider overrides. Focused recorder
-and resume tests verify both providers' default and account homes, including
-legacy default labels. Tests also cover bound, unbound, null, pinned,
+Named account homes retain their explicit provider overrides. Codex default
+home records still retain their explicit pin and file-backed credential store
+option, preserving existing resume behavior. Focused recorder and resume tests
+verify Claude default and account homes, including legacy default labels, and
+the unchanged Codex resume environment and flags. Tests also cover bound, unbound, null, pinned,
 `-C` and broken bindings, the template rewrite and the resume environment.
 Checked by hand in the HFS-bound scheduler4 and plate-capture checkouts and an
 unbound directory.

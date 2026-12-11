@@ -101,10 +101,10 @@ def resume(target, defer_foreign_parent=False):
         carried["agent.parent"] = parent
     environment = {}
     config_dir = labels.get("agent.config_dir")
-    if config_dir and Path(config_dir).is_absolute() and (
-        Path(config_dir).resolve() == (Path.home() / f".{kind}").resolve()
+    if kind == "claude" and config_dir and Path(config_dir).is_absolute() and (
+        Path(config_dir).resolve() == (Path.home() / ".claude").resolve()
     ):
-        # Older recorders stored the CLI default as an explicit override.
+        # Older recorders stored the Claude default as an explicit override.
         config_dir = ""
     if config_dir:
         if not Path(config_dir).is_absolute() or not Path(config_dir).is_dir():
