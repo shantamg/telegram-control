@@ -17,6 +17,7 @@ ADDRESS = re.compile(r"t[0-9a-z]+")
 SESSION_ID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 PROVIDERS = {"codex": "codex", "claude-code": "claude", "claude": "claude"}
 PROVIDER_HOME = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}
+EXPLICIT_HOME_LABEL = "agent.config_dir_explicit"
 PLACEMENT_LABELS = ("agent.space_id", "agent.space_name", "agent.tab_id", "agent.tab_name")
 
 
@@ -81,6 +82,7 @@ def placement_labels(spaces, address):
 
 
 def provider_home(pid, provider):
+    """Resolve the observed home; empty means Claude default, None means unknown."""
     key = PROVIDER_HOME[provider]
     try:
         if sys.platform.startswith("linux"):
@@ -101,6 +103,8 @@ def provider_home(pid, provider):
             path = matches[-1][1] if matches else ""
         else:
             return None
+        if provider == "claude" and not path:
+            return ""
         directory = Path(path) if path else Path.home() / f".{provider}"
         if directory.is_absolute():
             return directory.resolve()
@@ -121,7 +125,7 @@ def live_session_id(row):
     try:
         pid = agent_process(row["pid"], app, caller=None)
         config_dir = provider_home(pid, provider)
-        identity = provider_session_id(pid, app, row.get("labels") or {}, config_dir=config_dir)
+        identity = provider_session_id(pid, app, row.get("labels") or {}, config_dir=config_dir or None)
     except (OSError, subprocess.SubprocessError, StoreError):
         return None
     if isinstance(identity, str) and SESSION_ID.fullmatch(identity):
@@ -144,14 +148,19 @@ def record_sessions():
         labels = placement_labels(spaces, address)
         if session is not None:
             labels.update({"agent.kind": session[0], "agent.session": session[1]})
-            default = (Path.home() / f".{session[0]}").resolve()
             config_dir = session[2]
-            if session[0] == "claude" and config_dir == default:
-                config_dir = None
-            if config_dir or old.get("agent.config_dir"):
-                labels["agent.config_dir"] = str(config_dir) if config_dir else ""
-            if session[2] == default or old.get("agent.personal_home"):
-                labels["agent.personal_home"] = session[1] if session[2] == default else ""
+            # An unreadable environment must not erase a known Claude override
+            # for the same conversation. A new session cannot use its old pin.
+            if not (session[0] == "claude" and config_dir is None and old.get("agent.session") == session[1]):
+                default = (Path.home() / f".{session[0]}").resolve()
+                if config_dir or old.get("agent.config_dir"):
+                    labels["agent.config_dir"] = str(config_dir) if config_dir else ""
+                explicit = session[0] == "claude" and bool(config_dir)
+                if explicit or old.get(EXPLICIT_HOME_LABEL):
+                    labels[EXPLICIT_HOME_LABEL] = session[1] if explicit else ""
+                personal = config_dir in ("", default)
+                if personal or old.get("agent.personal_home"):
+                    labels["agent.personal_home"] = session[1] if personal else ""
         changed = {key: value for key, value in labels.items() if old.get(key) != value}
         if changed:
             changes.append(("terminal.label", {"terminal": address, "labels": changed}))
