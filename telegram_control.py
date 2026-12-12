@@ -2022,8 +2022,11 @@ def send_outbox_message(
             if (
                 message.method == "editMessageText"
                 and "message is not modified" in error.lower()
+            ) or (
+                message.method == "editForumTopic"
+                and "topic_not_modified" in error.lower()
             ):
-                # Telegram already shows exactly this content, typically
+                # Telegram already shows exactly this content (or topic name), typically
                 # because a previous attempt was applied but its
                 # acknowledgment was lost. Completing normally keeps retries
                 # convergent and lets durable post-acknowledgment effects

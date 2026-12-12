@@ -5247,7 +5247,11 @@ class DurableStore:
         expected_display_name: str,
         new_display_name: str,
         now: Optional[float] = None,
+        on_renamed: Optional[Callable[[SurfaceBinding], None]] = None,
     ) -> SurfaceBinding:
+        """Record a topic's new name. `on_renamed` runs inside the same
+        transaction, so whatever it writes (a queued edit) commits with the
+        name or not at all."""
         name = new_display_name.strip()
         if (
             not name
@@ -5321,6 +5325,8 @@ class DurableStore:
                 (int(binding_id),),
             ).fetchone()
             binding = self._surface_binding_from_row(row)
+            if on_renamed is not None:
+                on_renamed(binding)
             self.connection.execute("COMMIT")
             return binding
         except BaseException:

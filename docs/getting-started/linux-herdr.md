@@ -247,7 +247,7 @@ renews, naming the terminal: `link --lead --terminal tN` and
 Telegram prints that there is nothing to do and exits 0). A new lead topic is
 named `<desk> lead`; `herdr-telegram rename [--name NAME]` renames the
 caller's linked topic, and `rename --lead --terminal tN` a lead's, through the
-receiver's own `editForumTopic`.
+service's outbox (it reads no token).
 
 ### Alerts from unattended jobs
 

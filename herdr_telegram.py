@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import time
+import unicodedata
 
 import detached_worker
 import helper_paths
@@ -878,9 +879,16 @@ TOPIC_NAME_LIMIT = 128
 
 
 def topic_name(title: str) -> str:
+    """Fold whitespace to single spaces; refuse any other control character.
+
+    Checked before anything is created, queued or recorded, so Telegram and
+    the store never see a name the other would refuse.
+    """
     name = " ".join(title.split())
     if not name or len(name) > TOPIC_NAME_LIMIT:
         raise StoreError("Choose a Telegram topic name of 1 to 128 characters.")
+    if any(unicodedata.category(character) == "Cc" for character in name):
+        raise StoreError("A Telegram topic name cannot contain a control character.")
     return name
 
 
@@ -1155,33 +1163,43 @@ def link_lead_topic(
     return binding
 
 
-def rename_topic(store: DurableStore, terminal: Terminal, title: str) -> SurfaceBinding:
-    """Rename the topic linked to this session with editForumTopic, then record the name.
+def rename_topic(store: DurableStore, terminal: Terminal, title: str, *, lead: bool = False) -> SurfaceBinding:
+    """Record the new name and queue editForumTopic for the outbox sender, in one transaction.
 
-    Renaming to the current name changes nothing and calls nothing.
-    Telegram's TOPIC_NOT_MODIFIED (the name was set and its answer lost)
-    counts as done. A lead topic still held by an earlier lead session is
-    not this session's to rename: `link --lead` takes it over first.
+    This reads no token and calls no API: the service's own sender, which
+    holds the token, makes the edit, in order with the topic's other calls,
+    and counts Telegram's TOPIC_NOT_MODIFIED as done. Renaming to the
+    current name changes nothing. With `lead`, only the topic recorded as
+    the desk's lead topic is renamed, and only by the session holding it: a
+    lead topic still held by an earlier lead session is taken over first
+    with `link --lead`.
     """
     name = topic_name(title)
-    binding = find_linked_topic(store, terminal)
-    if binding is None:
-        raise StoreError(
-            "No Telegram topic is linked to this session."
-            + (" Run herdr-telegram link --lead first: it takes over the desk's lead topic." if is_lead(terminal) else "")
-        )
+    take_over = " Run herdr-telegram link --lead first: it takes over the desk's lead topic."
+    if lead:
+        if not is_lead(terminal):
+            raise StoreError("This session is not a desk lead (Herdr label role=lead with a desk).")
+        binding = active_lead_binding(store, terminal)
+        if binding is None or binding.target_id != terminal.target_id:
+            raise StoreError("This session does not hold the desk's lead topic." + take_over)
+    else:
+        binding = find_linked_topic(store, terminal)
+        if binding is None:
+            raise StoreError("No Telegram topic is linked to this session." + (take_over if is_lead(terminal) else ""))
     if binding.display_name == name:
         return binding
-    try:
-        bridge.api_call(
-            bridge.read_token(), "editForumTopic",
-            chat_id=binding.chat_id, message_thread_id=binding.message_thread_id, name=name,
+    prefix = f"herdr-topic:{binding.binding_id}"
+
+    def queue_edit(_: SurfaceBinding) -> None:
+        store.enqueue_api_call(
+            f"{prefix}:rename:{time.time_ns()}", "editForumTopic",
+            {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id, "name": name},
+            serialize_key=prefix,
         )
-    except bridge.BridgeError as exc:
-        if "TOPIC_NOT_MODIFIED" not in str(exc):
-            raise
+
     return store.rename_surface_binding(
         binding.binding_id, binding.chat_id, binding.message_thread_id, binding.display_name, name,
+        on_renamed=queue_edit,
     )
 
 
@@ -2023,7 +2041,7 @@ def handle_action(
     if action == "rename":
         if outbound_only:
             raise StoreError("This outbound-only session can only post; rename its topic in Telegram.")
-        binding = rename_topic(store, terminal, request.get("name") or "")
+        binding = rename_topic(store, terminal, request.get("name") or "", lead=bool(request.get("lead")))
         return {"topic": binding.display_name, "url": detached_worker.telegram_topic_url(binding), "rename": "done"}
     if action == "reply":
         answer = request["text"]
@@ -2418,7 +2436,8 @@ def main() -> int:
             if not args.name and not is_lead(terminal):
                 raise StoreError("Pass --name for the topic.")
             request["name"] = topic_name(args.name or lead_topic_name(terminal))
-            request.pop("lead", None)
+            # The default name is the lead topic's, so a rename without --name is the lead topic's.
+            request["lead"] = bool(args.lead or not args.name)
         elif args.command == "handover" and not is_lead(terminal):
             raise StoreError("Only a desk lead session can take over a lead topic.")
         if args.command in {"reply", "voice", "text", "ask"}:

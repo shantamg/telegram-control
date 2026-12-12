@@ -3213,25 +3213,43 @@ CLI defaults the lead's name, adds the older-hub note, and refuses `--lead`,
 a missing `--name` and `handover` outside a lead. Nothing was run against a
 real receiver.
 
-**`rename`** (2026-12-11, owner's request from Lovely's topic) renames the
-topic linked to the calling session: `rename_topic` finds the session's one
-active binding, calls `editForumTopic` on the receiver with its own bot
-client, then `rename_surface_binding` records the name (guarded on the old
-name; a `surface_renamed` event). The same name again calls nothing;
-Telegram's `TOPIC_NOT_MODIFIED` (an applied rename whose answer was lost)
-counts as done; any other error records nothing. A lead whose desk topic is
-still bound to an earlier session is told to `link --lead` first, since the
-topic is not yet its own. `--name` is optional for a lead (`<desk> lead`);
-`rename --lead --terminal tN` is the explicit path `desk` uses, refused for a
-non-lead like the others. Outbound-only sessions are refused. A hub without
-the action answers "Unsupported Herdr action.", which the CLI turns into "an
-older Telegram Control without rename. Nothing was renamed." Takeover and
-`handover` keep the topic's current name. Verified with
-`tests/test_herdr_telegram.py` (`HerdrLeadTopicTests`, fake Bot API): the
-edit's chat, thread and name, the recorded name surviving a takeover, the
-no-op, not-modified and failure paths, name limits, the not-yet-held lead,
-worker and outbound refusals, and the CLI's desk-name default, older-hub
-message and `--terminal` refusals. Not run against the real bot.
+**`rename`** (2026-12-11, owner's request from Lovely's topic) renames a
+session's topic. `topic_name` folds whitespace and refuses 0 or more than 128
+characters and any other control character (Unicode `Cc`), in the CLI before
+the hub is asked and again on the receiver. `rename_topic` then reads no
+token and calls no API: one `rename_surface_binding` transaction records the
+name (guarded on the old name; a `surface_renamed` event) and, through its
+`on_renamed` hook, queues `editForumTopic` in the outbox (operation
+`herdr-topic:<binding>:rename:<ns>`, serialized with the topic's other calls).
+The running sender, which already holds the token, makes the edit, so the
+name and the queued edit commit together or not at all, and nothing can reach
+Telegram that the store refused. The sender counts `TOPIC_NOT_MODIFIED` as
+done, like "message is not modified"; an older sender retries it and then
+dead-letters it, which leaves the right name. The same name again queues
+nothing. With `lead` (`--lead`, or no `--name`, since the default name is the
+lead topic's) the receiver renames only the binding recorded as that desk's
+lead topic (`active_lead_binding`), and only for the session holding it;
+otherwise it refuses with "does not hold the desk's lead topic … link --lead
+first", even when that terminal holds an ordinary topic. Without `lead` it
+renames the session's one linked topic. `rename --lead --terminal tN` is the
+explicit path `desk` uses, refused for a non-lead like the others.
+Outbound-only sessions are refused. A hub without the action answers
+"Unsupported Herdr action.", which the CLI turns into "an older Telegram
+Control without rename. Nothing was renamed." Takeover and `handover` keep
+the topic's current name.
+
+Verifier t2pt's three findings on bd6f69f (`--lead` renamed an ordinary topic
+held by the lead terminal; the receiver read the bot token itself; a control
+byte reached the API before the store refused it) each have a test that
+failed on bd6f69f: `HerdrLeadTopicTests` (`rename` patches `read_token` and
+`api_call` to raise, so any token read or direct call fails), and
+`DurableStoreTests.test_topic_rename_already_applied_completes_instead_of_retrying`
+for the sender. Also covered: the queued edit's chat, thread and name,
+back-and-forth renames each queued, the name surviving a takeover, the no-op,
+name limits, the CLI's desk-name default, `lead` in the hub request, a control
+byte stopping before the hub, a hub-less CLI rename reading no token, the
+older-hub message and `--terminal` refusals. Fake Bot API only; not run
+against the real bot.
 
 **Why Lovely's topic stayed on the old session (2026-12-11).** Not `desk
 renew` (its last Lovely renewal was 2026-12-05, t3t to t54, and that one runs
