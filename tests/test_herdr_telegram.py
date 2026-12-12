@@ -1579,20 +1579,21 @@ class HerdrLeadTopicTests(unittest.TestCase):
         self.assertEqual(methods, ["getChat", "createForumTopic"])
         self.assertTrue(result["lead"])
         binding = self.binding(self.lead_binding_id())
-        self.assertEqual((binding.chat_id, binding.display_name), (-1003, "tooling-lead"))
+        # Named after the desk, never the session.
+        self.assertEqual((binding.chat_id, binding.display_name), (-1003, "tooling lead"))
         self.assertIn("lead topic of the desk", self.texts()[0])
         state = handoff.read_state(self.store, f"herdr-lead::{self.desk}")
         self.assertEqual(state, {"binding_id": binding.binding_id, "machine": "", "desk": str(self.desk),
                                  "lead": "tooling-lead"})
         again, methods = self.link(first)
-        self.assertEqual((methods, again["topic"]), ([], "tooling-lead"))
+        self.assertEqual((methods, again["topic"]), ([], "tooling lead"))
         # Another desk's lead gets its own topic.
         other_desk = self.root / "desks" / "hq"
-        other = self.lead("t2", "two", desk=other_desk, name="hq")
+        other = self.lead("t2", "two", desk=other_desk, name="hq-lead-renew")
         _, methods = self.link(other)
         self.assertEqual(methods, ["getChat", "createForumTopic"])
         self.assertEqual(len(handoff.lead_states(self.store)), 2)
-        self.assertEqual(self.binding(max(handoff.lead_states(self.store))).display_name, "hq (lead)")
+        self.assertEqual(self.binding(max(handoff.lead_states(self.store))).display_name, "hq lead")
 
     def test_a_new_lead_session_takes_over_the_topic_after_restart_resume_or_clear(self):
         old = self.lead("t1", "one", created=1)
@@ -1616,6 +1617,182 @@ class HerdrLeadTopicTests(unittest.TestCase):
             self.link(renewed)
         self.assertEqual(self.binding(binding_id).target_id, "t9:renewal")
         self.assertEqual(len(handoff.lead_states(self.store)), 1)
+
+    def rename(self, terminal, name, *, lead=False):
+        """The receiver's rename: it reads no token and calls no API; the outbox sender edits the topic."""
+        request = {"action": "rename", "name": name, **({"lead": True} if lead else {})}
+        with patch.object(handoff.bridge, "read_token", side_effect=AssertionError("token read")), patch.object(
+            handoff.bridge, "api_call", side_effect=AssertionError("direct Telegram call"),
+        ):
+            return handoff.handle_action(self.store, terminal, request)
+
+    def edits(self):
+        return [
+            json.loads(row["params_json"])
+            for row in self.store.connection.execute(
+                "SELECT params_json FROM outbox_messages WHERE method = 'editForumTopic' ORDER BY message_id"
+            )
+        ]
+
+    def test_rename_queues_the_edit_and_records_the_name_together(self):
+        old = self.lead("t1", "one", created=1, name="tooling-lead-renew")
+        self.link(old)
+        binding = self.binding(self.lead_binding_id())
+        result = self.rename(old, "  tooling   lead ", lead=True)
+        self.assertEqual((result["topic"], result["rename"]), ("tooling lead", "done"))
+        # Already named so: nothing is queued.
+        self.assertEqual(self.edits(), [])
+        self.rename(old, "Tooling, the desk", lead=True)
+        scope = {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id}
+        self.assertEqual(self.edits(), [{**scope, "name": "Tooling, the desk"}])
+        self.assertEqual(self.binding(binding.binding_id).display_name, "Tooling, the desk")
+        # Back and forth: each rename is its own edit, delivered in order.
+        self.rename(old, "tooling lead", lead=True)
+        self.rename(old, "Tooling, the desk", lead=True)
+        self.assertEqual([edit["name"] for edit in self.edits()],
+                         ["Tooling, the desk", "tooling lead", "Tooling, the desk"])
+        # The name stays with the desk's topic when the next lead takes it over.
+        self.end(old)
+        renewed = self.lead("t2", "two", created=2, name="tooling-lead-renew-2")
+        self.assertEqual(self.link(renewed)[0]["topic"], "Tooling, the desk")
+        for bad in ("", "   ", "x" * 129):
+            with self.assertRaisesRegex(StoreError, "1 to 128"):
+                self.rename(renewed, bad, lead=True)
+
+    def test_a_control_byte_is_refused_before_anything_is_queued_or_recorded(self):
+        old = self.lead("t1", "one", created=1)
+        self.link(old)
+        binding = self.binding(self.lead_binding_id())
+        for bad in ("tool\x01ing", "\x1b[31mred", "lead\x7f", "x\x9by", "a\x00b"):
+            with self.assertRaisesRegex(StoreError, "control character"), patch.object(
+                handoff.bridge, "api_call", side_effect=AssertionError("direct Telegram call"),
+            ):
+                self.rename(old, bad, lead=True)
+            with self.assertRaisesRegex(StoreError, "control character"):
+                handoff.topic_name(bad)
+        self.assertEqual(self.edits(), [])
+        self.assertEqual(self.binding(binding.binding_id).display_name, "tooling lead")
+        # Whitespace controls are folded into single spaces, as before.
+        self.assertEqual(handoff.topic_name("tooling\tlead\n"), "tooling lead")
+
+    def test_rename_lead_touches_only_the_desks_recorded_lead_topic(self):
+        old = self.lead("t1", "one", created=1)
+        self.link(old)
+        lead_id = self.lead_binding_id()
+        # A newer lead session that holds an ordinary topic of its own (linked before it was labelled lead).
+        new = self.lead("t2", "two", created=2)
+        with patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+            handoff.bridge, "api_call", side_effect=lambda token, method, **params: (
+                {"type": "supergroup", "is_forum": True} if method == "getChat"
+                else {"message_thread_id": next(self.threads)}
+            ),
+        ):
+            scratch = handoff.link_topic(self.store, new, "scratch", None)
+        with self.assertRaisesRegex(StoreError, "does not hold the desk's lead topic.*link --lead"):
+            self.rename(new, "tooling lead", lead=True)
+        self.assertEqual(self.binding(scratch.binding_id).display_name, "scratch")
+        self.assertEqual(self.binding(lead_id).display_name, "tooling lead")
+        self.assertEqual(self.edits(), [])
+        # Without --lead the session's own topic is the one renamed.
+        self.rename(new, "scratch two")
+        self.assertEqual(self.binding(scratch.binding_id).display_name, "scratch two")
+        self.assertEqual(self.binding(lead_id).display_name, "tooling lead")
+        # A session that is not a desk lead cannot ask for the lead topic.
+        worker = self.lead("t3", "three", role="worker")
+        with self.assertRaisesRegex(StoreError, "not a desk lead"):
+            self.rename(worker, "x", lead=True)
+        # The holder renames the lead topic itself.
+        self.rename(old, "Tooling HQ", lead=True)
+        self.assertEqual(self.binding(lead_id).display_name, "Tooling HQ")
+
+    def test_a_takeover_between_read_and_write_refuses_the_old_holders_rename(self):
+        old = self.lead("t1", "one", created=1)
+        self.link(old)
+        lead_id = self.lead_binding_id()
+        renewed = self.lead("t2", "two", created=2)
+        for lookup, lead in (("active_lead_binding", True), ("find_linked_topic", False)):
+            holder, taker = (old, renewed) if lead else (renewed, old)
+            original = getattr(handoff, lookup)
+            self.live[taker.address] = taker
+            raced = []
+
+            def stale_read(store, terminal, original=original, holder=holder, taker=taker, raced=raced):
+                # The holder reads its binding; the takeover commits before its write.
+                seen = original(store, terminal)
+                if terminal is holder and not raced:
+                    raced.append(True)
+                    self.end(holder)
+                    self.link(taker)
+                    self.assertEqual(self.binding(lead_id).target_id, taker.target_id)
+                return seen
+
+            with patch.object(handoff, lookup, side_effect=stale_read):
+                with self.assertRaisesRegex(StoreError, "Another session took over this topic"):
+                    self.rename(holder, f"stale {lookup}", lead=lead)
+            self.assertEqual(self.binding(lead_id).display_name, "tooling lead")
+            self.assertEqual(self.edits(), [])
+            # The new holder can still rename it.
+            self.rename(taker, f"tooling lead {lookup}", lead=True)
+            self.assertEqual(self.binding(lead_id).display_name, f"tooling lead {lookup}")
+            self.rename(taker, "tooling lead", lead=True)
+            self.store.connection.execute("DELETE FROM outbox_messages WHERE method = 'editForumTopic'")
+            self.store.connection.commit()
+
+    def test_rename_needs_the_session_to_hold_the_topic(self):
+        old = self.lead("t1", "one", created=1)
+        self.link(old)
+        # A new lead that has not taken the topic over is told how.
+        new = self.lead("t2", "two", created=2)
+        with self.assertRaisesRegex(StoreError, "link --lead first"):
+            self.rename(new, "tooling lead")
+        worker = self.lead("t3", "three", role="worker")
+        with self.assertRaisesRegex(StoreError, "No Telegram topic is linked to this session.$"):
+            self.rename(worker, "x")
+        outbound = handoff.Terminal("mac/t4", "mac/t4:x", Path("/"), "outbound-only")
+        with self.assertRaisesRegex(StoreError, "outbound-only"):
+            handoff.handle_action(self.store, outbound, {"action": "rename", "name": "x"}, outbound_only=True)
+        self.assertEqual(self.binding(self.lead_binding_id()).display_name, "tooling lead")
+
+    def test_cli_rename_defaults_a_lead_to_its_desk_name(self):
+        self.lead("t1", "one", created=1, name="tooling-lead-renew")
+        code, out, err, call = self.run_cli(["rename", "--lead", "--terminal", "t1"], config={"hub": "tc-hub"})
+        self.assertEqual((code, err), (0, ""))
+        sent = call.call_args.args[1]
+        # The hub is told it is the lead topic, so it renames that topic and no other.
+        self.assertEqual((sent["action"], sent["name"], sent["lead"]), ("rename", "tooling lead", True))
+        # Without --name a lead's rename is always the lead topic's.
+        self.run_cli(["rename", "--terminal", "t1", "--lead"], config={"hub": "tc-hub"})
+        # A control byte stops at the CLI: the hub is never asked.
+        call.reset_mock()
+        code, out, err, call = self.run_cli(["rename", "--lead", "--terminal", "t1", "--name", "a\x01b"],
+                                            config={"hub": "tc-hub"})
+        self.assertEqual(code, 1)
+        self.assertIn("control character", err)
+        call.assert_not_called()
+        # An older hub has no rename: said plainly.
+        with patch.object(handoff, "hub_call", side_effect=StoreError("Unsupported Herdr action.")):
+            code, out, err, _ = self.run_cli(["rename", "--lead", "--terminal", "t1", "--name", "x"],
+                                             config={"hub": "tc-hub"})
+        self.assertEqual(code, 1)
+        self.assertIn("older Telegram Control without rename", err)
+        # Without a hub the CLI writes the store itself, and still reads no token.
+        lead = self.live["t1"]
+        self.link(lead)
+        code, out, err, _ = self.run_cli(["rename", "--lead", "--terminal", "t1", "--name", "Tooling HQ"],
+                                         config={}, read_token=AssertionError("token read"))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["topic"], "Tooling HQ")
+        self.assertEqual(self.binding(self.lead_binding_id()).display_name, "Tooling HQ")
+        self.assertEqual(self.store.connection.execute(
+            "SELECT COUNT(*) FROM outbox_messages WHERE method = 'editForumTopic'").fetchone()[0], 1)
+        self.lead("t2", "w", role="worker", created=2)
+        for argv, message in (
+            (["rename", "--lead", "--terminal", "t2"], "not a desk lead"),
+            (["rename", "--terminal", "t1", "--name", "x"], "only for the lead-topic actions"),
+        ):
+            code, out, err, _ = self.run_cli(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn(message, err, argv)
 
     def test_handover_moves_the_binding_after_checking_both_terminals(self):
         old = self.lead("t1", "one", created=1)
@@ -1757,7 +1934,7 @@ class HerdrLeadTopicTests(unittest.TestCase):
         ), patch("sys.stdout", stdout):
             self.assertEqual(handoff.main(), 0)
         sent = call.call_args.args[1]
-        self.assertEqual((sent["name"], sent["lead"], sent["target_id"]), ("tooling-lead", True, lead.target_id))
+        self.assertEqual((sent["name"], sent["lead"], sent["target_id"]), ("tooling lead", True, lead.target_id))
         # An older hub links an ordinary topic; the agent is told.
         self.assertIn("ordinary topic", json.loads(stdout.getvalue())["note"])
         self.lead("t2", "w", role="worker")
@@ -1774,14 +1951,16 @@ class HerdrLeadTopicTests(unittest.TestCase):
             call.assert_not_called()
             self.assertIn(message, stderr.getvalue())
 
-    def run_cli(self, argv, *, config=None, config_dir=None):
+    def run_cli(self, argv, *, config=None, config_dir=None, read_token=None):
         """main() with the caller outside any agent: current_terminal_address must not be asked."""
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(handoff, "relay_configuration", return_value=config if config is not None else self.config
                           ), patch.object(handoff.bridge, "CONFIG_DIR", config_dir or self.root), patch.object(
             handoff, "current_terminal_address", side_effect=AssertionError("ancestry path used")
         ), patch.object(handoff, "relay_call", return_value={"topic": "tooling-lead", "url": "u", "lead": True}
-                        ) as call, patch.object(handoff.bridge, "read_token", return_value="fake"), patch.object(
+                        ) as call, patch.object(
+            handoff.bridge, "read_token", return_value="fake", side_effect=read_token,
+        ), patch.object(
             handoff.bridge, "api_call", side_effect=lambda token, method, **params: (
                 {"type": "supergroup", "is_forum": True} if method == "getChat"
                 else {"message_thread_id": next(self.threads)}
@@ -1804,7 +1983,7 @@ class HerdrLeadTopicTests(unittest.TestCase):
             self.assertEqual((code, err), (0, ""))
             self.assertEqual(calls, [("t1", {"same_user": True})])
             sent = call.call_args.args[1]
-            self.assertEqual((sent["lead"], sent["target_id"], sent["name"]), (True, lead.target_id, "tooling-lead"))
+            self.assertEqual((sent["lead"], sent["target_id"], sent["name"]), (True, lead.target_id, "tooling lead"))
             self.assertNotIn("terminal", sent)
             # Locally the receiver links the lead topic itself.
             code, out, err, _ = self.run_cli(["link", "--lead", "--terminal", "t1"])

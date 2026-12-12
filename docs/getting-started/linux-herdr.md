@@ -244,7 +244,10 @@ peer, or one it cannot reach, keeps the topic). Outbound-only hosts cannot
 hold a lead topic. `desk` can also make these calls for a lead it starts or
 renews, naming the terminal: `link --lead --terminal tN` and
 `handover --from tOld --to tNew` (same Unix user only; a host without
-Telegram prints that there is nothing to do and exits 0).
+Telegram prints that there is nothing to do and exits 0). A new lead topic is
+named `<desk> lead`; `herdr-telegram rename [--name NAME]` renames the
+caller's linked topic, and `rename --lead --terminal tN` a lead's, through the
+service's outbox (it reads no token).
 
 ### Alerts from unattended jobs
 

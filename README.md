@@ -168,7 +168,9 @@ the bot or delete the group in Telegram after cleanup finishes.
   sessions that have ended. A desk lead (a terminal `desk` labels
   `role=lead`) gets one durable topic for its desk: the desk's next lead
   session takes it over on `link` or `herdr-telegram handover --from tN`,
-  `unlink` keeps it, and `prune` closes it only when the desk is gone.
+  `unlink` keeps it, and `prune` closes it only when the desk is gone. It is
+  named after the desk (`<desk> lead`); `herdr-telegram rename` renames a
+  session's linked topic.
   The receiver's `herdr-relay.json` chooses each topic's group by desk
   (`desk_groups`), then Herdr space (`spaces`); `herdr-telegram check-groups`
   checks both maps against the bound groups and reports the bot’s group rights (see

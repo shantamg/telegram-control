@@ -3143,8 +3143,8 @@ normal Herdr binding and ignores the new state key (only
 an error otherwise) goes through `link_lead_topic`: an active lead binding
 already on this target is returned; one on another target is taken over;
 otherwise a topic this session already had becomes the lead topic, or a new
-one is created (name defaults to the lead's name, "(lead)" appended unless it
-says lead; group as for any link). The CLI fills the default name itself, so
+one is created (name defaults to `<desk folder name> lead`, never the
+session's name, so a renewal's "-renew" never shows; group as for any link). The CLI fills the default name itself, so
 an older hub, which requires one, links an ordinary topic and the CLI adds a
 `note` saying so.
 
@@ -3226,6 +3226,70 @@ by its machine; outbound and worker sessions cannot claim a lead topic; the
 CLI defaults the lead's name, adds the older-hub note, and refuses `--lead`,
 a missing `--name` and `handover` outside a lead. Nothing was run against a
 real receiver.
+
+**`rename`** (2026-12-11, owner's request from Lovely's topic) renames a
+session's topic. `topic_name` folds whitespace and refuses 0 or more than 128
+characters and any other control character (Unicode `Cc`), in the CLI before
+the hub is asked and again on the receiver. `rename_topic` then reads no
+token and calls no API: one `rename_surface_binding` transaction records the
+name (guarded on the old name; a `surface_renamed` event) and, through its
+`on_renamed` hook, queues `editForumTopic` in the outbox (operation
+`herdr-topic:<binding>:rename:<ns>`, serialized with the topic's other calls).
+The running sender, which already holds the token, makes the edit, so the
+name and the queued edit commit together or not at all, and nothing can reach
+Telegram that the store refused. The sender counts `TOPIC_NOT_MODIFIED` as
+done, like "message is not modified"; an older sender retries it and then
+dead-letters it, which leaves the right name. The same name again queues
+nothing. With `lead` (`--lead`, or no `--name`, since the default name is the
+lead topic's) the receiver renames only the binding recorded as that desk's
+lead topic (`active_lead_binding`), and only for the session holding it;
+otherwise it refuses with "does not hold the desk's lead topic … link --lead
+first", even when that terminal holds an ordinary topic. Without `lead` it
+renames the session's one linked topic. `rename --lead --terminal tN` is the
+explicit path `desk` uses, refused for a non-lead like the others.
+Outbound-only sessions are refused. A hub without the action answers
+"Unsupported Herdr action.", which the CLI turns into "an older Telegram
+Control without rename. Nothing was renamed." Takeover and `handover` keep
+the topic's current name.
+
+Verifier t2pt's three findings on bd6f69f (`--lead` renamed an ordinary topic
+held by the lead terminal; the receiver read the bot token itself; a control
+byte reached the API before the store refused it) each have a test that
+failed on bd6f69f: `HerdrLeadTopicTests` (`rename` patches `read_token` and
+`api_call` to raise, so any token read or direct call fails), and
+`DurableStoreTests.test_topic_rename_already_applied_completes_instead_of_retrying`
+for the sender. Also covered: the queued edit's chat, thread and name,
+back-and-forth renames each queued, the name surviving a takeover, the no-op,
+name limits, the CLI's desk-name default, `lead` in the hub request, a control
+byte stopping before the hub, a hub-less CLI rename reading no token, the
+older-hub message and `--terminal` refusals. Fake Bot API only; not run
+against the real bot.
+
+Verifier t2q4's finding on aac06bf: the holder check was a read, and the
+write checked only chat, thread and old name, so a former lead whose takeover
+committed between its read and its write still recorded the name and queued
+the edit. `rename_surface_binding` now takes `expected_target_id`, and its
+UPDATE matches only while the binding is still held by the target the caller
+read; zero rows refuses with "Another session took over this topic; the
+rename was not recorded." and nothing is queued. With `lead`, the `on_renamed`
+hook also re-reads the desk's lead record inside the same transaction and
+refuses if it no longer names this binding. The router's rename (`on_message`)
+passes no target and is unchanged.
+`test_a_takeover_between_read_and_write_refuses_the_old_holders_rename`
+commits a real takeover after the lookup (`active_lead_binding` for `--lead`,
+`find_linked_topic` without) and failed on aac06bf; the new holder then
+renames the topic.
+
+**Why Lovely's topic stayed on the old session (2026-12-11).** Not `desk
+renew` (its last Lovely renewal was 2026-12-05, t3t to t54, and that one runs
+`handover` itself). A host restart resumed t54 as t129 (`agent.resumed_from`,
+`lead_proof=pending`), so its start hook left the link to the proof. HQ's
+watch proved it and ran `desk lead-proven` on lovely-bot through `hc exec`,
+which started `link --lead --terminal t129` detached; `hc exec` ends
+everything its command started, so the link died with it (reproduced on
+mmc-bot: a `start_new_session` child is gone once `hc exec` returns; a
+`systemd-run --user` unit survives). The fix is in workflow-desks
+(`start_lead_link` runs the link in its own `systemd-run --user` unit).
 
 ## Pull relay: a hub no peer can reach (hq-bot)
 

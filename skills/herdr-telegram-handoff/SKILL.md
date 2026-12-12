@@ -29,7 +29,8 @@ command to retry.
 
 A session whose Herdr terminal carries the desk labels `role=lead` and `desk`
 (set by `desk`) gets its desk's lead topic from `link`, with or without
-`--lead`; `--name` is optional and defaults to the lead's name:
+`--lead`; `--name` is optional and defaults to the desk's name, `<desk> lead`
+(never the session's, so a renewal named `…-renew` does not show):
 
 ```sh
 /usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" link --lead
@@ -52,9 +53,17 @@ outbound-only host such as the Mac cannot have a lead topic: replies cannot
 reach it, so it links an ordinary "posts only" topic. If the result carries a
 `note` that the hub has no lead topics yet, it linked an ordinary topic.
 
-`desk` itself, which is not the agent, links or hands over a lead topic by
-naming the terminal: `link --lead --terminal tN` and
-`handover --from tOld --to tNew`. Only these two accept a terminal other than
+To rename the topic linked to this session (for a lead, after it has taken
+the desk's topic over), with no `--name` a lead's goes back to `<desk> lead`:
+
+```sh
+/usr/bin/python3 "{{TELEGRAM_CONTROL_ROOT}}/herdr_telegram.py" rename --name "lovely lead"
+```
+
+`desk` itself, which is not the agent, links, renames or hands over a lead
+topic by naming the terminal: `link --lead --terminal tN`,
+`rename --lead --terminal tN` and `handover --from tOld --to tNew`. Only these
+accept a terminal other than
 the caller's; the terminal must run as the same Unix user, and the receiver
 checks the desk labels as above. On a host with no Telegram configuration both
 print `Telegram is not configured on this host; nothing to do` and exit 0.
