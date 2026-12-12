@@ -257,10 +257,10 @@ def is_lease(lease: object) -> bool:
             and ("acquired" not in lease or number(lease["acquired"])))
 
 
-def leases() -> list[dict]:
+def leases(pattern: str = "*.json") -> list[dict]:
     """Live leases. A lease whose process died is reclaimed here."""
     found = []
-    for path in sorted(STATE.glob("*.json")):
+    for path in sorted(STATE.glob(pattern)):
         try:
             lease = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -300,18 +300,21 @@ def is_guest(record: dict) -> bool:
     return bool(source) and source.split(":", 1)[0].split("/", 1)[0] != HOST
 
 
-def take_slot(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
-    """Lock a slot and, for a guest, prove there is another free slot before admitting it."""
-    STATE.mkdir(parents=True, exist_ok=True)
-    # Local admissions must not see a guest's temporary lock on the spare slot.
-    with ((STATE / ".heavy-admission.lock").open("a") if pool == "heavy" else nullcontext()) as admission:
-        if admission is not None:
-            fcntl.flock(admission, fcntl.LOCK_EX)
-        return lock_slots(pool, slots, record, cfg)
-
-
 def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     guest = pool == "heavy" and is_guest(record)
+    # A holder keeps its lock when the configured range shrinks.
+    held = 0
+    for path in STATE.glob(f"{pool}-*.lock"):
+        if path.stem.removeprefix(f"{pool}-").isdecimal():
+            with path.open("r+") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held += 1
+    if guest and slots - held < 2:
+        return None, ["the host reserves its last free heavy slot for local work"]
+    if held >= slots:
+        return None, [f"all {slots} {pool} slots are in use"]
     available = []
     try:
         for slot in range(1, slots + 1):
@@ -324,12 +327,10 @@ def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | No
             available.append((slot, fd))
             if guest and len(available) == 1:
                 continue
-            if guest and local_waiters(leases(), cfg):
+            if guest and local_waiters(leases("wait-*.json"), cfg):
                 return None, ["local requests are waiting for the host's gate"]
             slot, fd = available[0]
             record["slot"] = slot
-            record["acquired"] = time.time()
-            write_json(STATE / f"{pool}-{slot}.json", record)
             del available[0]
             return fd, []
     finally:
@@ -344,20 +345,40 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Return (lock fd or -1 for slotless pools, refusal reasons)."""
     if pool != "spawn":
         stop_orphan_jobs(leases())
-    reasons = overloads(snapshot(), cfg, pool)
-    if reasons:
-        return None, reasons
+    snap = snapshot()
     key = POOLS[pool]["slots"]
-    guest = pool == "heavy" and is_guest(record)
-    reasons = queue_reasons(pool, record["pid"], cfg) if key and not guest else []
-    if reasons:
-        return None, reasons
     if key is None:
-        if pool != "spawn":
-            record["acquired"] = time.time()
-            write_json(STATE / f"{pool}-{os.getpid()}.json", record)
-        return -1, []
-    return take_slot(pool, int(cfg[key]), record, cfg)
+        reasons = overloads(snap, cfg, pool)
+        if reasons:
+            return None, reasons
+        fd = -1
+    else:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with (STATE / f".{pool}-admission.lock").open("a") as admission:
+            try:
+                fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None, [f"another request is checking {pool} admission"]
+            cfg = settings()
+            reasons = overloads(snap, cfg, pool)
+            if reasons:
+                return None, reasons
+            if not (pool == "heavy" and is_guest(record)):
+                reasons = queue_reasons(pool, record["pid"], cfg)
+                if reasons:
+                    return None, reasons
+            fd, reasons = lock_slots(pool, int(cfg[key]), record, cfg)
+            if fd is None:
+                return None, reasons
+    if pool != "spawn":
+        record["acquired"] = time.time()
+        try:
+            write_json(STATE / f"{pool}-{record['slot'] or os.getpid()}.json", record)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            raise
+    return fd, []
 
 
 def polling(pid: int, cfg: dict) -> bool:
@@ -375,7 +396,7 @@ def local_waiters(held: list[dict], cfg: dict) -> int:
 
 def queue_reasons(pool: str, pid: int, cfg: dict) -> list[str]:
     """Waiters are admitted oldest first, so a request is refused while anyone older waits for the pool."""
-    waiting = sorted((lease for lease in leases() if lease["pool"] == f"wait:{pool}"
+    waiting = sorted((lease for lease in leases("wait-*.json") if lease["pool"] == f"wait:{pool}"
                       and (lease["pid"] == pid or polling(lease["pid"], cfg))),
                      key=lambda lease: (lease["started"], lease["pid"]))
     pids = [lease["pid"] for lease in waiting]
@@ -1155,19 +1176,23 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
-    deadline = time.time() + max_wait if max_wait else None
+    deadline = time.monotonic() + max_wait if max_wait else None
     last_note = time.time()
     loaded = installed_version()
+    refused_cfg = cfg
     try:
-        while deadline is None or time.time() < deadline:
+        while True:
             poll = float(cfg["wait_poll_s"])
-            if job_deadline is not None:
-                time.sleep(min(poll, max(0, job_deadline - time.monotonic())))
-                if time.monotonic() >= job_deadline:
-                    tell_job_holder(record, "maximum lifetime expired while waiting")
-                    return None
-            else:
-                time.sleep(poll)
+            for limit in (deadline, job_deadline):
+                if limit is not None:
+                    poll = min(poll, max(0, limit - time.monotonic()))
+            time.sleep(poll)
+            cfg = settings()
+            if job_deadline is not None and time.monotonic() >= job_deadline:
+                tell_job_holder(record, "maximum lifetime expired while waiting")
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             if job_deadline is None and loaded and installed_version() != loaded:
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
@@ -1175,6 +1200,7 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
                 os.execv(sys.executable, [sys.executable, str(INSTALLED), *sys.argv[1:]])
             marker.touch()  # heartbeat: a stopped waiter stops touching and loses its place (queue_reasons)
             fd, reasons = admit(pool, record, cfg)
+            refused_cfg = cfg
             if record.get("job_control") and job_stop_path(record).exists():
                 if fd is not None:
                     (STATE / f"{pool}-{record['slot']}.json").unlink(missing_ok=True)
@@ -1184,13 +1210,16 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
                 return fd
-            if retry_remote and (deadline is None or time.time() < deadline):
+            if retry_remote and (deadline is None or time.monotonic() < deadline):
                 ready = retry_remote()
-                if ready is not None and (deadline is None or time.time() < deadline):
+                cfg = settings()
+                if ready is not None and cfg == refused_cfg and (deadline is None or time.monotonic() < deadline):
                     return ready
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
                 last_note = time.time()
+        if cfg != refused_cfg:
+            reasons = ["the maximum wait elapsed as the gate settings changed"]
         print(refusal(pool, reasons, command, cfg), file=sys.stderr)
         return None
     finally:
@@ -2563,6 +2592,8 @@ def main() -> int:
     try:
         return args.func(args)
     except ConfigError as exc:
+        if os.environ.get("GATE_WAIT_SINCE"):
+            (STATE / f"wait-{os.getpid()}.json").unlink(missing_ok=True)
         print(exc, file=sys.stderr)
         return CONFIG_ERROR
 
