@@ -3251,6 +3251,21 @@ byte stopping before the hub, a hub-less CLI rename reading no token, the
 older-hub message and `--terminal` refusals. Fake Bot API only; not run
 against the real bot.
 
+Verifier t2q4's finding on aac06bf: the holder check was a read, and the
+write checked only chat, thread and old name, so a former lead whose takeover
+committed between its read and its write still recorded the name and queued
+the edit. `rename_surface_binding` now takes `expected_target_id`, and its
+UPDATE matches only while the binding is still held by the target the caller
+read; zero rows refuses with "Another session took over this topic; the
+rename was not recorded." and nothing is queued. With `lead`, the `on_renamed`
+hook also re-reads the desk's lead record inside the same transaction and
+refuses if it no longer names this binding. The router's rename (`on_message`)
+passes no target and is unchanged.
+`test_a_takeover_between_read_and_write_refuses_the_old_holders_rename`
+commits a real takeover after the lookup (`active_lead_binding` for `--lead`,
+`find_linked_topic` without) and failed on aac06bf; the new holder then
+renames the topic.
+
 **Why Lovely's topic stayed on the old session (2026-12-11).** Not `desk
 renew` (its last Lovely renewal was 2026-12-05, t3t to t54, and that one runs
 `handover` itself). A host restart resumed t54 as t129 (`agent.resumed_from`,

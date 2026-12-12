@@ -1705,6 +1705,39 @@ class HerdrLeadTopicTests(unittest.TestCase):
         self.rename(old, "Tooling HQ", lead=True)
         self.assertEqual(self.binding(lead_id).display_name, "Tooling HQ")
 
+    def test_a_takeover_between_read_and_write_refuses_the_old_holders_rename(self):
+        old = self.lead("t1", "one", created=1)
+        self.link(old)
+        lead_id = self.lead_binding_id()
+        renewed = self.lead("t2", "two", created=2)
+        for lookup, lead in (("active_lead_binding", True), ("find_linked_topic", False)):
+            holder, taker = (old, renewed) if lead else (renewed, old)
+            original = getattr(handoff, lookup)
+            self.live[taker.address] = taker
+            raced = []
+
+            def stale_read(store, terminal, original=original, holder=holder, taker=taker, raced=raced):
+                # The holder reads its binding; the takeover commits before its write.
+                seen = original(store, terminal)
+                if terminal is holder and not raced:
+                    raced.append(True)
+                    self.end(holder)
+                    self.link(taker)
+                    self.assertEqual(self.binding(lead_id).target_id, taker.target_id)
+                return seen
+
+            with patch.object(handoff, lookup, side_effect=stale_read):
+                with self.assertRaisesRegex(StoreError, "Another session took over this topic"):
+                    self.rename(holder, f"stale {lookup}", lead=lead)
+            self.assertEqual(self.binding(lead_id).display_name, "tooling lead")
+            self.assertEqual(self.edits(), [])
+            # The new holder can still rename it.
+            self.rename(taker, f"tooling lead {lookup}", lead=True)
+            self.assertEqual(self.binding(lead_id).display_name, f"tooling lead {lookup}")
+            self.rename(taker, "tooling lead", lead=True)
+            self.store.connection.execute("DELETE FROM outbox_messages WHERE method = 'editForumTopic'")
+            self.store.connection.commit()
+
     def test_rename_needs_the_session_to_hold_the_topic(self):
         old = self.lead("t1", "one", created=1)
         self.link(old)

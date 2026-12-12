@@ -5248,10 +5248,13 @@ class DurableStore:
         new_display_name: str,
         now: Optional[float] = None,
         on_renamed: Optional[Callable[[SurfaceBinding], None]] = None,
+        expected_target_id: Optional[str] = None,
     ) -> SurfaceBinding:
         """Record a topic's new name. `on_renamed` runs inside the same
         transaction, so whatever it writes (a queued edit) commits with the
-        name or not at all."""
+        name or not at all. With `expected_target_id`, the name is recorded
+        only while the binding is still held by that target: a takeover
+        committed after the caller read the binding refuses the rename."""
         name = new_display_name.strip()
         if (
             not name
@@ -5274,6 +5277,7 @@ class DurableStore:
                 WHERE binding_id = ? AND chat_id = ?
                     AND message_thread_id = ? AND display_name = ?
                     AND state = 'active' AND message_thread_id != 0
+                    AND (? IS NULL OR target_id = ?)
                 """,
                 (
                     name,
@@ -5282,8 +5286,19 @@ class DurableStore:
                     int(expected_chat_id),
                     int(expected_message_thread_id),
                     expected_display_name,
+                    expected_target_id,
+                    expected_target_id,
                 ),
             )
+            if cursor.rowcount != 1 and expected_target_id is not None:
+                holder = self.connection.execute(
+                    "SELECT target_id FROM surface_bindings WHERE binding_id = ?",
+                    (int(binding_id),),
+                ).fetchone()
+                if holder is not None and holder["target_id"] != expected_target_id:
+                    raise StoreError(
+                        "Another session took over this topic; the rename was not recorded."
+                    )
             if cursor.rowcount != 1:
                 raise StoreError(
                     "Managed topic changed before its rename could be recorded."

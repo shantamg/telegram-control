@@ -1191,6 +1191,10 @@ def rename_topic(store: DurableStore, terminal: Terminal, title: str, *, lead: b
     prefix = f"herdr-topic:{binding.binding_id}"
 
     def queue_edit(_: SurfaceBinding) -> None:
+        # Same transaction as the name: the desk's lead record must still
+        # name this binding, or a relink moved the lead topic meanwhile.
+        if lead and (read_state(store, lead_key(terminal)) or {}).get("binding_id") != binding.binding_id:
+            raise StoreError("This session no longer holds the desk's lead topic." + take_over)
         store.enqueue_api_call(
             f"{prefix}:rename:{time.time_ns()}", "editForumTopic",
             {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id, "name": name},
@@ -1199,7 +1203,7 @@ def rename_topic(store: DurableStore, terminal: Terminal, title: str, *, lead: b
 
     return store.rename_surface_binding(
         binding.binding_id, binding.chat_id, binding.message_thread_id, binding.display_name, name,
-        on_renamed=queue_edit,
+        on_renamed=queue_edit, expected_target_id=binding.target_id,
     )
 
 
