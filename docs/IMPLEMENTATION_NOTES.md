@@ -4200,3 +4200,25 @@ temporary home. The new tests fail on
 main `5a53c37`. The macOS paths (Keychain, `mac_bot.py setup`) are exercised
 with fakes on Linux only.
 
+
+## Portal links in Herdr text
+
+Herdr replies and standalone text posts append a `Links:` footer for open
+desk asks mentioned in the message. Keys match whole tokens, including keys
+in backticks. Single-word keys require backticks or the adjacent word
+`ask` on the same line. A portal item URL or an HQ `#a…` anchor for the same
+ask suppresses its footer entry.
+
+The lookup follows desk discovery under `DESK_ROOT` (default `~/desks`) and
+reads the corresponding `ASKS/<key>.json` files. It also uses HQ's
+`data/asks.json` snapshot where available. A local record takes precedence
+over its snapshot entry. Relay clients forward matching keys and opaque
+item IDs so the receiver can include asks from the originating host. The
+link uses the first 16 hexadecimal characters of SHA-256 over
+`machine:desk-path:key`, the same identity the portal hashes for its 10-digit
+legacy anchor. Telegram's existing splitter handles the combined text.
+Spoken replies synthesize the original answer and include links in their
+text part.
+
+Tests cover exact mentions, word ambiguity, both existing link formats,
+closed and remote asks, text splitting, and the text part of spoken replies.
