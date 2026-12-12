@@ -415,6 +415,75 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(self.run_params()["env"],
                          {"CODEX_HOME": self.cwd, herdr_accounts.PINNED_HOME: self.cwd})
 
+    def test_claude_resume_does_not_pin_cli_default_home(self):
+        root = Path(self.cwd)
+        default = root / ".claude"
+        default.mkdir()
+        account = root / "account-claude"
+        account.mkdir()
+        with mock.patch.object(Path, "home", return_value=root):
+            for saved, expected in (
+                ("", {herdr_accounts.PINNED_HOME: ""}),
+                (str(default), {herdr_accounts.PINNED_HOME: ""}),
+                (str(account), {"CLAUDE_CONFIG_DIR": str(account), herdr_accounts.PINNED_HOME: str(account)}),
+            ):
+                with self.subTest(saved=saved):
+                    self.calls.clear()
+                    self.fake_core(self.closed(None, {"agent.kind": "claude", "agent.config_dir": saved}), {})
+                    self.resume.resume("t1k")
+                    self.assertEqual(self.run_params()["env"], expected)
+                    _, env = herdr_accounts.bound_launch("claude", ["claude", "--resume", "x"],
+                                                         {**os.environ, **expected})
+                    if saved == str(account):
+                        self.assertEqual(env["CLAUDE_CONFIG_DIR"], saved)
+                    else:
+                        self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+
+    def test_explicit_claude_default_home_round_trips(self):
+        import herdr_history as history
+
+        root = Path(self.cwd).resolve()
+        default = root / ".claude"
+        default.mkdir()
+        closed = self.closed(None, {"agent.kind": "claude"})
+        row = {**closed["t1k"], "state": "live", "pid": 123, "status": {"app": "claude"}}
+        identity = row["labels"]["agent.session"]
+        with mock.patch.object(Path, "home", return_value=root):
+            with mock.patch.object(history, "rpc", side_effect=[
+                [{"result": {"terminals": [row]}}, {"result": {"value": {}}}],
+                [{"result": {}}],
+            ]) as rpc, mock.patch.object(history.sys, "platform", "linux"), mock.patch.object(
+                Path, "read_bytes", return_value=f"CLAUDE_CONFIG_DIR={default}\0".encode()
+            ), mock.patch("herdr_telegram.agent_process", return_value=456), mock.patch(
+                "herdr_telegram.provider_session_id", return_value=identity
+            ):
+                history.record_sessions()
+            recorded = {**row["labels"], **rpc.call_args.args[0][0][1]["labels"]}
+            self.assertEqual(recorded["agent.config_dir"], str(default))
+            closed["t1k"]["labels"] = recorded
+            self.fake_core(closed, {})
+            self.resume.resume("t1k")
+            params = self.run_params()
+            self.assertEqual(params["env"], {
+                "CLAUDE_CONFIG_DIR": str(default), herdr_accounts.PINNED_HOME: str(default)})
+            self.assertEqual(params["labels"]["agent.config_dir"], str(default))
+            self.assertEqual(params["labels"]["agent.config_dir_explicit"], identity)
+            _, env = herdr_accounts.bound_launch("claude", params["argv"], params["env"])
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(default))
+
+    def test_legacy_codex_default_home_still_pins_file_credentials(self):
+        root = Path(self.cwd)
+        default = root / ".codex"
+        default.mkdir()
+        with mock.patch.object(Path, "home", return_value=root):
+            self.fake_core(self.closed(None, {"agent.config_dir": str(default)}), {})
+            self.resume.resume("t1k")
+            params = self.run_params()
+            self.assertEqual(params["env"], {"CODEX_HOME": str(default), herdr_accounts.PINNED_HOME: str(default)})
+            argv, env = herdr_accounts.bound_launch("codex", params["argv"], {**os.environ, **params["env"]})
+            self.assertEqual(argv, ["codex", "-c", 'cli_auth_credentials_store="file"', *params["argv"][1:]])
+            self.assertEqual(env["CODEX_HOME"], str(default))
+
     def test_resume_starts_through_the_account_launcher(self):
         local = Path(self.cwd) / "home/.local/bin"
         local.mkdir(parents=True)
