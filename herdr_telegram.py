@@ -19,6 +19,7 @@ import sys
 import time
 import unicodedata
 
+import desk_ask_links
 import detached_worker
 import helper_paths
 import herdr_photos
@@ -1675,7 +1676,9 @@ def deliver_prompt(terminal: Terminal, prompt: str) -> dict:
     return hc(*args, terminal.address, prompt, timeout=85)
 
 
-def queue_reply(store: DurableStore, ticket: str, text: str, terminal: Terminal) -> None:
+def queue_reply(
+    store: DurableStore, ticket: str, text: str, terminal: Terminal, *, ask_refs: object = None,
+) -> None:
     spoken = ticket.endswith(":voice")
     match = TICKET.fullmatch(ticket.removesuffix(":voice"))
     if match is None:
@@ -1714,6 +1717,7 @@ def queue_reply(store: DurableStore, ticket: str, text: str, terminal: Terminal)
             )
         except (OSError, subprocess.SubprocessError, voice_responses.VoiceResponseError):
             text += "\n\nVoice playback was unavailable for this reply."
+    text = desk_ask_links.append_links(text, ask_refs)
     store.connection.execute("BEGIN IMMEDIATE")
     try:
         if store.resolve_surface_binding_by_id(binding.binding_id) != binding:
@@ -1797,11 +1801,14 @@ def delivery_result(store: DurableStore, binding: SurfaceBinding, kind: str, ope
     return result
 
 
-def queue_text(store: DurableStore, terminal: Terminal, key: str, text: str) -> dict:
+def queue_text(
+    store: DurableStore, terminal: Terminal, key: str, text: str, *, ask_refs: object = None,
+) -> dict:
     if not isinstance(key, str) or not MESSAGE_KEY.fullmatch(key):
         raise StoreError("Use a lowercase text key of up to 64 letters, digits or hyphens.")
     if not isinstance(text, str) or not text or len(text) > TEXT_LIMIT:
         raise StoreError("Pass 1 to 40,000 characters of message text on stdin.")
+    linked_text = desk_ask_links.append_links(text, ask_refs)
     store.connection.execute("BEGIN IMMEDIATE")
     try:
         binding = standalone_topic(store, terminal)
@@ -1814,7 +1821,7 @@ def queue_text(store: DurableStore, terminal: Terminal, key: str, text: str) -> 
         ]
         if not operations:
             require_standalone_key(store, binding, key)
-            for index, chunk in enumerate(telegram_formatting.render_plain_chunks(text, speaker="", limit=3800)):
+            for index, chunk in enumerate(telegram_formatting.render_plain_chunks(linked_text, speaker="", limit=3800)):
                 params = {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id}
                 chunk.add_to_params(params)
                 operations.append(f"{prefix}:{index}")
@@ -2051,14 +2058,14 @@ def handle_action(
         answer = request["text"]
         if not answer or len(answer) > 40_000:
             raise StoreError("Pass 1 to 40,000 characters of reply text on stdin.")
-        queue_reply(store, request["ticket"], answer, terminal)
+        queue_reply(store, request["ticket"], answer, terminal, ask_refs=request.get("ask_refs"))
         return {"reply": "queued"}
     if action == "voice":
         return {"voice": queue_voice(store, terminal, request["key"], request["text"])}
     if action == "photo":
         return queue_photo(store, terminal, request)
     if action == "text":
-        return queue_text(store, terminal, request["key"], request["text"])
+        return queue_text(store, terminal, request["key"], request["text"], ask_refs=request.get("ask_refs"))
     if action == "ask":
         return queue_question(store, terminal, request["key"], request["text"], request["options"])
     if action == "unlink":
@@ -2453,6 +2460,13 @@ def main() -> int:
             if terminal.space:
                 # Older hubs ignore it; a two-way hub reads the space itself.
                 request["space"] = terminal.space
+            if args.command in {"reply", "text"} and len(request["text"]) <= TEXT_LIMIT:
+                refs = desk_ask_links.open_refs(desk_ask_links.mentioned_keys(request["text"]))
+                if refs or refs is None:
+                    # False keeps the hub from retrying a failed lookup.
+                    request["ask_refs"] = refs if refs is not None else False
+                    if len(json.dumps(request)) > RELAY_TEXT_LIMIT:
+                        del request["ask_refs"]
             try:
                 result = hub_call(request, timeout=220)
             except StoreError as exc:

@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import stat
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import herdr_telegram as handoff
 import on_message
@@ -373,8 +375,30 @@ class HerdrTelegramTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(json.loads(voice["params_json"])["message_thread_id"], binding.message_thread_id)
 
+    def test_long_relayed_text_keeps_the_ask_link_in_the_footer(self):
+        self.create_topic()
+        ref = "0123456789abcdef"
+        url = f"{handoff.desk_ask_links.PORTAL}/item/{ref}"
+        text = "🔔" * 3000 + " Review release-plan."
+        with patch.dict(os.environ, {"DESK_ROOT": str(self.root), "XDG_CONFIG_HOME": str(self.root)}):
+            result = handoff.handle_action(self.store, self.terminal, {
+                "action": "text", "key": "long-message", "text": text,
+                "ask_refs": {ref: "release-plan"},
+            })
+        rows = self.store.connection.execute(
+            "SELECT params_json FROM outbox_messages WHERE operation_id GLOB 'herdr-text:*' ORDER BY message_id"
+        ).fetchall()
+        chunks = [json.loads(row["params_json"])["text"] for row in rows]
+        self.assertGreater(result["parts"], 1)
+        self.assertTrue(all(len(chunk.encode("utf-16-le")) // 2 <= 3800 for chunk in chunks))
+        self.assertEqual("".join(chunks), f"{text}\n\nLinks:\n{url}")
+        self.assertIn(url, chunks[-1])
+
     def test_requested_audio_completes_turn_once(self):
         binding = self.create_topic()
+        ref = "0123456789abcdef"
+        text = "The release-plan report"
+        url = f"{handoff.desk_ask_links.PORTAL}/item/{ref}"
         for job, voice in ((25, True), (26, False)):
             with patch.object(handoff, "linked_terminal", return_value=self.terminal), patch.object(
                 handoff, "hc"
@@ -382,19 +406,19 @@ class HerdrTelegramTests(unittest.TestCase):
                 handoff.forward_input(self.store, binding, job, 49, "Send the report as audio.", voice=voice)
             ticket = re.search(r"reply (\d+:[a-f0-9]{32})", hc.call_args.args[-1])[1]
             with patch.object(handoff.voice_responses, "synthesize_voice",
-                              return_value=self.root / "answer.ogg") as speech:
+                              return_value=self.root / "answer.ogg") as speech, patch.object(handoff.desk_ask_links, "open_refs", return_value={ref: "release-plan"}):
                 with self.assertRaisesRegex(StoreError, "open Telegram turn"):
                     handoff.queue_voice(self.store, self.terminal, "report", "The report")
-                handoff.queue_reply(self.store, ticket if voice else ticket + ":voice", "The report", self.terminal)
+                handoff.queue_reply(self.store, ticket if voice else ticket + ":voice", text, self.terminal)
                 handoff.queue_reply(self.store, ticket, "Sent a voice note.", self.terminal)
                 speech.assert_called_once()
-                self.assertEqual(speech.call_args.args[0], "The report")
+                self.assertEqual(speech.call_args.args[0], text)
             rows = self.store.connection.execute(
                 "SELECT method, params_json FROM outbox_messages WHERE operation_id GLOB ? ORDER BY message_id",
                 (f"herdr-turn:{job}:reply:*",),
             ).fetchall()
             self.assertEqual([row["method"] for row in rows], ["sendMessage", "sendVoice"])
-            self.assertEqual(json.loads(rows[0]["params_json"])["text"], "The report")
+            self.assertEqual(json.loads(rows[0]["params_json"])["text"], f"{text}\n\nLinks:\n{url}")
 
     def test_changed_terminal_never_receives_a_prompt(self):
         binding = self.create_topic()
@@ -418,6 +442,72 @@ class HerdrTelegramTests(unittest.TestCase):
         speech.assert_not_called()
         self.assertEqual(self.store.outbox_operation_state("herdr-turn:28:reply:text:0"), "queued")
         self.assertIsNone(self.store.outbox_operation_state("herdr-turn:28:reply:voice"))
+
+    def test_unsafe_ask_lookup_preserves_reply_through_outbox_delivery(self):
+        binding = self.create_topic()
+        (self.root / "DESK.md").touch()
+        asks = self.root / "ASKS"
+        asks.mkdir()
+        os.mkfifo(asks / "test-fifo.json")
+        (asks / "test-directory.json").mkdir()
+        (asks / "test-symlink.json").symlink_to("test-fifo.json")
+        (asks / "test-device.json").touch()
+        (asks / "test-oversize.json").write_bytes(b" " * (handoff.desk_ask_links.MAX_ASK_BYTES + 1))
+        cases = [
+            "ask:test-fifo", "ask:test-directory", "ask:test-symlink", "ask:test-device",
+            "ask:test-oversize",
+            " ".join(f"key-{i}" for i in range(handoff.desk_ask_links.MAX_FILES + 1)),
+        ]
+        real_fstat = os.fstat
+        device_inode = (asks / "test-device.json").stat().st_ino
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            if info.st_ino == device_inode:
+                return Mock(st_mode=stat.S_IFCHR, st_size=0)
+            return info
+
+        def timeout(signum, frame):
+            raise AssertionError("Unsafe ask lookup stalled delivery")
+
+        previous_handler = signal.signal(signal.SIGALRM, timeout)
+        self.addCleanup(signal.signal, signal.SIGALRM, previous_handler)
+        intro = self.store.claim_outbox("sender")
+        self.store.complete_outbox(intro.message_id, "sender", {"message_id": 90})
+        for job, answer in enumerate(cases, 30):
+            with self.subTest(job=job), patch.object(
+                handoff, "linked_terminal", return_value=self.terminal
+            ), patch.object(handoff, "hc") as hc:
+                handoff.forward_input(self.store, binding, job, 47, "Review this.", voice=False)
+                ticket = re.search(r"reply (\d+:[a-f0-9]{32})", hc.call_args.args[-1])[1]
+                signal.alarm(3)
+                try:
+                    with patch.dict(os.environ, {"DESK_ROOT": str(self.root),
+                                                 "XDG_CONFIG_HOME": str(self.root)}), patch.object(
+                        handoff.desk_ask_links.os, "fstat", side_effect=fstat
+                    ), self.assertLogs("desk_ask_links", level="WARNING") as logs:
+                        handoff.queue_reply(self.store, ticket, answer, self.terminal)
+                    self.assertEqual(len(logs.output), 1)
+                    message = self.store.claim_outbox("sender")
+                    self.assertEqual(message.params["text"], answer)
+                    with patch.object(telegram_control.bridge, "api_call", return_value=True) as api:
+                        telegram_control.send_outbox_message(self.store, "token", message, "sender")
+                    self.assertEqual(api.call_args.kwargs["text"], answer)
+                    self.assertEqual(self.store.outbox_operation_state(message.operation_id), "sent")
+                finally:
+                    signal.alarm(0)
+
+    def test_standalone_ask_lookup_runs_outside_the_write_transaction(self):
+        self.create_topic()
+
+        def lookup(text, refs):
+            self.assertFalse(self.store.connection.in_transaction)
+            return text
+
+        with patch.object(handoff.desk_ask_links, "append_links", side_effect=lookup) as append:
+            result = handoff.queue_text(self.store, self.terminal, "standalone-test", "ask:test")
+        append.assert_called_once()
+        self.assertEqual(result["text"], "queued")
 
     def photo_request(self):
         path = self.root / "kiosk.png"
@@ -976,6 +1066,42 @@ class HerdrPruneTests(unittest.TestCase):
         ):
             result = handoff.serve_relay("peer")
         self.assertEqual(result, {"unlink": "closed", "revoked": [binding.binding_id]})
+
+    def test_relay_ask_refs_cannot_push_reply_over_limit(self):
+        terminal = handoff.Terminal("t1", "t1:" + "a" * 64, self.root, "idle", space="Synthetic")
+        text = "Review release-plan. " + "🔔" * 12000
+        refs = {f"{i:016x}": "release-plan" for i in range(1000)}
+        with patch.object(handoff, "hub_configured", return_value=True), patch.object(
+            handoff, "current_terminal_address", return_value="t1"
+        ), patch.object(handoff, "inspect_terminal", return_value=terminal), patch.object(
+            handoff.desk_ask_links, "open_refs", return_value=refs
+        ), patch.object(handoff, "hub_call", return_value={}) as call, patch(
+            "sys.argv", ["herdr-telegram", "reply", "1:" + "b" * 32]
+        ), patch("sys.stdin", io.StringIO(text)), patch("sys.stdout", io.StringIO()):
+            self.assertEqual(handoff.main(), 0)
+        request = call.call_args.args[0]
+        self.assertEqual(request["text"], text)
+        self.assertLessEqual(len(json.dumps(request)), handoff.RELAY_TEXT_LIMIT)
+
+    def test_relay_forwards_original_reply_after_unsafe_lookup(self):
+        terminal = handoff.Terminal("t1", "t1:" + "a" * 64, self.root, "idle")
+        (self.root / "DESK.md").touch()
+        (self.root / "ASKS").mkdir()
+        (self.root / "ASKS" / "test-dir.json").mkdir()
+        text = "Check ask:test-dir."
+        with patch.object(handoff, "hub_configured", return_value=True), patch.object(
+            handoff, "current_terminal_address", return_value="t1"
+        ), patch.object(handoff, "inspect_terminal", return_value=terminal), patch.object(
+            handoff, "hub_call", return_value={}
+        ) as call, patch.dict(os.environ, {"DESK_ROOT": str(self.root), "XDG_CONFIG_HOME": str(self.root)}), patch(
+            "sys.argv", ["herdr-telegram", "reply", "1:" + "b" * 32]
+        ), patch("sys.stdin", io.StringIO(text)), patch("sys.stdout", io.StringIO()), self.assertLogs(
+            "desk_ask_links", level="WARNING"
+        ):
+            self.assertEqual(handoff.main(), 0)
+        request = call.call_args.args[0]
+        self.assertEqual(request["text"], text)
+        self.assertIs(request["ask_refs"], False)
 
     def test_older_hub_refuses_unlink_with_a_clean_error(self):
         terminal = handoff.Terminal("t1", "t1:" + "a" * 64, self.root, "idle")

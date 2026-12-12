@@ -4264,3 +4264,33 @@ temporary home. The new tests fail on
 main `5a53c37`. The macOS paths (Keychain, `mac_bot.py setup`) are exercised
 with fakes on Linux only.
 
+
+## Portal links in Herdr text
+
+Herdr replies and standalone text posts append a `Links:` footer for open
+desk asks mentioned in the message. The footer contains only portal URLs.
+Single-word keys match in backticks, next to the word `ask`, or after
+`ask:`. An existing portal item URL or HQ `#a…` anchor for the same ask
+suppresses its footer entry.
+
+The lookup reads `ASKS/<key>.json` in desks under `DESK_ROOT` (default
+`~/desks`) and uses HQ's `data/asks.json` snapshot when present. It hashes
+valid `machine:/absolute/desk/path:key` identities with SHA-256 and takes the
+first 16 hex digits. Opaque references must be exactly 16 hex digits or
+`#a` followed by 10 hex digits. A local closed record suppresses matching
+snapshot and relay references. The lookup opens files in nonblocking mode,
+rejects final-component symlinks and non-regular files, and checks the size
+on the open descriptor before reading. It allows up to 256 file lookups,
+2,048 directory entries, and 4 MiB of reads in total. Individual ask and
+machine config files are limited to 64 KiB. Read errors and budget exhaustion
+log one warning and leave the text unchanged. Lookup runs before reply and
+standalone text write transactions. The origin omits reference metadata if
+the serialized request would exceed the 150 KB relay limit.
+
+Telegram's existing splitter handles the combined text. Spoken replies
+synthesize the original answer and include the footer in their text part.
+
+Regression tests use synthetic records for colon mentions, unreadable
+config and ask records, closed asks referenced by a relay, request size,
+malformed identities, and meeting-review footer privacy. Outbox tests use
+synthetic FIFO, directory, symlink, device-mode, oversized, and many-key cases.
