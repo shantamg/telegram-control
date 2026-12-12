@@ -532,7 +532,10 @@ class GateProcessTest(unittest.TestCase):
         self.directory.cleanup()
 
     def limits(self, values, **extra):
-        (self.config / "config.json").write_text(json.dumps({**FAST_WAITS, **values, **extra}))
+        # These tests exercise process and queue behavior. Memory admission
+        # uses controlled host readings in RemoteRunTest.
+        defaults = {**FAST_WAITS, "remote_memory_default": "1M", "remote_memory_reserve": "0G"}
+        (self.config / "config.json").write_text(json.dumps({**defaults, **values, **extra}))
 
     def gate(self, *args, stdin=None):
         return subprocess.run([sys.executable, str(GATE), *args], env=self.env, input=stdin,
@@ -859,16 +862,24 @@ class GateProcessTest(unittest.TestCase):
 
     def test_a_stopped_waiter_does_not_hold_the_line(self):
         log = Path(self.directory.name) / "order"
-        holder = self.hold_slot("2")
+        # Stop the first waiter during its sleep between admission attempts.
+        # The next process uses the normal poll interval and stale threshold.
+        self.limits(RELAXED, heavy_slots=1, wait_poll_s=30, stale_wait_s=60)
+        holder = self.hold_slot("60")
         stopped = self.waiter("stopped", log)
-        self.await_status("wait:heavy")
+        self.read_until(stopped, "waiting on")
         os.kill(stopped.pid, signal.SIGSTOP)
+        self.limits(RELAXED, heavy_slots=1)
         newer = self.waiter("newer", log)
         try:
+            holder.terminate()
             holder.wait()
-            newer.communicate(timeout=FAST_WAITS["stale_wait_s"] + 30)
-            self.assertEqual((newer.returncode, log.read_text().split()), (0, ["newer"]))
+            _, err = newer.communicate(timeout=FAST_WAITS["stale_wait_s"] + 30)
+            self.assertEqual((newer.returncode, log.read_text().split()), (0, ["newer"]), err)
         finally:
+            if newer.poll() is None:
+                newer.kill()
+                newer.communicate()
             os.kill(stopped.pid, signal.SIGCONT)
             stopped.kill()
             stopped.communicate()
