@@ -1747,6 +1747,7 @@ def queue_text(
         raise StoreError("Use a lowercase text key of up to 64 letters, digits or hyphens.")
     if not isinstance(text, str) or not text or len(text) > TEXT_LIMIT:
         raise StoreError("Pass 1 to 40,000 characters of message text on stdin.")
+    linked_text = desk_ask_links.append_links(text, ask_refs)
     store.connection.execute("BEGIN IMMEDIATE")
     try:
         binding = standalone_topic(store, terminal)
@@ -1759,7 +1760,6 @@ def queue_text(
         ]
         if not operations:
             require_standalone_key(store, binding, key)
-            linked_text = desk_ask_links.append_links(text, ask_refs)
             for index, chunk in enumerate(telegram_formatting.render_plain_chunks(linked_text, speaker="", limit=3800)):
                 params = {"chat_id": binding.chat_id, "message_thread_id": binding.message_thread_id}
                 chunk.add_to_params(params)

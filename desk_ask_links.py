@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 
 
 PORTAL = "https://hq-bot.tailcc55f6.ts.net"
@@ -20,6 +21,10 @@ URL = re.compile(r"https?://[^\s<>`]+")
 ASK_BEFORE = re.compile(r"""\bask(?:[ \t]*:[ \t]*|[ \t]+)[‘“"']?$""", re.IGNORECASE)
 ASK_AFTER = re.compile(r"[ \t]+ask\b", re.IGNORECASE)
 LOGGER = logging.getLogger(__name__)
+MAX_FILES = 256
+MAX_DIRECTORY_ENTRIES = 2048
+MAX_ASK_BYTES = 64 * 1024
+MAX_TOTAL_BYTES = 4 * 1024 * 1024
 
 
 def mentioned_keys(text: str) -> list[str]:
@@ -33,37 +38,71 @@ def mentioned_keys(text: str) -> list[str]:
     return list(keys)
 
 
-def read_object(path: Path) -> dict | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+class LookupBudget:
+    def __init__(self):
+        self.files = MAX_FILES
+        self.entries = MAX_DIRECTORY_ENTRIES
+        self.bytes = MAX_TOTAL_BYTES
+
+    def read_text(self, path: Path, limit: int) -> str | None:
+        self.files -= 1
+        limit = min(limit, self.bytes - 1)
+        if self.files < 0 or limit < 0:
+            raise ValueError("Desk ask lookup budget exhausted")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        if not nofollow and path.is_symlink():
+            raise ValueError("Symbolic link in desk ask lookup")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | nofollow)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise ValueError("Expected a bounded regular file")
+            data = os.read(fd, limit + 1)
+            self.bytes -= len(data)
+            if len(data) > limit:
+                raise ValueError("Desk ask file exceeds its size limit")
+            return data.decode("utf-8")
+        finally:
+            os.close(fd)
+
+
+def read_object(path: Path, budget: LookupBudget, limit: int) -> dict | None:
+    text = budget.read_text(path, limit)
+    if text is None:
         return None
+    data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
     return data
 
 
-def desks_under(root: Path, depth: int = 3):
+def desks_under(root: Path, budget: LookupBudget, depth: int = 3):
     # Same boundary as desk: stop inside a desk and skip symlinked children.
     if (root / "DESK.md").is_file():
         yield root
     elif depth:
         try:
-            children = sorted(root.iterdir())
+            with os.scandir(root) as entries:
+                children = []
+                for entry in entries:
+                    budget.entries -= 1
+                    if budget.entries < 0:
+                        raise ValueError("Desk directory lookup budget exhausted")
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append(Path(entry.path))
         except FileNotFoundError:
             return
         for child in children:
-            if not child.is_symlink() and child.is_dir():
-                yield from desks_under(child, depth - 1)
+            yield from desks_under(child, budget, depth - 1)
 
 
-def machine_name() -> str:
+def machine_name(budget: LookupBudget) -> str:
     config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    try:
-        configured = (config / "desk" / "machine").read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        configured = ""
-    return os.environ.get("DESK_MACHINE") or configured or socket.gethostname().split(".")[0]
+    configured = budget.read_text(config / "desk" / "machine", MAX_ASK_BYTES)
+    return os.environ.get("DESK_MACHINE") or (configured or "").strip() or socket.gethostname().split(".")[0]
 
 
 def item_ref(identity: str) -> str:
@@ -92,9 +131,12 @@ def open_refs(keys: list[str], origin_refs: object = None) -> dict[str, str] | N
                     if isinstance(ref, str) and REF.fullmatch(ref)
                     and isinstance(key, str) and key in wanted)
     try:
+        if len(keys) > MAX_FILES:
+            raise ValueError("Too many desk ask keys")
+        budget = LookupBudget()
         root = Path(os.environ.get("DESK_ROOT", str(Path.home() / "desks"))).expanduser()
-        machine = machine_name()
-        snapshot = read_object(root / "hq" / "data" / "asks.json")
+        machine = machine_name(budget)
+        snapshot = read_object(root / "hq" / "data" / "asks.json", budget, MAX_TOTAL_BYTES)
         if snapshot is not None:
             rows = snapshot.get("asks")
             if not isinstance(rows, list):
@@ -108,10 +150,10 @@ def open_refs(keys: list[str], origin_refs: object = None) -> dict[str, str] | N
                     ref = snapshot_ref(identity, key)
                     if ref is not None:
                         refs[ref] = key
-        for desk in desks_under(root):
+        for desk in desks_under(root, budget):
             for key in keys:
                 path = desk / "ASKS" / f"{key}.json"
-                record = read_object(path) if not path.is_symlink() else None
+                record = read_object(path, budget, MAX_ASK_BYTES)
                 if record is None:
                     continue
                 if record.get("key") != key or not isinstance(record.get("state"), str):

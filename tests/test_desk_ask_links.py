@@ -123,3 +123,16 @@ class DeskAskLinksTests(unittest.TestCase):
     def test_origin_read_failure_leaves_text_unchanged_at_the_hub(self):
         text = "Check release-plan."
         self.assertEqual(links.append_links(text, False), text)
+
+    def test_lookup_discards_partial_links_when_file_count_is_exhausted(self):
+        text = "Check release-plan and ask:snapshots."
+        with patch.object(links, "MAX_FILES", 3), self.assertLogs("desk_ask_links") as logs:
+            self.assertEqual(links.append_links(text), text)
+        self.assertEqual(len(logs.output), 1)
+
+    def test_lookup_discards_partial_links_when_byte_budget_is_exhausted(self):
+        text = "Check release-plan and ask:snapshots."
+        largest_record = max(path.stat().st_size for path in (self.desk / "ASKS").iterdir())
+        with patch.object(links, "MAX_TOTAL_BYTES", largest_record + 1), self.assertLogs("desk_ask_links") as logs:
+            self.assertEqual(links.append_links(text), text)
+        self.assertEqual(len(logs.output), 1)

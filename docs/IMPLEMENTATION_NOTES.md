@@ -4214,13 +4214,19 @@ The lookup reads `ASKS/<key>.json` in desks under `DESK_ROOT` (default
 valid `machine:/absolute/desk/path:key` identities with SHA-256 and takes the
 first 16 hex digits. Opaque references must be exactly 16 hex digits or
 `#a` followed by 10 hex digits. A local closed record suppresses matching
-snapshot and relay references. Config or ask read errors log one warning
-and leave the text unchanged. The origin omits reference metadata if the
-serialized request would exceed the 150 KB relay limit.
+snapshot and relay references. The lookup opens files in nonblocking mode,
+rejects final-component symlinks and non-regular files, and checks the size
+on the open descriptor before reading. It allows up to 256 file lookups,
+2,048 directory entries, and 4 MiB of reads in total. Individual ask and
+machine config files are limited to 64 KiB. Read errors and budget exhaustion
+log one warning and leave the text unchanged. Lookup runs before reply and
+standalone text write transactions. The origin omits reference metadata if
+the serialized request would exceed the 150 KB relay limit.
 
 Telegram's existing splitter handles the combined text. Spoken replies
 synthesize the original answer and include the footer in their text part.
 
 Regression tests use synthetic records for colon mentions, unreadable
 config and ask records, closed asks referenced by a relay, request size,
-malformed identities, and meeting-review footer privacy.
+malformed identities, and meeting-review footer privacy. Outbox tests use
+synthetic FIFO, directory, symlink, device-mode, oversized, and many-key cases.
