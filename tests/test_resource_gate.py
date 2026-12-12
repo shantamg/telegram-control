@@ -1105,6 +1105,7 @@ class ConfigFailClosedTest(unittest.TestCase):
             ({"min_mem_available_pct": float("nan")}, "min_mem_available_pct"),
             ({"max_disk_used_pct": [90]}, "max_disk_used_pct"),
             ({"remote_order": "bot-a"}, "remote_order"),
+            ({"remote_auto_exclude": "lovely-bot"}, "remote_auto_exclude"),
             ({"remote_repos": {"akasha": True}}, "remote_repos"),
             ({"remote_memory_max": "lots"}, "remote_memory_max"),
         ):
@@ -1692,6 +1693,34 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((down.returncode, down.stdout), (1, ""))
         self.assertIn("bot-a: no free heavy slot (0 of 2): 1 of 2 heavy slots held", down.stderr)
         self.assertIn("bot-b: exit 1: hc: machine is not connected", down.stderr)
+
+    def test_auto_never_picks_an_excluded_machine_but_a_named_one_still_runs(self):
+        config = self.local / ".config/resource-gate/config.json"
+        for order in ([], ["bot-b", "bot-a"]):
+            with self.subTest(order=order):
+                config.write_text(json.dumps({**RELAXED, "remote_order": order, "remote_auto_exclude": ["bot-b"]}))
+                done = self.gate("--remote", "auto", "echo ran")
+                self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+                self.assertIn("--remote auto never picks bot-b (remote_auto_exclude in", done.stderr)
+                self.assertIn("running on bot-a:", done.stderr)  # bot-b has more free slots, or comes first
+                self.assertNotIn("bot-b:", done.stderr)
+        named = self.gate("--remote", "bot-b", "echo named")
+        self.assertEqual((named.returncode, named.stdout), (0, "named\n"), named.stderr)
+        self.assertIn("running on bot-b:", named.stderr)
+        self.assertNotIn("never picks", named.stderr)
+
+    def test_auto_falls_back_to_the_local_gate_when_only_excluded_machines_remain(self):
+        config = self.local / ".config/resource-gate/config.json"
+        for order, why in (([], "no other machine is connected outside remote_auto_exclude"),
+                           (["bot-b"], "remote_order lists no machine but caller-box outside remote_auto_exclude")):
+            with self.subTest(order=order):
+                config.write_text(json.dumps({**RELAXED, "remote_order": order, "remote_auto_exclude": ["bot-b"]}))
+                done = self.gate("--remote", "auto", "echo here", FAKE_HC_MACHINES="bot-b")
+                self.assertEqual((done.returncode, done.stdout), (0, "here\n"), done.stderr)
+                self.assertIn(why, done.stderr)
+                self.assertIn("running on caller-box's gate instead", done.stderr)
+                calls = self.root / "calls.jsonl"
+                self.assertFalse(calls.exists() and calls.read_text(), "an excluded machine was probed")
 
     def test_auto_ignores_stale_wait_markers_when_counting_free_slots(self):
         config = self.local / ".config/resource-gate/config.json"

@@ -3739,6 +3739,20 @@ and runs CMD there, in that host's own gate:
   name (`~/.config/desk/machine`) or its hostname.
   The fake-transport tests cover a remote slot opening during a local wait,
   a stale waiter on a destination, and separate busy and unreachable messages.
+- **Machines `auto` never picks:** `remote_auto_exclude` in the gate config
+  lists machines `--remote auto` skips, whether `hc machine ls` reports them or
+  `remote_order` names them; they are not even probed. Every `--remote auto`
+  run with a non-empty list first prints
+  `gate: --remote auto never picks <names> (remote_auto_exclude in <config>)`.
+  Naming one with `--remote <machine>` still runs there. When the exclusion
+  leaves no candidate, `auto` falls back to the local gate as it does with no
+  connected machine, and the reason says "outside remote_auto_exclude". On
+  2026-12-10 hq-bot's `remote_order` of `["mmc-bot", "lovely-bot"]` sent four
+  Tooling test runs to lovely-bot, the Lovely desk's 2 GB machine; a list
+  in config, rather than a name in the code, keeps the repo free of machine
+  names. The fake-transport tests cover the list with and without
+  `remote_order`, a named excluded machine, and the local fallback with no
+  probe of the excluded machine.
 - **Browser jobs:** `--needs browser` with `--remote auto` first considers
   compatible hosts with both a free heavy slot and an executable Chromium or
   Chromium headless shell in their Playwright cache. It ranks those hosts by
@@ -4157,7 +4171,7 @@ A valid config behaves as before.
 | gate `settings()` | The built-in `DEFAULTS`, and the gate says so: `gate run`, `gate launch-spawn` and `gate status` print "no <path>; using the built-in limits (...)". | `ConfigError`. Every action that needs the limits prints the reason and exits 78 (`CONFIG_ERROR`), not 75, so a caller that waits for room does not wait on a file that needs fixing. `gate hook` denies heavy, narrow, spawn and worktree commands with the same reason; commands it does not gate still pass, and `gate off` and `gate on` still work. A `config.json` that links to a missing file and a config folder that cannot be read (so the `off` switch cannot be checked) are the same error. |
 
 The gate checks that the numeric limits are finite numbers, that
-`remote_order` and `remote_repos` are lists of strings and that
+`remote_order`, `remote_auto_exclude` and `remote_repos` are lists of strings and that
 `remote_memory_max` is a size. `wait_poll_s` and `stale_wait_s` keep their
 earlier rule: a bad value falls back to the default with a warning. `gate run`
 no longer reads the config while building its argument parser, so
