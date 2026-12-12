@@ -1,3 +1,4 @@
+import hmac
 import importlib.util
 import json
 import os
@@ -532,7 +533,10 @@ class GateProcessTest(unittest.TestCase):
         self.directory.cleanup()
 
     def limits(self, values, **extra):
-        (self.config / "config.json").write_text(json.dumps({**FAST_WAITS, **values, **extra}))
+        # These tests exercise process and queue behavior. Memory admission
+        # uses controlled host readings in RemoteRunTest.
+        defaults = {**FAST_WAITS, "remote_memory_default": "1M", "remote_memory_reserve": "0G"}
+        (self.config / "config.json").write_text(json.dumps({**defaults, **values, **extra}))
 
     def gate(self, *args, stdin=None):
         return subprocess.run([sys.executable, str(GATE), *args], env=self.env, input=stdin,
@@ -859,16 +863,24 @@ class GateProcessTest(unittest.TestCase):
 
     def test_a_stopped_waiter_does_not_hold_the_line(self):
         log = Path(self.directory.name) / "order"
-        holder = self.hold_slot("2")
+        # Stop the first waiter during its sleep between admission attempts.
+        # The next process uses the normal poll interval and stale threshold.
+        self.limits(RELAXED, heavy_slots=1, wait_poll_s=30, stale_wait_s=60)
+        holder = self.hold_slot("60")
         stopped = self.waiter("stopped", log)
-        self.await_status("wait:heavy")
+        self.read_until(stopped, "waiting on")
         os.kill(stopped.pid, signal.SIGSTOP)
+        self.limits(RELAXED, heavy_slots=1)
         newer = self.waiter("newer", log)
         try:
+            holder.terminate()
             holder.wait()
-            newer.communicate(timeout=FAST_WAITS["stale_wait_s"] + 30)
-            self.assertEqual((newer.returncode, log.read_text().split()), (0, ["newer"]))
+            _, err = newer.communicate(timeout=FAST_WAITS["stale_wait_s"] + 30)
+            self.assertEqual((newer.returncode, log.read_text().split()), (0, ["newer"]), err)
         finally:
+            if newer.poll() is None:
+                newer.kill()
+                newer.communicate()
             os.kill(stopped.pid, signal.SIGCONT)
             stopped.kill()
             stopped.communicate()
@@ -1413,11 +1425,18 @@ if args[5:7] == ["probe", "-"] and on == os.environ.get("FAKE_HC_OPENS"):
         pass
     else:
         result(0, json.dumps({"protocol": 2, "sandbox": True, "bounded_writes": True,
-                              "free": 0, "heavy_slots": 2, "cpus": 8}).encode())
+                              "free": 0, "heavy_slots": 2, "cpus": 8,
+                              "mem_available_bytes": 16 << 30, "mem_max_bytes": 16 << 30,
+                              "mem_reserve_bytes": 2 << 30, "mem_reserved_bytes": 0}).encode())
 with open(os.path.join(os.environ["FAKE_HC_ROOT"], "calls.jsonl"), "a") as trace:
     trace.write(json.dumps({"argv": args[1:], "stdin": piped}) + "\n")
-done = subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL,
-                      capture_output=True)
+if args[5:6] == ["start"] and os.environ.get("FAKE_HC_LEGACY_SPEC"):
+    request = json.load(sys.stdin)
+    del request["memory_cap"]
+    done = subprocess.run(args[1:], cwd=home, env=env, input=json.dumps(request).encode(), capture_output=True)
+else:
+    done = subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL,
+                          capture_output=True)
 result(done.returncode, done.stdout, done.stderr)
 '''
 
@@ -1454,6 +1473,9 @@ launch_systemd = gate.launch_remote_unit
 def launch(unit, runner):
     if config.get("test_real_systemd"):
         return launch_systemd(unit, runner)
+    cap = next(arg.split("=")[1] for arg in unit if arg.startswith("MemoryMax="))
+    with (Path.home() / "unit-memory-caps").open("a") as caps:
+        caps.write(cap + "\n")
     if config.get("test_never_launch"):
         # Simulate a unit acknowledged by systemd that never ran. Skip the startup grace.
         spec_file = gate.REMOTE_DIR / runner[-1] / "spec.json"
@@ -1469,11 +1491,25 @@ def problem():
         return "destination resource gate is off"
     return ""
 
+available = config.get("test_memory_available_gb", 24)
+if sys.argv[1:3] != ["remote-v2", "probe"]:
+    available = config.get("test_memory_after_probe_gb", available)
+if sys.argv[1:3] == ["run", "--pool"]:
+    available = config.get("test_memory_at_admission_gb", available)
+def memory():
+    if config.get("test_memory_frees_while_waiting") and any(gate.STATE.glob("wait-*.json")):
+        return 40, 12
+    return available / 30 * 100, available
+
+gate.memory = memory
+gate.physical_memory = lambda: 30 << 30
+if config.get("test_memory_events"):
+    gate.remote_cgroup = lambda _run_id: Path.home() / "cgroup"
 gate.sandbox_argv = sandbox
 gate.launch_remote_unit = launch
 gate.remote_support_problem = problem
 if not config.get("test_real_systemd"):
-    gate.require_remote_unit = lambda _run_id: None
+    gate.require_remote_unit = lambda _run_id, _cap: None
 sys.exit(gate.main())
 """
 
@@ -1654,10 +1690,175 @@ class RemoteRunTest(unittest.TestCase):
                 self.assertEqual(browser_job.returncode, 0, browser_job.stderr)
                 self.assertIn("bot-a:", browser_job.stderr)
 
+    def test_auto_skips_a_host_that_cannot_fit_the_job_and_desk_reserve(self):
+        config = self.local / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "remote_order": ["bot-a", "bot-b"]}))
+        first = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        first.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7}))
+        done = self.gate("--remote", "auto", "--mem", "6G", "echo ran")
+        self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+        self.assertIn("running on bot-b:", done.stderr)
+        refused = self.gate("--remote", "bot-a", "--mem", "6G", "echo should-not-run")
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("7 GiB available, need 6 GiB for the job plus 2 GiB desk reserve", refused.stderr)
+        first.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7,
+                                     "remote_memory_reserve": "1G"}))
+        admitted = self.gate("--remote", "bot-a", "--mem", "6G", "echo ran")
+        self.assertEqual((admitted.returncode, admitted.stdout), (0, "ran\n"), admitted.stderr)
+
+    def test_learned_memory_is_required_on_local_fallback_and_plain_run(self):
+        config = ".config/resource-gate/config.json"
+        command = "echo learned"
+        home = self.bots["bot-a"]
+        (home / config).write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_events": True}))
+        group = home / "cgroup"
+        group.mkdir()
+        (group / "memory.peak").write_text(str(int(6.6 * (1 << 30))))
+        (group / "memory.events.local").write_text("oom 0\noom_kill 0\n")
+        learned = self.gate("--remote", "bot-a", "--mem", "7G", command)
+        self.assertEqual(learned.returncode, 0, learned.stderr)
+        low = {**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7, "wait_poll_s": 0.05}
+        for host in (self.local, *self.bots.values()):
+            (host / config).write_text(json.dumps(low))
+
+        def run(*options):
+            return subprocess.run([str(self.local / ".local/bin/gate"), "run", *options, command],
+                                  cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=15)
+
+        for options in (("--remote", "auto"), (), ("--remote", "bot-a", "--wait")):
+            with self.subTest(options=options):
+                denied = run(*options)
+                self.assertNotEqual(denied.returncode, 0, denied.stderr)
+                self.assertEqual(denied.stdout, "")
+                self.assertIn("7 GiB available, need 8.25 GiB for the job plus 2 GiB desk reserve", denied.stderr)
+                if options == ("--remote", "auto"):
+                    for host in ("bot-a:", "bot-b:", "caller-box"):
+                        self.assertIn(host, denied.stderr)
+        (self.local / config).write_text(json.dumps({**low, "test_memory_frees_while_waiting": True}))
+        expired = run("--remote", "auto", "--wait", "--max-wait", "0.01")
+        self.assertEqual((expired.returncode, expired.stdout), (gate.REFUSED, ""), expired.stderr)
+        self.assertIn("waiting on caller-box", expired.stderr)
+        queued = run("--remote", "auto", "--wait", "--max-wait", "5")
+        self.assertEqual((queued.returncode, queued.stdout), (0, "learned\n"), queued.stderr)
+        self.assertIn("waiting on caller-box", queued.stderr)
+        self.assertIn("admitted after", queued.stderr)
+
+    def test_legacy_request_fits_with_seven_gib_available(self):
+        home = self.bots["bot-a"]
+        config = home / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7}))
+        command = "echo legacy"
+        legacy = self.gate("--remote", "bot-a", command, FAKE_HC_LEGACY_SPEC="1")
+        self.assertEqual((legacy.returncode, legacy.stdout), (0, "legacy\n"), legacy.stderr)
+        caps = home / "unit-memory-caps"
+        self.assertEqual(caps.read_text().splitlines(), [str(2 << 30)])
+
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7,
+                                      "remote_memory_max": "6G", "remote_memory_default": "6G"}))
+        legacy = self.gate("--remote", "bot-a", command, FAKE_HC_LEGACY_SPEC="1")
+        self.assertEqual((legacy.returncode, legacy.stdout), (0, "legacy\n"), legacy.stderr)
+        self.assertEqual(caps.read_text().splitlines(), [str(2 << 30)] * 2)
+
+        state = home / ".local/state/resource-gate"
+        secret = (state / "summary.key").read_bytes()
+        key = hmac.new(secret, b"telegram-control\0.\0echo legacy", "sha256").hexdigest()
+        (state / "remote-memory.json").write_text(json.dumps({key: [{"peak": 4 << 30, "oom_cap": 0}]}))
+        learned = self.gate("--remote", "bot-a", command, FAKE_HC_LEGACY_SPEC="1")
+        self.assertEqual((learned.returncode, learned.stdout), (0, "legacy\n"), learned.stderr)
+        explicit = self.gate("--remote", "bot-a", "--mem", "3G", command)
+        self.assertEqual((explicit.returncode, explicit.stdout), (0, "legacy\n"), explicit.stderr)
+        self.assertEqual(caps.read_text().splitlines(), [str(size << 30) for size in (2, 2, 5, 3)])
+
+    def test_bad_history_is_preserved_and_sizing_uses_the_default(self):
+        state = self.local / ".local/state/resource-gate"
+        state.mkdir(parents=True)
+        history = state / "remote-memory.json"
+        for bad in ("[" * 2000 + "]" * 2000, '{"bad": []}', '{"broken":', " " * (1024 * 1024)):
+            with self.subTest(size=len(bad)):
+                history.write_text(bad)
+                done = self.gate("--remote", "bot-a", "echo default")
+                self.assertEqual((done.returncode, done.stdout), (0, "default\n"), done.stderr)
+                self.assertIn("cap 2 GiB", done.stderr)
+                self.assertEqual(done.stderr.count("invalid memory history"), 1, done.stderr)
+                self.assertFalse(history.exists())
+                self.assertIn(bad, [path.read_text() for path in state.glob("remote-memory.json.corrupt-*")])
+
+    def test_destination_rechecks_memory_after_probe(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 12,
+                                      "test_memory_after_probe_gb": 7}))
+        done = self.gate("--remote", "bot-a", "--mem", "6G", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("could not start the run on bot-a: remote-v2: 7 GiB available", done.stderr)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_heavy_admission_rechecks_memory_after_launch(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2,
+                                      "test_memory_at_admission_gb": 7}))
+        done = self.gate("--remote", "bot-a", "--mem", "6G", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (gate.REFUSED, ""), done.stderr)
+        self.assertIn("7 GiB available, need 6 GiB for the job plus 2 GiB desk reserve", done.stderr)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    def test_probe_accounts_for_memory_reserved_by_another_guest(self):
+        home = self.bots["bot-b"]
+        config = home / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 3, "test_memory_available_gb": 12}))
+        state = home / ".local/state/resource-gate"
+        state.mkdir(parents=True)
+        (state / "heavy-1.json").write_text(json.dumps({
+            "pool": "heavy", "pid": os.getpid(), "started": time.time(), "terminal": "",
+            "source": "caller-box:other-worktree", "slot": 1, "memory_cap": 6 << 30,
+        }))
+        done = self.gate("--remote", "bot-b", "--mem", "6G", "echo should-not-run")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("6 GiB reserved for active jobs", done.stderr)
+
+    def test_oom_learns_from_the_repeated_command(self):
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_events": True}))
+        group = self.bots["bot-a"] / "cgroup"
+        group.mkdir()
+        # Replay the incident values from the desk report (2 GiB cap, 1.7 GiB peak).
+        (group / "memory.peak").write_text(str(int(1.7 * (1 << 30))))
+        events = group / "memory.events.local"
+        events.write_text("max 3\noom 1\noom_kill 1\n")
+        command = "echo ran"
+        first = self.gate("--remote", "bot-a", command)
+        self.assertEqual((first.returncode, first.stdout), (137, "ran\n"), first.stderr)
+        self.assertIn("memory cap 2 GiB too small; peak 1.7 GiB", first.stderr)
+        events.write_text("max 0\noom 0\noom_kill 1\n")  # a host OOM is not a cap OOM
+        retry = self.gate("--remote", "bot-a", " " + command + " ")
+        self.assertEqual((retry.returncode, retry.stdout), (0, "ran\n"), retry.stderr)
+        caps = (self.bots["bot-a"] / "unit-memory-caps").read_text().splitlines()
+        self.assertEqual(caps, [str(2 << 30), str(5 << 29)])
+        self.assertNotIn("too small", retry.stderr)
+
+    def test_measured_peak_learns_a_cap_and_old_maximum_is_preserved(self):
+        home = self.bots["bot-a"]
+        config = home / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_events": True}))
+        group = home / "cgroup"
+        group.mkdir()
+        (group / "memory.peak").write_text(str(4 << 30))
+        (group / "memory.events.local").write_text("oom 0\noom_kill 0\n")
+        first = self.gate("--remote", "bot-a", "--mem", "6G", "echo learned")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.gate("--remote", "bot-a", "echo learned")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("cap 5 GiB", second.stderr)
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "remote_memory_max": "2G"}))
+        refused = self.gate("--remote", "bot-a", "--mem", "6G", "echo learned")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("exceeds host maximum 2 GiB", refused.stderr)
+        legacy = self.gate("--remote", "bot-a", "echo legacy")
+        self.assertEqual((legacy.returncode, legacy.stdout), (0, "legacy\n"), legacy.stderr)
+
     def test_only_remote_browser_jobs_get_a_larger_address_space(self):
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "test_show_as_limit": True}))
-        for options, expected in (([], str(2 << 30)), (["--needs", "browser"], str(2 << 40))):
+        config.write_text(json.dumps({**RELAXED, "test_show_as_limit": True, "remote_memory_max": "16G"}))
+        for options, expected in (([], str(16 << 30)), (["--needs", "browser"], str(2 << 40))):
             with self.subTest(options=options):
                 done = self.gate("--remote", "bot-a", *options, 'printf "%s" "$TEST_AS_LIMIT"')
                 self.assertEqual((done.returncode, done.stdout), (0, expected), done.stderr)
@@ -1669,7 +1870,7 @@ class RemoteRunTest(unittest.TestCase):
         old.write_text("#!/bin/sh\necho '" + json.dumps(probe) + "'\n")
         done = self.gate("--remote", "bot-a", "--needs", "browser", "echo should-not-run")
         self.assertEqual((done.returncode, done.stdout), (1, ""))
-        self.assertIn("no destination advertises the browser profile", done.stderr)
+        self.assertIn("destination runner does not advertise memory capacity", done.stderr)
         calls = [json.loads(row) for row in (self.root / "calls.jsonl").read_text().splitlines()]
         self.assertEqual([call["argv"][4] for call in calls], ["probe"])
 
@@ -1729,7 +1930,7 @@ class RemoteRunTest(unittest.TestCase):
     def test_no_reachable_machine_falls_back_to_the_local_gate(self):
         done = self.gate("--remote", "auto", "echo here; exit 4", FAKE_HC_MACHINES="")
         self.assertEqual((done.returncode, done.stdout), (4, "here\n"), done.stderr)
-        self.assertIn("running on caller-box's gate instead", done.stderr)
+        self.assertIn("trying caller-box's gate", done.stderr)
         down = self.gate("--remote", "auto", "echo here", FAKE_HC_DOWN="bot-a,bot-b")
         self.assertEqual((down.returncode, down.stdout), (1, ""))
         self.assertIn("cannot run remotely:", down.stderr)
@@ -1895,7 +2096,7 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("local requests are waiting for the host's gate", done.stderr)
         fallback = self.gate("--remote", "auto", "--wait", "echo local", FAKE_HC_MACHINES="bot-a")
         self.assertEqual((fallback.returncode, fallback.stdout), (0, "local\n"), fallback.stderr)
-        self.assertIn("running on caller-box's gate instead", fallback.stderr)
+        self.assertIn("trying caller-box's gate", fallback.stderr)
 
     def test_killing_the_caller_stops_the_remote_command_and_cleans_up(self):
         caller = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo $$; exec sleep 60"],
@@ -2001,12 +2202,12 @@ class SandboxTest(unittest.TestCase):
                 (group / name).write_text(value)
             with unittest.mock.patch.object(gate, "remote_cgroup", return_value=group), \
                     unittest.mock.patch.object(gate, "settings", return_value=gate.DEFAULTS):
-                gate.require_remote_unit("fixture")
+                gate.require_remote_unit("fixture", 2 << 30)
                 for name, wrong in (("memory.max", "max"), ("pids.max", "1024"), ("memory.swap.max", "1")):
                     with self.subTest(name=name):
                         (group / name).write_text(wrong)
                         with self.assertRaises(ValueError):
-                            gate.require_remote_unit("fixture")
+                            gate.require_remote_unit("fixture", 2 << 30)
                         (group / name).write_text(limits[name])
 
     def test_memory_sizes_read_like_systemds(self):

@@ -3747,7 +3747,7 @@ hq-bot has one heavy slot, and test runs queued on it for most of a busy day,
 while mmc-bot (8 CPUs, 4 heavy slots) and lovely-bot (8 CPUs, 2) sat idle. The
 owner allowed agents to run tests on other machines.
 
-`gate run --remote auto|<machine> [--wait] [--needs browser] [--time-limit MIN] CMD`, run
+`gate run --remote auto|<machine> [--wait] [--mem SIZE] [--needs browser] [--time-limit MIN] CMD`, run
 inside a git worktree, ships the working tree to another machine over `hc exec`
 and runs CMD there, in that host's own gate:
 
@@ -3791,9 +3791,10 @@ and runs CMD there, in that host's own gate:
   list of machines; empty by default, because the repo names no machine),
   `auto` instead takes the first listed machine with a guest slot and
   otherwise tries the local gate. It reports each destination's refusal or
-  lack of capacity. With `--wait`, a caller queued locally checks the listed
-  machines again on each poll and leaves the local queue if one has a free
-  slot. A `remote_order` naming only this machine means no remote machine.
+  lack of capacity. With `--wait`, a caller queued locally rechecks the
+  configured or connected machines and leaves the queue when one has both a
+  guest slot and enough memory. A `remote_order` naming only this machine
+  means no remote machine.
   hq-bot sets `["mmc-bot", "lovely-bot"]`:
   the desk suite took 124 s on mmc-bot (m7i) against 321 s on lovely-bot
   (t3a). With no connected destination, or when every configured destination
@@ -3853,9 +3854,10 @@ and runs CMD there, in that host's own gate:
   gate lets go of the slot early, the runner ends the command.
 - **Limits inside the sandbox too:** the command starts under `prlimit
   --as=<remote_memory_max> --nproc=<remote_tasks_max>`, so `RLIMIT_AS` and
-  `RLIMIT_NPROC` apply inside the sandbox in addition to the unit limits. A single 2.6 GB allocation therefore fails with
-  `MemoryError` before the cgroup sees it; two 1.3 GB processes reach the
-  unit's `MemoryMax` and get the OOM note. `RLIMIT_NPROC` counts processes per user
+  `RLIMIT_NPROC` apply inside the sandbox in addition to the unit limits.
+  Ordinary jobs can reserve virtual address space up to the host ceiling.
+  Their smaller per-job cgroup cap limits resident memory, so even a single
+  process can hit that cap and trigger learning. `RLIMIT_NPROC` counts processes per user
   namespace, so the sandbox requires its own (`--unshare-user`, not `-try`);
   otherwise it would count every process of the user on the host: on
   mmc-bot, `prlimit --nproc=512 node -e ...` outside a sandbox aborts on its
@@ -3863,8 +3865,45 @@ and runs CMD there, in that host's own gate:
   can start under 2 GB there, but large virtual reservations can fail.
   `--needs browser` gives the remote job at least 2 TiB of virtual address
   space so Chromium can reserve space for V8. It does not change the unit's
-  physical `MemoryMax`, swap cap, or process cap. Ordinary remote jobs still
-  use the configured `remote_memory_max` for `RLIMIT_AS`.
+  physical `MemoryMax`, swap cap, or process cap.
+- **Job memory:** `--mem 6G` requests a 6 GiB cap. Without it, Gate starts at
+  `remote_memory_default` (2 GiB) and uses the largest recent measured
+  peak plus 25% headroom, rounded up to a MiB, when that calls for a larger cap.
+  The caller stores up to eight sizing samples per command and 128 commands in
+  its Gate state directory. Keys are private fingerprints of the repository,
+  relative working directory, and command with surrounding whitespace trimmed.
+  Gate bounds the file size and nesting and validates every sample before use.
+  It reports invalid history once, moves the file to a timestamped sibling,
+  and uses the configured default.
+  When the unit's local OOM counters show a cap kill, Gate exits nonzero,
+  reports the cap and peak on stderr, and sizes the next attempt from at least
+  the failed cap plus 25%. The unit's peak comes from its cgroup while it is
+  still running, with systemd's `MemoryPeak` as a fallback.
+  [Linux cgroup v2 memory counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files).
+- **Memory admission:** A destination advertises its available memory, desk
+  reserve (`remote_memory_reserve`, 2 GiB by default), outstanding job caps,
+  and maximum job cap. One capacity check applies to remote selection,
+  remote launch, automatic local fallback, and plain local admission.
+  A plain local run uses the same history when the command matches a learned
+  job. Automatic fallback keeps the cap used during remote selection. If
+  memory is short, Gate reports the remote and local refusals and
+  `--wait` keeps the job queued up to its wait deadline.
+  Gate checks again under the host's admission lock before reserving the cap.
+  Outstanding caps count in full, so a job that has just started and has yet
+  to allocate memory still reserves its budget. Existing CPU, disk, and slot
+  checks apply. An explicit `--mem` requires a remote host that can meet it.
+  The caller and destination both enforce `remote_memory_max`, which uses
+  physical memory when unset. A legacy request without a cap uses the
+  destination's learned size for the job or the original 2 GiB budget,
+  subject to the ceiling. Explicit sizes are rounded up to whole pages and refused
+  if the aligned size exceeds the destination ceiling.
+  Existing explicit maxima retain their values. Raise a configured 2 GiB
+  maximum on a host before using larger caps there. Upgrade a destination runner
+  before updated callers target it so they can use its memory probe.
+  Regression cases cover a learned 8.25 GiB job with 7 GiB available on each
+  host, local admission after memory frees, legacy requests with 7 GiB
+  available using both the 2 GiB default and a learned cap, and
+  oversized, deeply nested, malformed, and invalid-schema history files.
 - **Guest admission:** The destination reads the source host from the existing
   lease origin (`hq-bot/tNNN:/path/to/worktree`, or `hq-bot:/path/to/worktree`
   outside Herdr). The name still appears as `workflow-desks@hq-bot` in status.
@@ -3902,7 +3941,9 @@ and runs CMD there, in that host's own gate:
 
 Gate tests on hq-bot cover a full staging area, a runner that never starts,
 and a holder that exits before admission. They also exercise guest refusal,
-local use of the reserved slot, and automatic local fallback.
+local use of the reserved slot, automatic local fallback, and memory-based
+routing and admission. The OOM regression test replays the reported 2 GiB cap
+and 1.7 GiB peak, and checks that the next invocation receives a 2.5 GiB cap.
 Run them with `gate run --wait 'python3 -m unittest discover -s tests -p test_resource_gate.py -k RemoteRunTest -v'`.
 
 ### The sandbox
@@ -4222,7 +4263,7 @@ A valid config behaves as before.
 
 The gate checks that the numeric limits are finite numbers, that
 `remote_order` and `remote_repos` are lists of strings and that
-`remote_memory_max` is a size. `wait_poll_s` and `stale_wait_s` keep their
+`remote_memory_default`, `remote_memory_max`, and `remote_memory_reserve` are sizes. `wait_poll_s` and `stale_wait_s` keep their
 earlier rule: a bad value falls back to the default with a warning. `gate run`
 no longer reads the config while building its argument parser, so
 `--time-limit` takes `remote_time_limit_minutes` when the run is shipped.
