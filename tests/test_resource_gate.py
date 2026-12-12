@@ -1418,8 +1418,13 @@ if args[5:7] == ["probe", "-"] and on == os.environ.get("FAKE_HC_OPENS"):
                               "mem_reserve_bytes": 2 << 30, "mem_reserved_bytes": 0}).encode())
 with open(os.path.join(os.environ["FAKE_HC_ROOT"], "calls.jsonl"), "a") as trace:
     trace.write(json.dumps({"argv": args[1:], "stdin": piped}) + "\n")
-done = subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL,
-                      capture_output=True)
+if args[5:6] == ["start"] and os.environ.get("FAKE_HC_LEGACY_SPEC"):
+    request = json.load(sys.stdin)
+    del request["memory_cap"]
+    done = subprocess.run(args[1:], cwd=home, env=env, input=json.dumps(request).encode(), capture_output=True)
+else:
+    done = subprocess.run(args[1:], cwd=home, env=env, stdin=None if piped else subprocess.DEVNULL,
+                          capture_output=True)
 result(done.returncode, done.stdout, done.stderr)
 '''
 
@@ -1479,7 +1484,12 @@ if sys.argv[1:3] != ["remote-v2", "probe"]:
     available = config.get("test_memory_after_probe_gb", available)
 if sys.argv[1:3] == ["run", "--pool"]:
     available = config.get("test_memory_at_admission_gb", available)
-gate.memory = lambda: (available / 30 * 100, available)
+def memory():
+    if config.get("test_memory_frees_while_waiting") and any(gate.STATE.glob("wait-*.json")):
+        return 40, 12
+    return available / 30 * 100, available
+
+gate.memory = memory
 if config.get("test_memory_events"):
     gate.remote_cgroup = lambda _run_id: Path.home() / "cgroup"
 gate.sandbox_argv = sandbox
@@ -1683,6 +1693,65 @@ class RemoteRunTest(unittest.TestCase):
         admitted = self.gate("--remote", "bot-a", "--mem", "6G", "echo ran")
         self.assertEqual((admitted.returncode, admitted.stdout), (0, "ran\n"), admitted.stderr)
 
+    def test_learned_memory_is_required_on_local_fallback_and_plain_run(self):
+        config = ".config/resource-gate/config.json"
+        command = "echo learned"
+        home = self.bots["bot-a"]
+        (home / config).write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_events": True}))
+        group = home / "cgroup"
+        group.mkdir()
+        (group / "memory.peak").write_text(str(int(6.6 * (1 << 30))))
+        (group / "memory.events.local").write_text("oom 0\noom_kill 0\n")
+        learned = self.gate("--remote", "bot-a", "--mem", "7G", command)
+        self.assertEqual(learned.returncode, 0, learned.stderr)
+        low = {**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7, "wait_poll_s": 0.05}
+        for host in (self.local, *self.bots.values()):
+            (host / config).write_text(json.dumps(low))
+
+        def run(*options):
+            return subprocess.run([str(self.local / ".local/bin/gate"), "run", *options, command],
+                                  cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=15)
+
+        for options in (("--remote", "auto"), (), ("--remote", "bot-a", "--wait")):
+            with self.subTest(options=options):
+                denied = run(*options)
+                self.assertNotEqual(denied.returncode, 0, denied.stderr)
+                self.assertEqual(denied.stdout, "")
+                self.assertIn("7 GiB available, need 8.25 GiB for the job plus 2 GiB desk reserve", denied.stderr)
+                if options == ("--remote", "auto"):
+                    for host in ("bot-a:", "bot-b:", "caller-box"):
+                        self.assertIn(host, denied.stderr)
+        (self.local / config).write_text(json.dumps({**low, "test_memory_frees_while_waiting": True}))
+        expired = run("--remote", "auto", "--wait", "--max-wait", "0.01")
+        self.assertEqual((expired.returncode, expired.stdout), (gate.REFUSED, ""), expired.stderr)
+        self.assertIn("waiting on caller-box", expired.stderr)
+        queued = run("--remote", "auto", "--wait", "--max-wait", "5")
+        self.assertEqual((queued.returncode, queued.stdout), (0, "learned\n"), queued.stderr)
+        self.assertIn("waiting on caller-box", queued.stderr)
+        self.assertIn("admitted after", queued.stderr)
+
+    def test_legacy_request_keeps_the_destination_memory_limit(self):
+        home = self.bots["bot-a"]
+        (home / ".config/resource-gate/config.json").write_text(json.dumps(
+            {**RELAXED, "heavy_slots": 2, "remote_memory_max": "6G"}))
+        legacy = self.gate("--remote", "bot-a", "echo legacy", FAKE_HC_LEGACY_SPEC="1")
+        self.assertEqual((legacy.returncode, legacy.stdout), (0, "legacy\n"), legacy.stderr)
+        self.assertEqual((home / "unit-memory-caps").read_text().splitlines(), [str(6 << 30)])
+
+    def test_bad_history_is_preserved_and_sizing_uses_the_default(self):
+        state = self.local / ".local/state/resource-gate"
+        state.mkdir(parents=True)
+        history = state / "remote-memory.json"
+        for bad in ("[" * 2000 + "]" * 2000, '{"bad": []}', '{"broken":', " " * (1024 * 1024)):
+            with self.subTest(size=len(bad)):
+                history.write_text(bad)
+                done = self.gate("--remote", "bot-a", "echo default")
+                self.assertEqual((done.returncode, done.stdout), (0, "default\n"), done.stderr)
+                self.assertIn("cap 2 GiB", done.stderr)
+                self.assertEqual(done.stderr.count("invalid memory history"), 1, done.stderr)
+                self.assertFalse(history.exists())
+                self.assertIn(bad, [path.read_text() for path in state.glob("remote-memory.json.corrupt-*")])
+
     def test_destination_rechecks_memory_after_probe(self):
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
         config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 12,
@@ -1713,7 +1782,7 @@ class RemoteRunTest(unittest.TestCase):
         }))
         done = self.gate("--remote", "bot-b", "--mem", "6G", "echo should-not-run")
         self.assertEqual((done.returncode, done.stdout), (1, ""))
-        self.assertIn("6 GiB reserved for active remote jobs", done.stderr)
+        self.assertIn("6 GiB reserved for active jobs", done.stderr)
 
     def test_oom_learns_from_the_repeated_command(self):
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
@@ -1830,7 +1899,7 @@ class RemoteRunTest(unittest.TestCase):
     def test_no_reachable_machine_falls_back_to_the_local_gate(self):
         done = self.gate("--remote", "auto", "echo here; exit 4", FAKE_HC_MACHINES="")
         self.assertEqual((done.returncode, done.stdout), (4, "here\n"), done.stderr)
-        self.assertIn("running on caller-box's gate instead", done.stderr)
+        self.assertIn("trying caller-box's gate", done.stderr)
         down = self.gate("--remote", "auto", "echo here", FAKE_HC_DOWN="bot-a,bot-b")
         self.assertEqual((down.returncode, down.stdout), (1, ""))
         self.assertIn("cannot run remotely:", down.stderr)
@@ -1996,7 +2065,7 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("local requests are waiting for the host's gate", done.stderr)
         fallback = self.gate("--remote", "auto", "--wait", "echo local", FAKE_HC_MACHINES="bot-a")
         self.assertEqual((fallback.returncode, fallback.stdout), (0, "local\n"), fallback.stderr)
-        self.assertIn("running on caller-box's gate instead", fallback.stderr)
+        self.assertIn("trying caller-box's gate", fallback.stderr)
 
     def test_killing_the_caller_stops_the_remote_command_and_cleans_up(self):
         caller = subprocess.Popen([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo $$; exec sleep 60"],

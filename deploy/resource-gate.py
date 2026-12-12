@@ -267,6 +267,8 @@ def leases() -> list[dict]:
     """Live leases. A lease whose process died is reclaimed here."""
     found = []
     for path in sorted(STATE.glob("*.json")):
+        if path.name == "remote-memory.json":
+            continue
         try:
             lease = json.loads(path.read_text())
         except (OSError, ValueError):
@@ -306,22 +308,26 @@ def is_guest(record: dict) -> bool:
     return bool(source) and source.split(":", 1)[0].split("/", 1)[0] != HOST
 
 
-def take_slot(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
-    """Lock a slot and, for a guest, prove there is another free slot before admitting it."""
+def take_slot(pool: str, slots: int | None, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
+    """Check and reserve memory atomically across run pools, taking a slot when required."""
     STATE.mkdir(parents=True, exist_ok=True)
     # Local admissions must not see a guest's temporary lock on the spare slot.
-    with ((STATE / ".heavy-admission.lock").open("a") if pool == "heavy" else nullcontext()) as admission:
+    locked = pool == "heavy" or record.get("memory_cap")
+    with ((STATE / ".heavy-admission.lock").open("a") if locked else nullcontext()) as admission:
         if admission is not None:
             fcntl.flock(admission, fcntl.LOCK_EX)
         return lock_slots(pool, slots, record, cfg)
 
 
-def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
+def lock_slots(pool: str, slots: int | None, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     guest = pool == "heavy" and is_guest(record)
-    if pool == "heavy" and record.get("memory_cap"):
-        room = remote_memory_room(cfg, snapshot(), leases())
-        if reason := memory_refusal(record["memory_cap"], room):
+    if cap := record.get("memory_cap"):
+        if reason := memory_refusal(cap, memory_room(cfg, snapshot(), leases())):
             return None, [reason]
+    if slots is None:
+        record["acquired"] = time.time()
+        write_json(STATE / f"{pool}-{record['pid']}.json", record)
+        return -1, []
     available = []
     try:
         for slot in range(1, slots + 1):
@@ -354,20 +360,20 @@ def admit(pool: str, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     """Return (lock fd or -1 for slotless pools, refusal reasons)."""
     if pool != "spawn":
         stop_orphan_jobs(leases())
-    reasons = overloads(snapshot(), cfg, pool)
-    if reasons:
-        return None, reasons
+    snap = snapshot()
+    reasons = overloads(snap, cfg, pool)
     key = POOLS[pool]["slots"]
     guest = pool == "heavy" and is_guest(record)
-    reasons = queue_reasons(pool, record["pid"], cfg) if key and not guest else []
+    if not reasons and key and not guest:
+        reasons = queue_reasons(pool, record["pid"], cfg)
     if reasons:
+        if cap := record.get("memory_cap"):
+            if reason := memory_refusal(cap, memory_room(cfg, snap, leases())):
+                reasons.append(reason)
         return None, reasons
-    if key is None:
-        if pool != "spawn":
-            record["acquired"] = time.time()
-            write_json(STATE / f"{pool}-{os.getpid()}.json", record)
+    if pool == "spawn":
         return -1, []
-    return take_slot(pool, int(cfg[key]), record, cfg)
+    return take_slot(pool, int(cfg[key]) if key else None, record, cfg)
 
 
 def polling(pid: int, cfg: dict) -> bool:
@@ -970,21 +976,22 @@ def run(args: argparse.Namespace) -> int:
 
 
 def run_local(args: argparse.Namespace, command: list[str],
-              retry_remote: Callable[[], Callable[[], int] | None] | None = None) -> int:
+              retry_remote: Callable[[], Callable[[], int] | None] | None = None,
+              *, memory_cap: int | None = None) -> int:
     argv = command_argv(command)
     text = command[0] if len(command) == 1 else shlex.join(command)
     lifetime = getattr(args, "job_lifetime", None)
-    if lifetime is None and (gate_off() or held_by_ancestor()):
+    if lifetime is None and memory_cap is None and (gate_off() or held_by_ancestor()):
         os.execvp(argv[0], argv)
     scratch = STATE / "jobs"
     if lifetime is not None:
         scratch.mkdir(parents=True, exist_ok=True)
     with (tempfile.TemporaryDirectory(prefix="control-", dir=scratch) if lifetime is not None
           else nullcontext()) as control:
-        return run_with_lease(args, argv, text, retry_remote, lifetime, control)
+        return run_with_lease(args, argv, text, retry_remote, lifetime, control, memory_cap)
 
 
-def run_with_lease(args, argv, text, retry_remote, lifetime, control):
+def run_with_lease(args, argv, text, retry_remote, lifetime, control, memory_cap):
     pool = args.pool or ("narrow" if classify(text) == "narrow" else "heavy")
     cfg = settings()
     if defaults_note():
@@ -993,7 +1000,13 @@ def run_with_lease(args, argv, text, retry_remote, lifetime, control):
     record = lease_record(pool, name, text)
     cap = os.environ.get("GATE_REMOTE_MEMORY_CAP")
     if pool == "heavy" and record["source"] and cap:
-        record["memory_cap"] = int(cap)
+        memory_cap = int(cap)
+    if memory_cap is None:
+        key = None
+        if (STATE / "remote-memory.json").exists() and (project := remote_project(cfg)):
+            key = memory_history_key(*project, text)
+        memory_cap = job_memory_cap(cfg, key)
+    record["memory_cap"] = memory_cap
     if control:
         record["job_control"] = Path(control).name
     marker = STATE / f"wait-{record['pid']}.json"
@@ -1171,19 +1184,22 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
     marker = STATE / f"wait-{os.getpid()}.json"
     write_json(marker, {**record, "pool": f"wait:{pool}"})
     print(f"gate: waiting on {HOST} because {'; '.join(reasons)}. `gate status` shows the queue.", file=sys.stderr)
-    deadline = time.time() + max_wait if max_wait else None
+    deadline = time.monotonic() + max_wait if max_wait is not None else None
     last_note = time.time()
     loaded = installed_version()
     try:
-        while deadline is None or time.time() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             poll = float(cfg["wait_poll_s"])
-            if job_deadline is not None:
-                time.sleep(min(poll, max(0, job_deadline - time.monotonic())))
-                if time.monotonic() >= job_deadline:
-                    tell_job_holder(record, "maximum lifetime expired while waiting")
-                    return None
-            else:
-                time.sleep(poll)
+            now = time.monotonic()
+            for end in (deadline, job_deadline):
+                if end is not None:
+                    poll = min(poll, max(0, end - now))
+            time.sleep(poll)
+            if job_deadline is not None and time.monotonic() >= job_deadline:
+                tell_job_holder(record, "maximum lifetime expired while waiting")
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             if job_deadline is None and loaded and installed_version() != loaded:
                 # A gate update while queued: continue on the installed code, as the same waiter.
                 print("gate: the gate was updated while waiting; continuing on the new version.", file=sys.stderr)
@@ -1200,9 +1216,9 @@ def wait_for(pool: str, record: dict, cfg: dict, reasons: list[str], max_wait: f
             if fd is not None:
                 print(f"gate: admitted after {age(time.time() - record['started'])}.", file=sys.stderr)
                 return fd
-            if retry_remote and (deadline is None or time.time() < deadline):
+            if retry_remote and (deadline is None or time.monotonic() < deadline):
                 ready = retry_remote()
-                if ready is not None and (deadline is None or time.time() < deadline):
+                if ready is not None and (deadline is None or time.monotonic() < deadline):
                     return ready
             if time.time() - last_note >= 60:
                 print(f"gate: still waiting: {'; '.join(reasons)}", file=sys.stderr)
@@ -1498,12 +1514,12 @@ def machines() -> list[str] | None:
         return None
 
 
-def remote_memory_room(cfg: dict, snap: dict, held: list[dict]) -> dict:
+def memory_room(cfg: dict, snap: dict, held: list[dict]) -> dict:
     return {
         "mem_available_bytes": snap["mem_available_bytes"],
         "mem_reserve_bytes": memory_bytes(cfg["remote_memory_reserve"]),
         "mem_reserved_bytes": sum(lease.get("memory_cap", 0) for lease in held
-                                  if lease["pool"] == "heavy" and lease.get("slot") is not None),
+                                  if not lease["pool"].startswith("wait:")),
         "mem_max_bytes": memory_bytes(cfg["remote_memory_max"]),
     }
 
@@ -1519,7 +1535,7 @@ def memory_refusal(cap: int, room: dict) -> str:
                                     ("mem_available_bytes", "mem_reserve_bytes", "mem_reserved_bytes"))
     if available < cap + reserve + reserved:
         return (f"{memory_label(available)} available, need {memory_label(cap)} for the job plus "
-                f"{memory_label(reserve)} desk reserve and {memory_label(reserved)} reserved for active remote jobs")
+                f"{memory_label(reserve)} desk reserve and {memory_label(reserved)} reserved for active jobs")
     return ""
 
 
@@ -1566,7 +1582,7 @@ def pick_machine(wanted: str, cap: int, prefer_browser: bool = False, *, quick: 
         return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False
     memory_notes = {m: reason for m, info in usable.items() if (reason := memory_refusal(cap, info))}
     if wanted != "auto" and memory_notes:
-        return None, memory_notes[wanted], False
+        return None, f"{wanted}: {memory_notes[wanted]}", False
     usable = {m: info for m, info in usable.items() if m not in memory_notes}
     if not usable:
         notes = "; ".join(f"{m}: {memory_notes.get(m, why)}" for m, (_info, why) in found.items())
@@ -1615,19 +1631,30 @@ def tree_files(top: Path, prefix: str = "") -> list[str]:
     return files
 
 
-def worktree_payload() -> tuple[Path, str, bytes]:
-    """(top, repo, tar.gz of the working tree): HEAD plus uncommitted changes and new files, without ignored files."""
+def remote_project(cfg: dict, *, required: bool = False) -> tuple[Path, str] | None:
     try:
         top = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True, stderr=subprocess.DEVNULL).strip())
-        urls = subprocess.check_output(["git", "-C", str(top), "remote", "-v"], text=True).split()
-        files = tree_files(top)
+        urls = subprocess.check_output(["git", "-C", str(top), "remote", "-v"], text=True,
+                                       stderr=subprocess.DEVNULL).split()
     except (OSError, subprocess.CalledProcessError):
-        sys.exit("gate run --remote: run it inside a git worktree of a tooling repo")
-    allowed = settings().get("remote_repos", REMOTE_REPOS)
+        if required:
+            sys.exit("gate run --remote: run it inside a git worktree of a tooling repo")
+        return None
+    allowed = cfg.get("remote_repos", REMOTE_REPOS)
     names = {re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]) for url in urls}
     repo = next((name for name in allowed if name in names), None)
-    if repo is None:
+    if repo is None and required:
         sys.exit(f"gate run --remote: only for the tooling repos ({', '.join(allowed)}); {top} is none of them")
+    return (top, repo) if repo is not None else None
+
+
+def worktree_payload() -> tuple[Path, str, bytes]:
+    """(top, repo, tar.gz of the working tree): HEAD plus uncommitted changes and new files, without ignored files."""
+    top, repo = remote_project(settings(), required=True)
+    try:
+        files = tree_files(top)
+    except (OSError, subprocess.CalledProcessError):
+        sys.exit("gate run --remote: could not read the working tree")
     buffer = io.BytesIO()
     if len(files) > REMOTE_TREE_FILES:
         sys.exit("gate run --remote: too many files to ship")
@@ -1666,19 +1693,63 @@ def memory_history_key(top: Path, repo: str, command: str) -> str | None:
     return hmac.new(key, normalized.encode("utf-8", "surrogateescape"), "sha256").hexdigest()
 
 
-def read_memory_history() -> dict:
+def read_memory_history() -> dict | None:
+    """Read or quarantine the history while holding .remote-memory.lock."""
+    path = STATE / "remote-memory.json"
+    limit = 128 * 1024
     try:
-        data = json.loads((STATE / "remote-memory.json").read_text())
-    except (OSError, ValueError):
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("size limit exceeded")
+        depth = 0
+        for token in re.finditer(rb'"(?:[^"\\]|\\.)*"|[{}\[\]]', raw):
+            if token.group() in (b"{", b"["):
+                depth += 1
+                if depth > 3:
+                    raise ValueError("nesting limit exceeded")
+            elif token.group() in (b"}", b"]"):
+                depth -= 1
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or len(data) > MEMORY_HISTORY_KEYS or not all(
+            re.fullmatch(r"[0-9a-f]{64}", key)
+            and isinstance(samples, list) and 0 < len(samples) <= MEMORY_HISTORY_SAMPLES
+            and all(isinstance(sample, dict) and set(sample) == {"peak", "oom_cap"}
+                    and all(type(value) is int and 0 <= value < 1 << 64 for value in sample.values())
+                    for sample in samples)
+            for key, samples in data.items()
+        ):
+            raise ValueError("invalid sample schema")
+        return data
+    except FileNotFoundError:
         return {}
-    if not isinstance(data, dict):
+    except (OSError, ValueError, RecursionError) as exc:
+        saved = path.with_name(f"{path.name}.corrupt-{time.time_ns()}")
+        try:
+            path.rename(saved)
+        except OSError as rename_error:
+            print(f"gate: invalid memory history; could not set it aside ({type(rename_error).__name__}). "
+                  "Using default sizing.", file=sys.stderr)
+            return None  # The writer must leave the original in place.
+        print(f"gate: invalid memory history ({type(exc).__name__}); saved as {saved.name}. Using default sizing.",
+              file=sys.stderr)
         return {}
-    return {key: samples for key, samples in data.items()
-            if isinstance(samples, list) and all(
-                isinstance(sample, dict)
-                and all(type(sample.get(field)) is int and sample[field] >= 0 for field in ("peak", "oom_cap"))
-                for sample in samples
-            )}
+
+
+def job_memory_cap(cfg: dict, key: str | None) -> int:
+    samples = []
+    if key is not None:
+        try:
+            with (STATE / ".remote-memory.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                samples = (read_memory_history() or {}).get(key, [])
+        except OSError as exc:
+            print(f"gate: could not lock memory history ({type(exc).__name__}). Using default sizing.", file=sys.stderr)
+    # A failed allocation may never have appeared in the peak.
+    measured = max((max(sample["peak"], sample["oom_cap"]) for sample in samples), default=0)
+    mib = 1 << 20
+    target = (measured * 5 + 4 * mib - 1) // (4 * mib) * mib
+    return min(memory_bytes(cfg["remote_memory_max"]), max(memory_bytes(cfg["remote_memory_default"]), target))
 
 
 def learn_remote_memory(key: str | None, cap: int, peak: int | None, oom: bool) -> None:
@@ -1689,6 +1760,8 @@ def learn_remote_memory(key: str | None, cap: int, peak: int | None, oom: bool) 
         with (STATE / ".remote-memory.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             history = read_memory_history()
+            if history is None:
+                return
             history[key] = [*history.pop(key, []), sample][-MEMORY_HISTORY_SAMPLES:]
             write_json(STATE / "remote-memory.json", dict(list(history.items())[-MEMORY_HISTORY_KEYS:]))
     except OSError as exc:
@@ -1706,12 +1779,7 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     key = memory_history_key(top, repo, text)
     maximum = memory_bytes(cfg["remote_memory_max"])
     if args.mem is None:
-        samples = read_memory_history().get(key, [])
-        # A failed allocation may never have appeared in the peak.
-        measured = max((max(sample["peak"], sample["oom_cap"]) for sample in samples), default=0)
-        mib = 1 << 20
-        target = (measured * 5 + 4 * mib - 1) // (4 * mib) * mib
-        cap = min(maximum, max(memory_bytes(cfg["remote_memory_default"]), target))
+        cap = job_memory_cap(cfg, key)
     else:
         try:
             cap = memory_bytes(args.mem)
@@ -1731,11 +1799,8 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
                 return None
             return lambda: ship_remote(args, text, workspace, target, detail, cap, key)
 
-        retry = retry_remote if args.wait and any(m != HOST for m in settings()["remote_order"]) else None
-        fallback = (f"trying {HOST}'s gate and rechecking remotes while queued"
-                    if retry else f"running on {HOST}'s gate instead")
-        print(f"gate: no remote run ({note}); {fallback}.", file=sys.stderr)
-        return run_local(args, command, retry)
+        print(f"gate: no remote run ({note}); trying {HOST}'s gate.", file=sys.stderr)
+        return run_local(args, command, retry_remote if args.wait else None, memory_cap=cap)
     return ship_remote(args, text, workspace, machine, note, cap, key)
 
 
@@ -2209,14 +2274,12 @@ def remote_start(base: Path, spec: dict) -> int:
     if problem:
         raise ValueError(problem)
     cfg = settings()
-    default = min(memory_bytes(cfg["remote_memory_default"]), memory_bytes(cfg["remote_memory_max"]))
-    spec.setdefault("memory_cap", default)
-    if reason := memory_refusal(spec["memory_cap"], remote_memory_room(cfg, snapshot(), leases())):
-        raise ValueError(reason)
+    # Older callers omitted the cap and relied on the destination's configured limit.
+    spec.setdefault("memory_cap", memory_bytes(cfg["remote_memory_max"]))
     page = os.sysconf("SC_PAGE_SIZE")
-    spec["memory_cap"] = spec["memory_cap"] // page * page
-    if not spec["memory_cap"]:
-        raise ValueError(f"memory cap must be at least {page} bytes on this host")
+    spec["memory_cap"] = (spec["memory_cap"] + page - 1) // page * page
+    if reason := memory_refusal(spec["memory_cap"], memory_room(cfg, snapshot(), leases())):
+        raise ValueError(reason)
     with (base / "upload.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (base / "spec.json").exists() or not (base / "tree.tgz").is_file():
@@ -2329,7 +2392,7 @@ def remote_probe() -> int:
     )
     print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": slots,
                       "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True,
-                      "browser": browser, "unavailable": "; ".join(reasons), **remote_memory_room(cfg, snap, held)}))
+                      "browser": browser, "unavailable": "; ".join(reasons), **memory_room(cfg, snap, held)}))
     return 0
 
 
