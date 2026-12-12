@@ -378,7 +378,7 @@ class HerdrTelegramTests(unittest.TestCase):
         ref = "0123456789abcdef"
         url = f"{handoff.desk_ask_links.PORTAL}/item/{ref}"
         text = "🔔" * 3000 + " Review release-plan."
-        with patch.object(handoff.desk_ask_links, "open_refs", return_value={}):
+        with patch.dict(os.environ, {"DESK_ROOT": str(self.root), "XDG_CONFIG_HOME": str(self.root)}):
             result = handoff.handle_action(self.store, self.terminal, {
                 "action": "text", "key": "long-message", "text": text,
                 "ask_refs": {ref: "release-plan"},
@@ -389,7 +389,7 @@ class HerdrTelegramTests(unittest.TestCase):
         chunks = [json.loads(row["params_json"])["text"] for row in rows]
         self.assertGreater(result["parts"], 1)
         self.assertTrue(all(len(chunk.encode("utf-16-le")) // 2 <= 3800 for chunk in chunks))
-        self.assertEqual("".join(chunks), f"{text}\n\nLinks:\nrelease-plan: {url}")
+        self.assertEqual("".join(chunks), f"{text}\n\nLinks:\n{url}")
         self.assertIn(url, chunks[-1])
 
     def test_requested_audio_completes_turn_once(self):
@@ -416,7 +416,7 @@ class HerdrTelegramTests(unittest.TestCase):
                 (f"herdr-turn:{job}:reply:*",),
             ).fetchall()
             self.assertEqual([row["method"] for row in rows], ["sendMessage", "sendVoice"])
-            self.assertEqual(json.loads(rows[0]["params_json"])["text"], f"{text}\n\nLinks:\nrelease-plan: {url}")
+            self.assertEqual(json.loads(rows[0]["params_json"])["text"], f"{text}\n\nLinks:\n{url}")
 
     def test_changed_terminal_never_receives_a_prompt(self):
         binding = self.create_topic()
@@ -998,6 +998,22 @@ class HerdrPruneTests(unittest.TestCase):
         ):
             result = handoff.serve_relay("peer")
         self.assertEqual(result, {"unlink": "closed", "revoked": [binding.binding_id]})
+
+    def test_relay_ask_refs_cannot_push_reply_over_limit(self):
+        terminal = handoff.Terminal("t1", "t1:" + "a" * 64, self.root, "idle", space="Synthetic")
+        text = "Review release-plan. " + "🔔" * 12000
+        refs = {f"{i:016x}": "release-plan" for i in range(1000)}
+        with patch.object(handoff, "hub_configured", return_value=True), patch.object(
+            handoff, "current_terminal_address", return_value="t1"
+        ), patch.object(handoff, "inspect_terminal", return_value=terminal), patch.object(
+            handoff.desk_ask_links, "open_refs", return_value=refs
+        ), patch.object(handoff, "hub_call", return_value={}) as call, patch(
+            "sys.argv", ["herdr-telegram", "reply", "1:" + "b" * 32]
+        ), patch("sys.stdin", io.StringIO(text)), patch("sys.stdout", io.StringIO()):
+            self.assertEqual(handoff.main(), 0)
+        request = call.call_args.args[0]
+        self.assertEqual(request["text"], text)
+        self.assertLessEqual(len(json.dumps(request)), handoff.RELAY_TEXT_LIMIT)
 
     def test_older_hub_refuses_unlink_with_a_clean_error(self):
         terminal = handoff.Terminal("t1", "t1:" + "a" * 64, self.root, "idle")

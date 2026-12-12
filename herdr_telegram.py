@@ -2376,14 +2376,17 @@ def main() -> int:
         elif args.command == "photo":
             request = photo_request(args.file, args.caption, args.key)
         if hub_configured():
-            if args.command in {"reply", "text"} and len(request["text"]) <= TEXT_LIMIT:
-                refs = desk_ask_links.open_refs(desk_ask_links.mentioned_keys(request["text"]))
-                if refs:
-                    request["ask_refs"] = refs
             request.update(address=terminal.address, target_id=terminal.target_id)
             if terminal.space:
                 # Older hubs ignore it; a two-way hub reads the space itself.
                 request["space"] = terminal.space
+            if args.command in {"reply", "text"} and len(request["text"]) <= TEXT_LIMIT:
+                refs = desk_ask_links.open_refs(desk_ask_links.mentioned_keys(request["text"]))
+                if refs or refs is None:
+                    # False keeps the hub from retrying a failed lookup.
+                    request["ask_refs"] = refs if refs is not None else False
+                    if len(json.dumps(request)) > RELAY_TEXT_LIMIT:
+                        del request["ask_refs"]
             try:
                 result = hub_call(request, timeout=220)
             except StoreError as exc:

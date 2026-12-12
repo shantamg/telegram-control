@@ -4204,21 +4204,23 @@ with fakes on Linux only.
 ## Portal links in Herdr text
 
 Herdr replies and standalone text posts append a `Links:` footer for open
-desk asks mentioned in the message. Keys match whole tokens, including keys
-in backticks. Single-word keys require backticks or the adjacent word
-`ask` on the same line. A portal item URL or an HQ `#a…` anchor for the same
-ask suppresses its footer entry.
+desk asks mentioned in the message. The footer contains only portal URLs.
+Single-word keys match in backticks, next to the word `ask`, or after
+`ask:`. An existing portal item URL or HQ `#a…` anchor for the same ask
+suppresses its footer entry.
 
-The lookup follows desk discovery under `DESK_ROOT` (default `~/desks`) and
-reads the corresponding `ASKS/<key>.json` files. It also uses HQ's
-`data/asks.json` snapshot where available. A local record takes precedence
-over its snapshot entry. Relay clients forward matching keys and opaque
-item IDs so the receiver can include asks from the originating host. The
-link uses the first 16 hexadecimal characters of SHA-256 over
-`machine:desk-path:key`, the same identity the portal hashes for its 10-digit
-legacy anchor. Telegram's existing splitter handles the combined text.
-Spoken replies synthesize the original answer and include links in their
-text part.
+The lookup reads `ASKS/<key>.json` in desks under `DESK_ROOT` (default
+`~/desks`) and uses HQ's `data/asks.json` snapshot when present. It hashes
+valid `machine:/absolute/desk/path:key` identities with SHA-256 and takes the
+first 16 hex digits. Opaque references must be exactly 16 hex digits or
+`#a` followed by 10 hex digits. A local closed record suppresses matching
+snapshot and relay references. Config or ask read errors log one warning
+and leave the text unchanged. The origin omits reference metadata if the
+serialized request would exceed the 150 KB relay limit.
 
-Tests cover exact mentions, word ambiguity, both existing link formats,
-closed and remote asks, text splitting, and the text part of spoken replies.
+Telegram's existing splitter handles the combined text. Spoken replies
+synthesize the original answer and include the footer in their text part.
+
+Regression tests use synthetic records for colon mentions, unreadable
+config and ask records, closed asks referenced by a relay, request size,
+malformed identities, and meeting-review footer privacy.
