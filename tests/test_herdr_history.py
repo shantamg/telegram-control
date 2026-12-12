@@ -49,17 +49,56 @@ class HistoryRecorderTest(unittest.TestCase):
             self.assertIsNone(history.live_session_id(row))
 
 
-    def test_labels_an_observed_default_home_with_the_exact_session(self):
-        row = {"address": "t3", "state": "live", "labels": {}}
-        default = (Path.home() / ".codex").resolve()
-        with patch.object(history, "rpc", side_effect=[
-            [{"result": {"terminals": [row]}}, {"result": {"value": {}}}],
-            [{"result": {}}],
-        ]) as rpc, patch.object(history, "live_session_id", return_value=("codex", CODEX_ID, default)):
-            history.record_sessions()
-        labels = rpc.call_args.args[0][0][1]["labels"]
-        self.assertEqual(labels["agent.config_dir"], str(default))
-        self.assertEqual(labels["agent.personal_home"], CODEX_ID)
+    def test_records_provider_homes_with_exact_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for kind, identity in (("claude", CLAUDE_ID), ("codex", CODEX_ID)):
+                default = root / f".{kind}"
+                account = root / f"account-{kind}"
+                saved_default = "" if kind == "claude" else str(default)
+                for environ, expected, personal in (
+                    (b"HOME=/unused\0", saved_default, identity),
+                    (f"{history.PROVIDER_HOME[kind]}={default}\0".encode(), str(default), identity),
+                    (f"{history.PROVIDER_HOME[kind]}={account}\0".encode(), str(account), ""),
+                ):
+                    with self.subTest(kind=kind, environ=environ):
+                        row = {"address": "t3", "state": "live", "pid": 123,
+                               "status": {"app": kind}, "labels": {
+                                   "agent.config_dir": str(default), "agent.personal_home": CLAIMED_OLD_ID}}
+                        if kind == "claude":
+                            row["labels"]["agent.config_dir_explicit"] = CLAIMED_OLD_ID
+                        with patch.object(history, "rpc", side_effect=[
+                            [{"result": {"terminals": [row]}}, {"result": {"value": {}}}],
+                            [{"result": {}}],
+                        ]) as rpc, patch.object(Path, "home", return_value=root), patch.object(
+                            history.sys, "platform", "linux"
+                        ), patch.object(Path, "read_bytes", return_value=environ), patch(
+                            "herdr_telegram.agent_process", return_value=456
+                        ), patch("herdr_telegram.provider_session_id", return_value=identity):
+                            history.record_sessions()
+                        labels = {**row["labels"], **rpc.call_args.args[0][0][1]["labels"]}
+                        self.assertEqual(labels["agent.config_dir"], expected)
+                        self.assertEqual(labels["agent.personal_home"], personal)
+                        self.assertEqual(labels.get("agent.config_dir_explicit", ""),
+                                         identity if kind == "claude" and expected else "")
+
+
+    def test_unreadable_claude_environment_keeps_known_explicit_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            row = {"address": "t3", "state": "live", "pid": 123,
+                   "status": {"app": "claude"}, "labels": {
+                       "agent.kind": "claude", "agent.session": CLAUDE_ID,
+                       "agent.config_dir": str(Path(directory) / ".claude"),
+                       "agent.config_dir_explicit": CLAUDE_ID, "agent.personal_home": CLAUDE_ID}}
+            with patch.object(history, "rpc", side_effect=[
+                [{"result": {"terminals": [row]}}, {"result": {"value": {}}}],
+            ]) as rpc, patch.object(Path, "home", return_value=Path(directory)), patch.object(
+                history.sys, "platform", "linux"
+            ), patch.object(Path, "read_bytes", side_effect=PermissionError), patch(
+                "herdr_telegram.agent_process", return_value=456
+            ), patch("herdr_telegram.provider_session_id", return_value=CLAUDE_ID):
+                history.record_sessions()
+            self.assertEqual(rpc.call_count, 1)
 
 
 @unittest.skipUnless(HC, "Herdr Core is required for the isolated integration test")

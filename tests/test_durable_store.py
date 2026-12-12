@@ -5529,6 +5529,29 @@ class DurableStoreTests(unittest.TestCase):
         self.assertEqual(route.target_type, "agent")
         self.assertEqual(route.target_id, agent.agent_id)
 
+    def test_topic_rename_already_applied_completes_instead_of_retrying(self):
+        # A herdr-telegram rename is queued; its first attempt was applied but
+        # unacknowledged, so Telegram answers TOPIC_NOT_MODIFIED: that is done.
+        self.store.enqueue_api_call(
+            "herdr-topic:5:rename:1",
+            "editForumTopic",
+            {"chat_id": -1001, "message_thread_id": 7, "name": "tooling lead"},
+            now=100,
+        )
+        rename = self.store.claim_outbox("sender", now=101)
+        self.assertEqual(rename.method, "editForumTopic")
+        with mock.patch.object(
+            telegram_control.bridge,
+            "api_call",
+            side_effect=telegram_control.bridge.BridgeError(
+                "Telegram API error 400: Bad Request: TOPIC_NOT_MODIFIED"
+            ),
+        ):
+            telegram_control.send_outbox_message(
+                self.store, "token", rename, "sender"
+            )
+        self.assertEqual(self.store.status_counts()["outbox"], {"sent": 1})
+
     def test_stale_routing_preview_edit_is_skipped_after_agent_outcome(self):
         agent, _, router_mailbox_id = self._setup_routed_agent_turn()
         receipt = self.store.claim_outbox("sender", now=104)
