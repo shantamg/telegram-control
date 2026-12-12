@@ -3,7 +3,7 @@
 
 gate status                     host numbers, slot holders, waiters
 gate run [--wait] CMD...        run CMD while holding a slot (one argument runs in a shell)
-gate run --remote auto|M [--wait] [--needs browser] [--time-limit MIN] CMD...
+gate run --remote auto|M [--wait] [--mem SIZE] [--needs browser] [--time-limit MIN] CMD...
                                 ship this worktree to another machine and run CMD there, sandboxed, in its gate
 gate job [--max-lifetime 2h] NAME CMD...            start a long background job in a low-priority slot
 gate check spawn [--on M]       exit 75 with the refusal when a new agent session would overload
@@ -76,7 +76,9 @@ DEFAULTS = {
     "long_hold_minutes": 30,
     "remote_time_limit_minutes": 30,
     "remote_order": [],  # machines `gate run --remote auto` tries in turn; empty: the one with most free slots
-    "remote_memory_max": "2G",  # systemd MemoryMax and TasksMax of a remote run on this host
+    "remote_memory_default": "2G",
+    "remote_memory_max": "16G",  # ceiling for a single remote job
+    "remote_memory_reserve": "2G",  # memory left available for local work
     "remote_tasks_max": 512,
     "wait_poll_s": 5,  # how often `gate run --wait` looks again
     "stale_wait_s": 30,  # a waiter that has not looked for this long loses its place
@@ -149,11 +151,13 @@ def settings() -> dict:
         value = cfg.get(key, [])
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ConfigError(f"gate: {key} in {path} must be a list of names, not {value!r}. {fix}")
-    try:
-        memory_bytes(cfg["remote_memory_max"])
-    except ValueError:
-        raise ConfigError(f"gate: remote_memory_max in {path} must be a size such as \"2G\", "
-                          f"not {cfg['remote_memory_max']!r}. {fix}") from None
+    for key in ("remote_memory_default", "remote_memory_max", "remote_memory_reserve"):
+        try:
+            if memory_bytes(cfg[key]) < (0 if key == "remote_memory_reserve" else 1):
+                raise ValueError()
+        except ValueError:
+            raise ConfigError(f"gate: {key} in {path} must be a size such as \"2G\", "
+                              f"got {cfg[key]!r}. {fix}") from None
     poll, stale = cfg["wait_poll_s"], cfg["stale_wait_s"]
     def positive(value) -> bool:
         return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
@@ -204,6 +208,7 @@ def snapshot() -> dict:
         "cpu_pressure_pct": pressure[0] if pressure else None,
         "cpu_pressure_scope": pressure[1] if pressure else None,
         "mem_available_pct": round(mem_pct, 1), "mem_available_gb": round(mem_gb, 1),
+        "mem_available_bytes": int(mem_gb * (1 << 30)),
         "disk_used_pct": round(100 * disk.used / disk.total, 1),
     }
 
@@ -254,7 +259,8 @@ def is_lease(lease: object) -> bool:
             and isinstance(lease.get("terminal"), str)
             and all(isinstance(lease.get(key, ""), str) for key in ("name", "command", "cwd", "source", "job_control"))
             and (lease.get("slot") is None or type(lease["slot"]) is int)
-            and ("acquired" not in lease or number(lease["acquired"])))
+            and ("acquired" not in lease or number(lease["acquired"]))
+            and type(lease.get("memory_cap", 0)) is int and lease.get("memory_cap", 0) >= 0)
 
 
 def leases() -> list[dict]:
@@ -312,6 +318,10 @@ def take_slot(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | Non
 
 def lock_slots(pool: str, slots: int, record: dict, cfg: dict) -> tuple[int | None, list[str]]:
     guest = pool == "heavy" and is_guest(record)
+    if pool == "heavy" and record.get("memory_cap"):
+        room = remote_memory_room(cfg, snapshot(), leases())
+        if reason := memory_refusal(record["memory_cap"], room):
+            return None, [reason]
     available = []
     try:
         for slot in range(1, slots + 1):
@@ -953,6 +963,9 @@ def run(args: argparse.Namespace) -> int:
         return 1
     if args.remote:
         return run_remote(args, command)
+    if args.mem is not None:
+        print("gate: --mem requires --remote.", file=sys.stderr)
+        return 1
     return run_local(args, command)
 
 
@@ -978,6 +991,9 @@ def run_with_lease(args, argv, text, retry_remote, lifetime, control):
         print(defaults_note(), file=sys.stderr)
     name = args.name or os.path.basename(os.getcwd())
     record = lease_record(pool, name, text)
+    cap = os.environ.get("GATE_REMOTE_MEMORY_CAP")
+    if pool == "heavy" and record["source"] and cap:
+        record["memory_cap"] = int(cap)
     if control:
         record["job_control"] = Path(control).name
     marker = STATE / f"wait-{record['pid']}.json"
@@ -1482,6 +1498,31 @@ def machines() -> list[str] | None:
         return None
 
 
+def remote_memory_room(cfg: dict, snap: dict, held: list[dict]) -> dict:
+    return {
+        "mem_available_bytes": snap["mem_available_bytes"],
+        "mem_reserve_bytes": memory_bytes(cfg["remote_memory_reserve"]),
+        "mem_reserved_bytes": sum(lease.get("memory_cap", 0) for lease in held
+                                  if lease["pool"] == "heavy" and lease.get("slot") is not None),
+        "mem_max_bytes": memory_bytes(cfg["remote_memory_max"]),
+    }
+
+
+def memory_label(size: int) -> str:
+    return f"{size / (1 << 30):.3g} GiB" if size >= 1 << 30 else f"{size / (1 << 20):.3g} MiB"
+
+
+def memory_refusal(cap: int, room: dict) -> str:
+    if cap > room["mem_max_bytes"]:
+        return f"requested memory cap {memory_label(cap)} exceeds host maximum {memory_label(room['mem_max_bytes'])}"
+    available, reserve, reserved = (room[key] for key in
+                                    ("mem_available_bytes", "mem_reserve_bytes", "mem_reserved_bytes"))
+    if available < cap + reserve + reserved:
+        return (f"{memory_label(available)} available, need {memory_label(cap)} for the job plus "
+                f"{memory_label(reserve)} desk reserve and {memory_label(reserved)} reserved for active remote jobs")
+    return ""
+
+
 def probe(machine: str, quick: bool = False) -> tuple[dict | None, str]:
     """(guest-available heavy slots and CPUs, "") or (None, why the machine cannot take a sandboxed run)."""
     done = remote_side(machine, "-", "probe", timeout=3 if quick else 30, grace=0 if quick else 30)
@@ -1498,10 +1539,13 @@ def probe(machine: str, quick: bool = False) -> tuple[dict | None, str]:
         return None, "destination runner does not enforce workspace and log limits"
     if any(type(found.get(key)) is not int or found[key] < 0 for key in ("free", "heavy_slots", "cpus")):
         return None, "invalid resource counts from runner"
+    for key in ("mem_available_bytes", "mem_reserve_bytes", "mem_reserved_bytes", "mem_max_bytes"):
+        if type(found.get(key)) is not int or found[key] < 0:
+            return None, "destination runner does not advertise memory capacity"
     return found, ""
 
 
-def pick_machine(wanted: str, prefer_browser: bool = False, *, quick: bool = False) -> tuple[str | None, str, bool]:
+def pick_machine(wanted: str, cap: int, prefer_browser: bool = False, *, quick: bool = False) -> tuple[str | None, str, bool]:
     """Return the machine, explanation and whether local fallback is allowed.
 
     With `remote_order` set, `auto` takes the first listed machine that has a free heavy slot; without it, the
@@ -1520,6 +1564,13 @@ def pick_machine(wanted: str, prefer_browser: bool = False, *, quick: bool = Fal
     usable = {m: info for m, (info, _why) in found.items() if info}
     if not usable:
         return None, "; ".join(f"{m}: {why}" for m, (_info, why) in found.items()), False
+    memory_notes = {m: reason for m, info in usable.items() if (reason := memory_refusal(cap, info))}
+    if wanted != "auto" and memory_notes:
+        return None, memory_notes[wanted], False
+    usable = {m: info for m, info in usable.items() if m not in memory_notes}
+    if not usable:
+        notes = "; ".join(f"{m}: {memory_notes.get(m, why)}" for m, (_info, why) in found.items())
+        return None, notes, len(memory_notes) == len(candidates)
     if prefer_browser:
         usable = {m: info for m, info in usable.items() if type(info.get("browser")) is bool}
         if not usable:
@@ -1537,14 +1588,17 @@ def pick_machine(wanted: str, prefer_browser: bool = False, *, quick: bool = Fal
                     why = f"no free heavy slot (0 of {info['heavy_slots']})"
                     if isinstance(info.get("unavailable"), str) and info["unavailable"]:
                         why += f": {info['unavailable']}"
+                elif m in memory_notes:
+                    why = memory_notes[m]
                 elif info:
                     why = "does not advertise the browser profile"
                 notes.append(f"{m}: {why}")
-            return None, "; ".join(notes), len(usable) == len(candidates)
+            return None, "; ".join(notes), len(usable) + len(memory_notes) == len(candidates)
     else:
         best = max(usable, key=lambda m: (usable[m]["free"], usable[m]["cpus"]))
     selected = usable[best]
     note = f"{best}: {selected['free']} free heavy slot(s) of {selected['heavy_slots']}, {selected['cpus']} CPUs"
+    note += f", {memory_label(selected['mem_available_bytes'])} memory available; cap {memory_label(cap)}"
     return best, note, False
 
 
@@ -1598,33 +1652,95 @@ def worktree_payload() -> tuple[Path, str, bytes]:
     return top, repo, buffer.getvalue()
 
 
+MEMORY_HISTORY_KEYS = 128
+MEMORY_HISTORY_SAMPLES = 8
+
+
+def memory_history_key(top: Path, repo: str, command: str) -> str | None:
+    key = summary_key()
+    if key is None:
+        return None
+    # The repository and relative working directory are stable across worktrees.
+    # Keep shell syntax intact. Even whitespace inside a command can change its meaning.
+    normalized = "\0".join((repo, os.path.relpath(os.getcwd(), top), command.strip()))
+    return hmac.new(key, normalized.encode("utf-8", "surrogateescape"), "sha256").hexdigest()
+
+
+def read_memory_history() -> dict:
+    try:
+        data = json.loads((STATE / "remote-memory.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: samples for key, samples in data.items()
+            if isinstance(samples, list) and all(
+                isinstance(sample, dict)
+                and all(type(sample.get(field)) is int and sample[field] >= 0 for field in ("peak", "oom_cap"))
+                for sample in samples
+            )}
+
+
+def learn_remote_memory(key: str | None, cap: int, peak: int | None, oom: bool) -> None:
+    if key is None or (peak is None and not oom):
+        return
+    sample = {"peak": peak or 0, "oom_cap": cap if oom else 0}
+    try:
+        with (STATE / ".remote-memory.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            history = read_memory_history()
+            history[key] = [*history.pop(key, []), sample][-MEMORY_HISTORY_SAMPLES:]
+            write_json(STATE / "remote-memory.json", dict(list(history.items())[-MEMORY_HISTORY_KEYS:]))
+    except OSError as exc:
+        print(f"gate: could not save remote memory history ({exc}).", file=sys.stderr)
+
+
 def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     text = command[0] if len(command) == 1 else shlex.join(command)
     if args.net:  # bwrap --share-net would share the host's network, EC2 metadata service and role credentials included
         print("gate: remote runs have no network; run locally if a test needs it.", file=sys.stderr)
         return 1
     workspace = worktree_payload()
-    machine, note, local_fallback = pick_machine(args.remote, prefer_browser=args.needs == "browser")
-    if machine is None and (args.remote != "auto" or not local_fallback):
+    top, repo, _ = workspace
+    cfg = settings()
+    key = memory_history_key(top, repo, text)
+    maximum = memory_bytes(cfg["remote_memory_max"])
+    if args.mem is None:
+        samples = read_memory_history().get(key, [])
+        # A failed allocation may never have appeared in the peak.
+        measured = max((max(sample["peak"], sample["oom_cap"]) for sample in samples), default=0)
+        mib = 1 << 20
+        target = (measured * 5 + 4 * mib - 1) // (4 * mib) * mib
+        cap = min(maximum, max(memory_bytes(cfg["remote_memory_default"]), target))
+    else:
+        try:
+            cap = memory_bytes(args.mem)
+            if not 0 < cap <= maximum:
+                raise ValueError()
+        except ValueError:
+            print(f"gate: --mem must be a positive size up to {memory_label(maximum)}, e.g. 6G.", file=sys.stderr)
+            return 1
+    machine, note, local_fallback = pick_machine(args.remote, cap, prefer_browser=args.needs == "browser")
+    if machine is None and (args.remote != "auto" or not local_fallback or args.mem is not None):
         print(f"gate: cannot run remotely: {note}", file=sys.stderr)
         return 1
     if machine is None:
         def retry_remote() -> Callable[[], int] | None:
-            target, detail, _ = pick_machine("auto", prefer_browser=args.needs == "browser", quick=True)
+            target, detail, _ = pick_machine("auto", cap, prefer_browser=args.needs == "browser", quick=True)
             if target is None:
                 return None
-            return lambda: ship_remote(args, text, workspace, target, detail)
+            return lambda: ship_remote(args, text, workspace, target, detail, cap, key)
 
         retry = retry_remote if args.wait and any(m != HOST for m in settings()["remote_order"]) else None
         fallback = (f"trying {HOST}'s gate and rechecking remotes while queued"
                     if retry else f"running on {HOST}'s gate instead")
         print(f"gate: no remote run ({note}); {fallback}.", file=sys.stderr)
         return run_local(args, command, retry)
-    return ship_remote(args, text, workspace, machine, note)
+    return ship_remote(args, text, workspace, machine, note, cap, key)
 
 
 def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str, bytes],
-                machine: str, note: str) -> int:
+                machine: str, note: str, cap: int, history_key: str | None) -> int:
     top, repo, payload = workspace
     run_id = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{os.urandom(4).hex()}"
     terminal = os.environ.get("HC_TERMINAL_ID", "").removeprefix(f"{HOST}/")
@@ -1632,7 +1748,7 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
     cwd = os.path.relpath(os.getcwd(), top)
     time_limit = settings()["remote_time_limit_minutes"] if args.time_limit is None else args.time_limit
     spec = {"repo": repo, "command": text, "cwd": cwd, "wait": args.wait,
-            "limit_s": int(time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{source}:{top}"}
+            "limit_s": int(time_limit * 60), "name": f"{repo}@{HOST}", "source": f"{source}:{top}", "memory_cap": cap}
     if args.needs:
         spec["needs"] = args.needs
     spec_data = json.dumps(spec).encode()
@@ -1699,6 +1815,14 @@ def ship_remote(args: argparse.Namespace, text: str, workspace: tuple[Path, str,
                 pause = min(pause * 1.5, 1.0)
             elif data:
                 pause = 0.2
+        peak = state.get("memory_peak")
+        peak = peak if type(peak) is int and peak > 0 else None
+        oom = state.get("memory_oom") is True
+        if oom:
+            measured = memory_label(peak) if peak is not None else "unavailable"
+            print(f"gate: memory cap {memory_label(cap)} too small; peak {measured} on {machine}.", file=sys.stderr)
+        if oom or (not stop and state.get("started") is True):
+            learn_remote_memory(history_key, cap, peak, oom)
         if state.get("started") is False and not stop:
             code = code or 1
             print(f"gate: the command did not start on {machine} (exit {code}).", file=sys.stderr)
@@ -1897,20 +2021,19 @@ def remote_exec(base: Path) -> int:
     through it, and runs the sandboxed command itself, so the unit's MemoryMax and TasksMax cover the command (an
     installed gate starts what it runs in a scope of gate.slice, outside this unit). Writes the exit code, stays
     until the caller has read it, then removes the run dir. A caller that stops polling ends the run."""
+    spec = json.loads((base / "spec.json").read_text())
     try:
-        require_remote_unit(base.name)
+        require_remote_unit(base.name, spec["memory_cap"])
     except (OSError, ValueError) as exc:
         (base / "log").write_text(f"gate: destination unit refused the remote run: {exc}\n")
         publish_remote_exit(base, 1)
         return 1
     (base / "pid").write_text(str(os.getpid()))
-    spec = json.loads((base / "spec.json").read_text())
     work = base / "work"
     code, holder, log = 1, None, None
     stopped: list[int] = []
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda number, _frame: stopped.append(number))
-    cfg = settings()
     try:
         with (base / "log").open("ab") as stream:
             log = RemoteLog(stream, base / "started")
@@ -1918,7 +2041,8 @@ def remote_exec(base: Path) -> int:
             argv = [str(gate), "run", "--pool", "heavy", "--name", spec["name"],
                     *(["--wait", "--max-wait", str(REMOTE_MAX_WAIT_S)] if spec["wait"] else []), "--",
                     *installed_remote_command("hold", base.name)]
-            env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"]}
+            env = {**os.environ, "GATE_SOURCE": spec["source"], "GATE_REMOTE_COMMAND": spec["command"],
+                   "GATE_REMOTE_MEMORY_CAP": str(spec["memory_cap"])}
             env.pop(NESTED, None)
             holder = log.start(argv, env=env)
             admission = supervise(holder, base, log, stopped, done=(base / "held").exists)
@@ -1941,9 +2065,10 @@ def remote_exec(base: Path) -> int:
                              lost=lambda: f"{HOST}'s gate let go of the slot" if holder.poll() is not None else "")
             if code == 124:
                 log.write(f"\ngate: the time limit of {spec['limit_s']}s on {HOST} ended the run.\n".encode())
-            if unit_oom_kills(base.name):
-                cap = memory_bytes(cfg["remote_memory_max"]) / (1 << 30)
-                log.write(f"\ngate: note: the command hit the {cap:g} GB memory cap on {HOST}.\n".encode())
+            measurement = unit_memory(base.name)
+            write_json(base / "memory.json", measurement)
+            if measurement["memory_oom"]:
+                code = code or 137
         return code
     finally:
         if log is not None:
@@ -1975,8 +2100,8 @@ def publish_remote_exit(base: Path, code: int) -> None:
 
 def remote_job(base: Path, marker: str) -> int:
     """Run the data-only remote request inside the installed sandbox."""
-    require_remote_unit(base.name)
     spec = json.loads((base / "spec.json").read_text())
+    require_remote_unit(base.name, spec["memory_cap"])
     work = base / "work"
     cfg = settings()
     holder = int((base / "held").read_text())
@@ -2000,22 +2125,41 @@ def remote_cgroup(run_id: str) -> Path:
     return Path("/sys/fs/cgroup") / group.lstrip("/")
 
 
-def require_remote_unit(run_id: str) -> None:
+def require_remote_unit(run_id: str, cap: int) -> None:
     group = remote_cgroup(run_id)
     cfg = settings()
-    if (int((group / "memory.max").read_text()) > memory_bytes(cfg["remote_memory_max"]) or
+    if (cap > memory_bytes(cfg["remote_memory_max"]) or
+            int((group / "memory.max").read_text()) != cap or
             int((group / "pids.max").read_text()) > int(cfg["remote_tasks_max"]) or
             int((group / "memory.swap.max").read_text()) != 0):
         raise ValueError("destination systemd unit lacks the configured job limits")
 
 
-def unit_oom_kills(run_id: str) -> int:
-    """OOM kills in the remote run's own cgroup."""
+def unit_memory(run_id: str) -> dict:
+    """Read the unit's peak and local OOM counters before systemd collects it."""
+    peak, oom = None, False
     try:
-        events = (remote_cgroup(run_id) / "memory.events").read_text()
+        group = remote_cgroup(run_id)
     except (OSError, ValueError):
-        return 0
-    return next((int(line.split()[1]) for line in events.splitlines() if line.startswith("oom_kill ")), 0)
+        return {"memory_peak": peak, "memory_oom": oom}
+    try:
+        events = dict(line.split() for line in (group / "memory.events.local").read_text().splitlines())
+        oom = int(events.get("oom", 0)) > 0 and int(events.get("oom_kill", 0)) > 0
+    except (OSError, ValueError):
+        pass
+    try:
+        peak = int((group / "memory.peak").read_text())
+    except (OSError, ValueError):
+        # Older kernels can lack memory.peak. Ask the user manager while the unit lives.
+        try:
+            result = subprocess.run(["systemctl", "--user", "show", f"gate-remote-{run_id}.service",
+                                     "--property=MemoryPeak", "--value"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+            if result.returncode == 0:
+                peak = int(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return {"memory_peak": peak, "memory_oom": oom}
 
 
 def remote_hold(base: Path) -> int:
@@ -2036,8 +2180,10 @@ def memory_bytes(size: str | int) -> int:
     """systemd's MemoryMax syntax (2G, 512M, bytes) in bytes."""
     match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)B?\s*", str(size), re.IGNORECASE)
     if not match:
-        raise ValueError(f"remote_memory_max: not a size: {size!r}")
-    return int(float(match.group(1)) * 1024 ** " KMGT".index(match.group(2).upper() or " "))
+        raise ValueError(f"invalid memory size: {size!r}")
+    scale = 1024 ** " KMGT".index(match.group(2).upper() or " ")
+    whole, _, fraction = match.group(1).partition(".")
+    return int(whole + fraction) * scale // 10 ** len(fraction)
 
 
 def remote_limit(seconds: float, argv: list[str]) -> int:
@@ -2062,18 +2208,27 @@ def remote_start(base: Path, spec: dict) -> int:
     problem = remote_support_problem()
     if problem:
         raise ValueError(problem)
+    cfg = settings()
+    default = min(memory_bytes(cfg["remote_memory_default"]), memory_bytes(cfg["remote_memory_max"]))
+    spec.setdefault("memory_cap", default)
+    if reason := memory_refusal(spec["memory_cap"], remote_memory_room(cfg, snapshot(), leases())):
+        raise ValueError(reason)
+    page = os.sysconf("SC_PAGE_SIZE")
+    spec["memory_cap"] = spec["memory_cap"] // page * page
+    if not spec["memory_cap"]:
+        raise ValueError(f"memory cap must be at least {page} bytes on this host")
     with (base / "upload.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if (base / "spec.json").exists() or not (base / "tree.tgz").is_file():
             raise ValueError("run already started or missing worktree")
         (base / "spec.json").write_text(json.dumps(spec))
         (base / "heartbeat").touch()
-    cfg = settings()
     runner = installed_remote_command("exec", base.name)
     unit = ["systemd-run", "--user", "--quiet", "--collect", f"--unit=gate-remote-{base.name}",
             "--slice=gate-background.slice", "-p", "Nice=10",
             "-p", f"RuntimeMaxSec={spec['limit_s'] + REMOTE_MAX_WAIT_S + 120}",
-            "-p", f"MemoryMax={cfg['remote_memory_max']}", "-p", "MemorySwapMax=0",  # swap would page a hog, not end it
+            "-p", f"MemoryMax={spec['memory_cap']}",
+            "-p", "MemorySwapMax=0",  # swapping would let the command exceed its resident-memory limit
             "-p", "OOMPolicy=continue",  # the OOM killer ends the hog; the run goes on to report it
             "-p", f"TasksMax={int(cfg['remote_tasks_max'])}",
             "-p", f"ExecStopPost=/bin/rm -rf {base}", f"--setenv=HOME={HOME}", "--", *runner]
@@ -2123,8 +2278,14 @@ def remote_poll(base: Path, offset: int) -> int:
     except (OSError, ValueError):
         command_start = None
     prelude = len(data) if command_start is None else min(len(data), max(0, command_start - offset))
+    measurement = {}
+    if code is not None:
+        try:
+            measurement = json.loads((base / "memory.json").read_text())
+        except (OSError, ValueError):
+            pass
     print(json.dumps({"data": base64.b64encode(data).decode(), "next": offset + len(data),
-                      "code": code, "started": command_start is not None, "prelude": prelude}))
+                      "code": code, "started": command_start is not None, "prelude": prelude, **measurement}))
     return 0
 
 
@@ -2149,7 +2310,8 @@ def remote_probe() -> int:
     held = leases()
     active = sum(l["pool"] == "heavy" for l in held)
     waiting = local_waiters(held, cfg)
-    reasons = overloads(snapshot(), cfg, "heavy")
+    snap = snapshot()
+    reasons = overloads(snap, cfg, "heavy")
     slots = int(cfg["heavy_slots"])
     free = 0 if reasons or waiting else max(0, slots - active - 1)
     if not free:
@@ -2167,7 +2329,7 @@ def remote_probe() -> int:
     )
     print(json.dumps({"protocol": 2, "host": HOST, "cpus": CPUS, "heavy_slots": slots,
                       "free": free, "sandbox": not problem, "problem": problem, "bounded_writes": True,
-                      "browser": browser, "unavailable": "; ".join(reasons)}))
+                      "browser": browser, "unavailable": "; ".join(reasons), **remote_memory_room(cfg, snap, held)}))
     return 0
 
 
@@ -2207,8 +2369,10 @@ def read_remote_spec() -> dict:
         raise ValueError("request is too large")
     spec = json.loads(raw)
     fields = {"repo", "command", "cwd", "wait", "limit_s", "name", "source"}
-    if not isinstance(spec, dict) or set(spec) - {"needs"} != fields:
+    if not isinstance(spec, dict) or set(spec) - {"needs", "memory_cap"} != fields:
         raise ValueError("invalid request fields")
+    if "memory_cap" in spec and (type(spec["memory_cap"]) is not int or spec["memory_cap"] <= 0):
+        raise ValueError("invalid request field memory_cap")
     if "needs" in spec and spec["needs"] != "browser":
         raise ValueError("invalid request field needs")
     for key in ("repo", "command", "cwd", "name", "source"):
@@ -2504,6 +2668,7 @@ def main() -> int:
     p.add_argument("--name")
     p.add_argument("--pool", choices=["heavy", "narrow", "job"])
     p.add_argument("--remote", metavar="auto|MACHINE")
+    p.add_argument("--mem", metavar="SIZE", help="use this memory cap for a remote job, e.g. 6G")
     p.add_argument("--needs", choices=["browser"],
                    help="use the remote browser profile and prefer free hosts with cached Chromium in auto mode")
     p.add_argument("--net", action="store_true", help=argparse.SUPPRESS)  # always refused, with the reason
