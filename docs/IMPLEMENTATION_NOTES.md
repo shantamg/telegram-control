@@ -2492,16 +2492,30 @@ binding refuses the launch with the ai-accounts error. Templates run on the
 target host, so `herdr-spawn`, including `--on`, gets the same behavior. `install`
 prefixes the host's own `claude.md` template command with `herdr-account
 claude`, once, and saves the original as `claude.md.before-herdr-account`.
-The history recorder then reads the provider home from the process and records
-`agent.config_dir`.
+The history recorder reads the provider home from the process and records
+`agent.config_dir`. For Claude, an unset configuration override is recorded
+as empty, clearing any stale directory label while retaining
+`agent.personal_home` for the verified session. Explicit overrides (including
+`~/.claude`) carry `agent.config_dir_explicit` with the verified session ID,
+so they can be distinguished from paths inferred by older recorders. An
+unreadable environment does not erase a known override for the same session.
 
 A resumed conversation must reopen in the home it was recorded in, not in the
 directory's current binding. `herdr-resume` passes `HERDR_AGENT_HOME` with the
 recorded directory, or empty for the CLI default when no directory was
-recorded, and the Codex wrapper applies it instead of the binding and removes
-it from the agent's environment. Claude resumes start the CLI directly with
-the recorded `CLAUDE_CONFIG_DIR`. Tests cover bound, unbound, null, pinned,
-`-C` and broken bindings, the template rewrite and the resume environment.
+recorded. Legacy Claude directory labels that resolve to the CLI default
+without a matching explicit-override marker are treated as empty as well.
+New explicit overrides retain their directory and marker on resume. Explicitly setting
+`CLAUDE_CONFIG_DIR` to `~/.claude` changes its global configuration file from
+`~/.claude.json` to `~/.claude/.claude.json`. Both provider launchers apply the
+pin instead of the current binding and remove it from the agent's environment.
+Named account homes retain their explicit provider overrides. Codex default
+home records still retain their explicit pin and file-backed credential store
+option, preserving existing resume behavior. Focused recorder and resume tests
+verify Claude default and account homes, including legacy default labels, and
+explicit default-path round trips and the unchanged Codex resume environment
+and flags. Tests also cover bound, unbound, null, pinned, `-C` and broken
+bindings, the template rewrite and the resume environment.
 Checked by hand in the HFS-bound scheduler4 and plate-capture checkouts and an
 unbound directory.
 
