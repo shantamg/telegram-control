@@ -1,3 +1,4 @@
+import hmac
 import importlib.util
 import json
 import os
@@ -1501,6 +1502,7 @@ def memory():
     return available / 30 * 100, available
 
 gate.memory = memory
+gate.physical_memory = lambda: 30 << 30
 if config.get("test_memory_events"):
     gate.remote_cgroup = lambda _run_id: Path.home() / "cgroup"
 gate.sandbox_argv = sandbox
@@ -1741,13 +1743,31 @@ class RemoteRunTest(unittest.TestCase):
         self.assertIn("waiting on caller-box", queued.stderr)
         self.assertIn("admitted after", queued.stderr)
 
-    def test_legacy_request_keeps_the_destination_memory_limit(self):
+    def test_legacy_request_fits_with_seven_gib_available(self):
         home = self.bots["bot-a"]
-        (home / ".config/resource-gate/config.json").write_text(json.dumps(
-            {**RELAXED, "heavy_slots": 2, "remote_memory_max": "6G"}))
-        legacy = self.gate("--remote", "bot-a", "echo legacy", FAKE_HC_LEGACY_SPEC="1")
+        config = home / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7}))
+        command = "echo legacy"
+        legacy = self.gate("--remote", "bot-a", command, FAKE_HC_LEGACY_SPEC="1")
         self.assertEqual((legacy.returncode, legacy.stdout), (0, "legacy\n"), legacy.stderr)
-        self.assertEqual((home / "unit-memory-caps").read_text().splitlines(), [str(6 << 30)])
+        caps = home / "unit-memory-caps"
+        self.assertEqual(caps.read_text().splitlines(), [str(2 << 30)])
+
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_memory_available_gb": 7,
+                                      "remote_memory_max": "6G", "remote_memory_default": "6G"}))
+        legacy = self.gate("--remote", "bot-a", command, FAKE_HC_LEGACY_SPEC="1")
+        self.assertEqual((legacy.returncode, legacy.stdout), (0, "legacy\n"), legacy.stderr)
+        self.assertEqual(caps.read_text().splitlines(), [str(2 << 30)] * 2)
+
+        state = home / ".local/state/resource-gate"
+        secret = (state / "summary.key").read_bytes()
+        key = hmac.new(secret, b"telegram-control\0.\0echo legacy", "sha256").hexdigest()
+        (state / "remote-memory.json").write_text(json.dumps({key: [{"peak": 4 << 30, "oom_cap": 0}]}))
+        learned = self.gate("--remote", "bot-a", command, FAKE_HC_LEGACY_SPEC="1")
+        self.assertEqual((learned.returncode, learned.stdout), (0, "legacy\n"), learned.stderr)
+        explicit = self.gate("--remote", "bot-a", "--mem", "3G", command)
+        self.assertEqual((explicit.returncode, explicit.stdout), (0, "legacy\n"), explicit.stderr)
+        self.assertEqual(caps.read_text().splitlines(), [str(size << 30) for size in (2, 2, 5, 3)])
 
     def test_bad_history_is_preserved_and_sizing_uses_the_default(self):
         state = self.local / ".local/state/resource-gate"
@@ -1837,7 +1857,7 @@ class RemoteRunTest(unittest.TestCase):
 
     def test_only_remote_browser_jobs_get_a_larger_address_space(self):
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "test_show_as_limit": True}))
+        config.write_text(json.dumps({**RELAXED, "test_show_as_limit": True, "remote_memory_max": "16G"}))
         for options, expected in (([], str(16 << 30)), (["--needs", "browser"], str(2 << 40))):
             with self.subTest(options=options):
                 done = self.gate("--remote", "bot-a", *options, 'printf "%s" "$TEST_AS_LIMIT"')

@@ -77,7 +77,7 @@ DEFAULTS = {
     "remote_time_limit_minutes": 30,
     "remote_order": [],  # machines `gate run --remote auto` tries in turn; empty: the one with most free slots
     "remote_memory_default": "2G",
-    "remote_memory_max": "16G",  # ceiling for a single remote job
+    "remote_memory_max": None,  # use physical memory when no ceiling is configured
     "remote_memory_reserve": "2G",  # memory left available for local work
     "remote_tasks_max": 512,
     "wait_poll_s": 5,  # how often `gate run --wait` looks again
@@ -152,6 +152,8 @@ def settings() -> dict:
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ConfigError(f"gate: {key} in {path} must be a list of names, not {value!r}. {fix}")
     for key in ("remote_memory_default", "remote_memory_max", "remote_memory_reserve"):
+        if key == "remote_memory_max" and key not in loaded:
+            continue
         try:
             if memory_bytes(cfg[key]) < (0 if key == "remote_memory_reserve" else 1):
                 raise ValueError()
@@ -194,7 +196,7 @@ def memory() -> tuple[float, float]:
             key, value = line.split(":", 1)
             info[key] = int(value.split()[0])
         return 100 * info["MemAvailable"] / info["MemTotal"], info["MemAvailable"] / 2**20
-    total = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]))
+    total = physical_memory()
     level = float(subprocess.check_output(["sysctl", "-n", "kern.memorystatus_level"]))
     return level, total * level / 100 / 2**30
 
@@ -1004,7 +1006,8 @@ def run_with_lease(args, argv, text, retry_remote, lifetime, control, memory_cap
     if memory_cap is None:
         key = None
         if (STATE / "remote-memory.json").exists() and (project := remote_project(cfg)):
-            key = memory_history_key(*project, text)
+            top, repo = project
+            key = memory_history_key(repo, os.path.relpath(os.getcwd(), top), text)
         memory_cap = job_memory_cap(cfg, key)
     record["memory_cap"] = memory_cap
     if control:
@@ -1520,7 +1523,7 @@ def memory_room(cfg: dict, snap: dict, held: list[dict]) -> dict:
         "mem_reserve_bytes": memory_bytes(cfg["remote_memory_reserve"]),
         "mem_reserved_bytes": sum(lease.get("memory_cap", 0) for lease in held
                                   if not lease["pool"].startswith("wait:")),
-        "mem_max_bytes": memory_bytes(cfg["remote_memory_max"]),
+        "mem_max_bytes": memory_ceiling(cfg),
     }
 
 
@@ -1683,13 +1686,13 @@ MEMORY_HISTORY_KEYS = 128
 MEMORY_HISTORY_SAMPLES = 8
 
 
-def memory_history_key(top: Path, repo: str, command: str) -> str | None:
+def memory_history_key(repo: str, cwd: str, command: str) -> str | None:
     key = summary_key()
     if key is None:
         return None
     # The repository and relative working directory are stable across worktrees.
     # Keep shell syntax intact. Even whitespace inside a command can change its meaning.
-    normalized = "\0".join((repo, os.path.relpath(os.getcwd(), top), command.strip()))
+    normalized = "\0".join((repo, cwd, command.strip()))
     return hmac.new(key, normalized.encode("utf-8", "surrogateescape"), "sha256").hexdigest()
 
 
@@ -1736,7 +1739,7 @@ def read_memory_history() -> dict | None:
         return {}
 
 
-def job_memory_cap(cfg: dict, key: str | None) -> int:
+def job_memory_cap(cfg: dict, key: str | None, *, legacy: bool = False) -> int:
     samples = []
     if key is not None:
         try:
@@ -1749,7 +1752,8 @@ def job_memory_cap(cfg: dict, key: str | None) -> int:
     measured = max((max(sample["peak"], sample["oom_cap"]) for sample in samples), default=0)
     mib = 1 << 20
     target = (measured * 5 + 4 * mib - 1) // (4 * mib) * mib
-    return min(memory_bytes(cfg["remote_memory_max"]), max(memory_bytes(cfg["remote_memory_default"]), target))
+    default = DEFAULTS if legacy else cfg
+    return min(memory_ceiling(cfg), max(memory_bytes(default["remote_memory_default"]), target))
 
 
 def learn_remote_memory(key: str | None, cap: int, peak: int | None, oom: bool) -> None:
@@ -1776,8 +1780,8 @@ def run_remote(args: argparse.Namespace, command: list[str]) -> int:
     workspace = worktree_payload()
     top, repo, _ = workspace
     cfg = settings()
-    key = memory_history_key(top, repo, text)
-    maximum = memory_bytes(cfg["remote_memory_max"])
+    key = memory_history_key(repo, os.path.relpath(os.getcwd(), top), text)
+    maximum = memory_ceiling(cfg)
     if args.mem is None:
         cap = job_memory_cap(cfg, key)
     else:
@@ -2172,7 +2176,7 @@ def remote_job(base: Path, marker: str) -> int:
     holder = int((base / "held").read_text())
     if gate_off() or not alive(holder) or (base / "release").exists():
         raise ValueError("remote job has no active resource admission")
-    address_space = memory_bytes(cfg["remote_memory_max"])
+    address_space = memory_ceiling(cfg)
     if spec.get("needs") == "browser":
         address_space = max(address_space, REMOTE_BROWSER_ADDRESS_SPACE)
     sandbox = sandbox_argv(work, (address_space, int(cfg["remote_tasks_max"])))
@@ -2193,7 +2197,7 @@ def remote_cgroup(run_id: str) -> Path:
 def require_remote_unit(run_id: str, cap: int) -> None:
     group = remote_cgroup(run_id)
     cfg = settings()
-    if (cap > memory_bytes(cfg["remote_memory_max"]) or
+    if (cap > memory_ceiling(cfg) or
             int((group / "memory.max").read_text()) != cap or
             int((group / "pids.max").read_text()) > int(cfg["remote_tasks_max"]) or
             int((group / "memory.swap.max").read_text()) != 0):
@@ -2251,6 +2255,17 @@ def memory_bytes(size: str | int) -> int:
     return int(whole + fraction) * scale // 10 ** len(fraction)
 
 
+def physical_memory() -> int:
+    if LINUX:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]))
+
+
+def memory_ceiling(cfg: dict) -> int:
+    maximum = cfg["remote_memory_max"]
+    return physical_memory() if maximum is None else memory_bytes(maximum)
+
+
 def remote_limit(seconds: float, argv: list[str]) -> int:
     """`timeout -k 10 SECONDS ARGV`, which macOS lacks: exit 124 when the time limit ends the command."""
     child = subprocess.Popen(argv)
@@ -2274,8 +2289,11 @@ def remote_start(base: Path, spec: dict) -> int:
     if problem:
         raise ValueError(problem)
     cfg = settings()
-    # Older callers omitted the cap and relied on the destination's configured limit.
-    spec.setdefault("memory_cap", memory_bytes(cfg["remote_memory_max"]))
+    if "memory_cap" not in spec:
+        key = None
+        if (STATE / "remote-memory.json").exists():
+            key = memory_history_key(spec["repo"], str(Path(spec["cwd"])), spec["command"])
+        spec["memory_cap"] = job_memory_cap(cfg, key, legacy=True)
     page = os.sysconf("SC_PAGE_SIZE")
     spec["memory_cap"] = (spec["memory_cap"] + page - 1) // page * page
     if reason := memory_refusal(spec["memory_cap"], memory_room(cfg, snapshot(), leases())):

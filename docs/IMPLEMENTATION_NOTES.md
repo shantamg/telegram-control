@@ -3828,15 +3828,17 @@ and runs CMD there, in that host's own gate:
   Outstanding caps count in full, so a job that has just started and has yet
   to allocate memory still reserves its budget. Existing CPU, disk, and slot
   checks apply. An explicit `--mem` requires a remote host that can meet it.
-  The caller and destination both enforce `remote_memory_max` (16 GiB built-in).
-  A legacy request without a cap uses the destination ceiling, matching the
-  legacy protocol. Explicit sizes are rounded up to whole pages and refused
+  The caller and destination both enforce `remote_memory_max`, which uses
+  physical memory when unset. A legacy request without a cap uses the
+  destination's learned size for the job or the original 2 GiB budget,
+  subject to the ceiling. Explicit sizes are rounded up to whole pages and refused
   if the aligned size exceeds the destination ceiling.
   Existing explicit maxima retain their values. Raise a configured 2 GiB
   maximum on a host before using larger caps there. Upgrade a destination runner
   before updated callers target it so they can use its memory probe.
   Regression cases cover a learned 8.25 GiB job with 7 GiB available on each
-  host, local admission after memory frees, a 6 GiB legacy request, and
+  host, local admission after memory frees, legacy requests with 7 GiB
+  available using both the 2 GiB default and a learned cap, and
   oversized, deeply nested, malformed, and invalid-schema history files.
 - **Guest admission:** The destination reads the source host from the existing
   lease origin (`hq-bot/tNNN:/path/to/worktree`, or `hq-bot:/path/to/worktree`
