@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests import live_manager_guard  # noqa: F401
 
 import json
 import os

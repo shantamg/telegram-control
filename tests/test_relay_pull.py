@@ -1,5 +1,6 @@
 """Pull relay: a peer spools its requests and the hub watches for them."""
 
+from tests import live_manager_guard  # noqa: F401
 import io
 import json
 import os

@@ -1,5 +1,6 @@
 """Herdr launches honor the workspace's ai-accounts binding."""
 
+from tests import live_manager_guard  # noqa: F401
 import importlib.machinery
 import importlib.util
 import json

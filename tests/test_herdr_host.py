@@ -1,3 +1,4 @@
+from tests import live_manager_guard  # noqa: F401
 import importlib.util
 import json
 import os
@@ -24,7 +25,24 @@ herdr_host = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(herdr_host)
 
 
-class HerdrHostInstallTest(unittest.TestCase):
+class FakeSystemctl:
+    """Install runs `resource-gate.py install`, which reloads the user manager after writing its slices.
+
+    The tests give it a systemctl of their own, so an install here never reloads the live manager.
+    """
+
+    def setUp(self):
+        binary = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, binary)
+        (binary / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+        (binary / "systemctl").chmod(0o755)
+        path = patch.dict("os.environ", {"PATH": f"{binary}{os.pathsep}{os.environ['PATH']}"})
+        path.start()
+        self.addCleanup(path.stop)
+        super().setUp()
+
+
+class HerdrHostInstallTest(FakeSystemctl, unittest.TestCase):
     def install_codex_templates(self, home: Path) -> dict:
         binary = home / ".local/bin"
         binary.mkdir(parents=True)
@@ -294,7 +312,7 @@ class HerdrHostInstallTest(unittest.TestCase):
             git(release / "vendor/ai-accounts", "fsck", "--no-progress")
 
 
-class HerdrHostClaudeLauncherTest(unittest.TestCase):
+class HerdrHostClaudeLauncherTest(FakeSystemctl, unittest.TestCase):
     MARKER = "# Herdr managed Claude launcher"
 
     def host(self, directory: str) -> Path:

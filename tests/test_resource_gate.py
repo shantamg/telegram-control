@@ -1,3 +1,4 @@
+from tests import live_manager_guard  # noqa: F401
 import importlib.util
 import json
 import os
@@ -521,8 +522,10 @@ class GateProcessTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         root = Path(self.directory.name)
-        self.env = {**os.environ, "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
-                    "HC_TERMINAL_ID": "t9z"}
+        # A HOME of its own: under the real one, a host's gate.slice would put each run in a live systemd scope.
+        self.env = {**os.environ, "HOME": str(root / "home"), "XDG_STATE_HOME": str(root / "state"),
+                    "XDG_CONFIG_HOME": str(root / "config"), "HC_TERMINAL_ID": "t9z"}
+        (root / "home").mkdir()
         self.env.pop("GATE_LEASE", None)
         self.config = root / "config/resource-gate"
         self.config.mkdir(parents=True)
@@ -1452,7 +1455,7 @@ def sandbox(work, limits=None):
 
 launch_systemd = gate.launch_remote_unit
 def launch(unit, runner):
-    if config.get("test_real_systemd"):
+    if config.get("test_systemd_run"):
         return launch_systemd(unit, runner)
     if config.get("test_never_launch"):
         # Simulate a unit acknowledged by systemd that never ran. Skip the startup grace.
@@ -1472,14 +1475,9 @@ def problem():
 gate.sandbox_argv = sandbox
 gate.launch_remote_unit = launch
 gate.remote_support_problem = problem
-if not config.get("test_real_systemd"):
-    gate.require_remote_unit = lambda _run_id: None
+gate.require_remote_unit = lambda _run_id: None
 sys.exit(gate.main())
 """
-
-
-USER_SYSTEMD = gate.LINUX and bool(shutil.which("systemd-run")) and subprocess.run(
-    ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
 
 
 class RemoteRunTest(unittest.TestCase):
@@ -1753,26 +1751,6 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (1, ""))
         self.assertIn("a local run already has the network, so drop --net", done.stderr)
 
-    @unittest.skipUnless(USER_SYSTEMD, "needs a user systemd manager")
-    def test_the_command_runs_in_the_runs_own_unit_while_the_hosts_gate_holds_a_slot(self):
-        units = self.bots["bot-a"] / ".config/systemd/user"
-        units.mkdir(parents=True)
-        (units / "gate.slice").write_text("[Slice]\n")  # so the bot's gate runs what it admits in a scope of gate.slice
-        state = self.bots["bot-a"] / ".local/state/resource-gate/heavy-1.json"
-        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_real_systemd": True}))
-        env = dict(self.env)
-        done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a",
-                               f"cat /proc/$$/cgroup; cat {state}"],
-                              cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
-        lines = done.stdout.splitlines()
-        self.assertRegex(lines[0], r"/gate-background\.slice/gate-remote-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}\.service$")
-        lease = json.loads(lines[1])
-        self.assertEqual((lease["pool"], lease["name"]), ("heavy", "telegram-control@caller-box"))
-        self.assertFalse(state.exists())
-        self.assertEqual(self.leftovers("bot-a"), [])
-
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux launches every remote run in a systemd unit")
     def test_a_linux_host_whose_systemd_run_fails_refuses_the_run(self):
         fake = self.root / "fake-bin"
@@ -1780,7 +1758,7 @@ class RemoteRunTest(unittest.TestCase):
         (fake / "systemd-run").write_text("#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n")
         (fake / "systemd-run").chmod(0o755)
         config = self.bots["bot-a"] / ".config/resource-gate/config.json"
-        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_real_systemd": True}))
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_systemd_run": True}))
         env = dict(self.env)
         env["PATH"] = f"{fake}:{env['PATH']}"
         done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo ran"],
@@ -1788,6 +1766,35 @@ class RemoteRunTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
         self.assertIn("could not start the run on bot-a: systemd-run failed on", done.stderr)
         self.assertIn("(Failed to connect to bus); refusing to run without the unit's MemoryMax and TasksMax", done.stderr)
+        self.assertEqual(self.leftovers("bot-a"), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux launches every remote run in a systemd unit")
+    def test_a_linux_run_starts_in_its_own_limited_unit_of_gate_background_slice(self):
+        fake = self.root / "fake-bin"
+        fake.mkdir()
+        record = self.root / "systemd-run.args"
+        # Records the unit it was asked for, then starts the runner the way systemd would: detached.
+        (fake / "systemd-run").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{record}'\n"
+            'while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\n'
+            'setsid "$@" </dev/null >/dev/null 2>&1 &\n')
+        (fake / "systemd-run").chmod(0o755)
+        config = self.bots["bot-a"] / ".config/resource-gate/config.json"
+        config.write_text(json.dumps({**RELAXED, "heavy_slots": 2, "test_systemd_run": True,
+                                      "remote_memory_max": "3G", "remote_tasks_max": 77}))
+        env = dict(self.env)
+        env["PATH"] = f"{fake}:{env['PATH']}"
+        done = subprocess.run([sys.executable, str(GATE), "run", "--remote", "bot-a", "echo ran"],
+                              cwd=self.repo, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), done.stderr)
+        unit = record.read_text().splitlines()
+        self.assertEqual(unit[:4], ["--user", "--quiet", "--collect", unit[3]])
+        self.assertRegex(unit[3], r"^--unit=gate-remote-[0-9]{8}T[0-9]{6}-[0-9a-f]{8}$")
+        options = unit[:unit.index("--")]
+        for expected in ("--slice=gate-background.slice", "MemoryMax=3G", "MemorySwapMax=0", "TasksMax=77",
+                         "OOMPolicy=continue", "Nice=10"):
+            self.assertIn(expected, options)
+        self.assertEqual(unit[unit.index("--") + 1:][-2:], ["exec", unit[3].removeprefix("--unit=gate-remote-")])
         self.assertEqual(self.leftovers("bot-a"), [])
 
     def test_only_tooling_repos_may_run_remotely(self):

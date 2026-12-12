@@ -1,3 +1,4 @@
+from tests import live_manager_guard  # noqa: F401
 import argparse
 import json
 import os
@@ -7358,12 +7359,17 @@ class SchemaCompatibilityTests(unittest.TestCase):
                 telegram_control.sys,
                 "argv",
                 ["telegram_control.py", "--db", str(path), "status"],
+            ), mock.patch.object(
+                telegram_control.bridge,
+                "launchctl",
+                return_value=telegram_control.subprocess.CompletedProcess([], 1, "", ""),
             ):
                 with redirect_stderr(stderr):
                     return_code = telegram_control.main()
 
             self.assertEqual(return_code, 1)
             self.assertIn("Error:", stderr.getvalue())
+            self.assertNotIn("launchctl", stderr.getvalue())
 
     def test_concurrent_first_open_migrates_once(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

@@ -1,3 +1,4 @@
+from tests import live_manager_guard  # noqa: F401
 import importlib.util
 import json
 from pathlib import Path
