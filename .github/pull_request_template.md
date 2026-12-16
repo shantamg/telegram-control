@@ -14,7 +14,8 @@
 
 <!-- List exact automated and manual checks. -->
 
-- [ ] `/usr/bin/python3 -m unittest discover -s tests -v`
+- [ ] Tests for what changed pass: `gate run '/usr/bin/python3 -m unittest tests.test_app_config -v'` (example; `gate run --wait` if refused)
+- [ ] Changes named under Verification in `CONTRIBUTING.md`: full `tests/` suite passes on Linux (CI runs macOS only).
 - [ ] `git diff --check`
 - [ ] User-facing Telegram changes update `telegram_help.py`.
 - [ ] Setup/configuration/architecture changes update the focused docs.

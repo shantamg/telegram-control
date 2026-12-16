@@ -111,8 +111,10 @@ model.
 Pull the desired revision and run its tests:
 
 ```sh
-/usr/bin/python3 -m unittest discover -s tests -v
+gate run '/usr/bin/python3 -m unittest discover -s tests -v'
 ```
+
+Leave out `gate run` on a computer that doesn't have it.
 
 Then apply only the rollout steps relevant to that revision:
 
