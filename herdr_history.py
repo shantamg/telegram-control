@@ -19,10 +19,8 @@ SESSION_ID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 PROVIDERS = {"codex": "codex", "claude-code": "claude", "claude": "claude"}
 PROVIDER_HOME = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}
 EXPLICIT_HOME_LABEL = "agent.config_dir_explicit"
-SETTLE = 4  # seconds: how often the release is checked, and the pause that lets a burst of changes finish
-# Seconds between passes when no terminal changed. A layout edit, or an ID the
-# agent publishes after its status event, is recorded by this pass.
-FULL_PASS = 15
+SNAPSHOT_TIMEOUT = 1  # seconds; it normally takes about 20 ms
+SNAPSHOT_RETRY = 60  # seconds on terminal.list after a snapshot failed
 PLACEMENT_LABELS = ("agent.space_id", "agent.space_name", "agent.tab_id", "agent.tab_name")
 
 
@@ -50,24 +48,47 @@ def rpc(calls, timeout=20):
     return [replies.get(i, {"error": {"message": "no reply"}}) for i in range(1, len(calls) + 1)]
 
 
-def snapshot():
-    """Every terminal's facts, from the first line of the event stream.
-
-    terminal.list waits up to 3 s for each remote machine to answer, and this
-    module reads only local terminals.
-    """
+def snapshot(timeout=SNAPSHOT_TIMEOUT):
+    """Every terminal's facts, from the first line of Herdr's event stream."""
     stream = subprocess.Popen([hc_command(), "events", "--json"], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        ready, _, _ = select.select([stream.stdout], [], [], 20)
-        event = json.loads(stream.stdout.readline()) if ready else {}
+        line, deadline = b"", time.monotonic() + timeout
+        while not line.endswith(b"\n"):
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([stream.stdout], [], [], left)[0]:
+                raise HistoryError("Herdr Core sent no terminal snapshot in time.")
+            chunk = os.read(stream.stdout.fileno(), 1 << 20)
+            if not chunk:
+                raise HistoryError("Herdr Core closed the event stream.")
+            line += chunk.partition(b"\n")[0] + (b"\n" if b"\n" in chunk else b"")
     finally:
         stream.kill()
         stream.communicate()
-    terminals = event.get("params", event).get("terminals")
-    if terminals is None:
+    event = json.loads(line)
+    terminals = (event.get("params") or event).get("terminals")
+    if not isinstance(terminals, list):
         raise HistoryError("Herdr Core sent no terminal snapshot.")
     return terminals
+
+
+class Terminals:
+    """Reads every terminal's facts: the snapshot, or terminal.list when it fails.
+
+    terminal.list also asks every remote machine, which can take 3 s, and this
+    module uses only local terminals.
+    """
+
+    def __init__(self):
+        self.snapshot_after = 0
+
+    def read(self):
+        if time.monotonic() >= self.snapshot_after:
+            try:
+                return snapshot()
+            except (HistoryError, OSError, ValueError, AttributeError):
+                self.snapshot_after = time.monotonic() + SNAPSHOT_RETRY
+        return result(rpc([("terminal.list", {})])[0])["terminals"]
 
 
 def result(reply):
@@ -158,95 +179,66 @@ def live_session_id(row, processes=None):
     return None
 
 
-def record_sessions():
+def changed_labels(row, spaces, processes=None):
+    """The labels this terminal should have and does not."""
+    old = row.get("labels") or {}
+    session = live_session_id(row, processes)
+    if session is None and not old.get("agent.session"):
+        return {}
+    labels = placement_labels(spaces, row["address"])
+    if session is not None:
+        labels.update({"agent.kind": session[0], "agent.session": session[1]})
+        config_dir = session[2]
+        # An unreadable environment must not erase a known Claude override
+        # for the same conversation. A new session cannot use its old pin.
+        if not (session[0] == "claude" and config_dir is None and old.get("agent.session") == session[1]):
+            default = (Path.home() / f".{session[0]}").resolve()
+            if config_dir or old.get("agent.config_dir"):
+                labels["agent.config_dir"] = str(config_dir) if config_dir else ""
+            explicit = session[0] == "claude" and bool(config_dir)
+            if explicit or old.get(EXPLICIT_HOME_LABEL):
+                labels[EXPLICIT_HOME_LABEL] = session[1] if explicit else ""
+            personal = config_dir in ("", default)
+            if personal or old.get("agent.personal_home"):
+                labels["agent.personal_home"] = session[1] if personal else ""
+    return {key: value for key, value in labels.items() if old.get(key) != value}
+
+
+def record_sessions(terminals=None):
     from herdr_telegram import process_table
 
-    terminals = snapshot()
+    rows = (terminals or Terminals()).read()
     spaces = (result(rpc([("doc.get", {"name": DOC})])[0]).get("value") or {}).get("spaces", [])
-    processes = process_table()
+    try:
+        processes = process_table()
+    except (OSError, subprocess.SubprocessError):
+        processes = None  # each terminal then looks for itself
     changes = []
-    for row in terminals:
-        address = row["address"]
-        if row["state"] != "live" or not ADDRESS.fullmatch(address):
+    for row in rows:
+        if row["state"] != "live" or not ADDRESS.fullmatch(row["address"]):
             continue
-        old = row.get("labels") or {}
-        session = live_session_id(row, processes)
-        if session is None and not old.get("agent.session"):
-            continue
-        labels = placement_labels(spaces, address)
-        if session is not None:
-            labels.update({"agent.kind": session[0], "agent.session": session[1]})
-            config_dir = session[2]
-            # An unreadable environment must not erase a known Claude override
-            # for the same conversation. A new session cannot use its old pin.
-            if not (session[0] == "claude" and config_dir is None and old.get("agent.session") == session[1]):
-                default = (Path.home() / f".{session[0]}").resolve()
-                if config_dir or old.get("agent.config_dir"):
-                    labels["agent.config_dir"] = str(config_dir) if config_dir else ""
-                explicit = session[0] == "claude" and bool(config_dir)
-                if explicit or old.get(EXPLICIT_HOME_LABEL):
-                    labels[EXPLICIT_HOME_LABEL] = session[1] if explicit else ""
-                personal = config_dir in ("", default)
-                if personal or old.get("agent.personal_home"):
-                    labels["agent.personal_home"] = session[1] if personal else ""
-        changed = {key: value for key, value in labels.items() if old.get(key) != value}
+        # A PID in the shared table can have been reused since. Only a fresh
+        # look decides what is written.
+        changed = changed_labels(row, spaces, processes) and changed_labels(row, spaces)
         if changed:
-            changes.append(("terminal.label", {"terminal": address, "labels": changed}))
+            changes.append(("terminal.label", {"terminal": row["address"], "labels": changed}))
     if changes:
         rpc(changes)
-
-
-class LocalChanges:
-    """Herdr's event stream, reduced to: did a terminal on this machine change?"""
-
-    def __init__(self):
-        self.stream = subprocess.Popen([hc_command(), "events", "--json"], stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.pending = b""
-
-    def close(self):
-        self.stream.kill()
-        self.stream.communicate()
-
-    def wait(self, seconds):
-        """Whether one did within `seconds`; HistoryError when the stream ends."""
-        if not select.select([self.stream.stdout], [], [], seconds)[0]:
-            return False
-        data = os.read(self.stream.stdout.fileno(), 1 << 20)
-        if not data:
-            raise HistoryError("Herdr Core closed the event stream.")
-        *lines, self.pending = (self.pending + data).split(b"\n")
-        changed = False
-        for line in lines:
-            event = json.loads(line)
-            changed |= bool(ADDRESS.fullmatch(str(event.get("params", event).get("terminal"))))
-        return changed
 
 
 def watch():
     entry = Path(__file__)
     release = entry.resolve()
-    changes, due = None, 0
-    try:
-        # A host service starts the new release when the fleet symlink changes.
-        while entry.resolve() == release:
-            try:
-                if changes is None:
-                    changes = LocalChanges()
-                if changes.wait(SETTLE) or time.monotonic() >= due:
-                    time.sleep(SETTLE)
-                    record_sessions()
-                    due = time.monotonic() + FULL_PASS
-            except (HistoryError, OSError, ValueError, subprocess.SubprocessError):
-                # Core startup or reload can briefly make the local registry unavailable.
-                if changes is not None:
-                    changes.close()
-                    changes = None
-                due = 0
-                time.sleep(5)
-    finally:
-        if changes is not None:
-            changes.close()
+    terminals = Terminals()
+    # A host service starts the new release when the fleet symlink changes.
+    while entry.resolve() == release:
+        try:
+            record_sessions(terminals)
+        except (HistoryError, OSError, ValueError, subprocess.SubprocessError):
+            # Core startup or reload can briefly make the local registry unavailable.
+            time.sleep(5)
+        else:
+            time.sleep(2)
 
 
 if __name__ == "__main__":

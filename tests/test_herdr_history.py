@@ -37,7 +37,7 @@ class HistoryRecorderTest(unittest.TestCase):
             "herdr_telegram.provider_session_id", return_value=CODEX_ID
         ) as provider:
             history.record_sessions()
-        provider.assert_called_once_with(456, "codex", row["labels"], config_dir=None)
+        provider.assert_called_with(456, "codex", row["labels"], config_dir=None)
         self.assertEqual(rpc.call_args.args[0], [("terminal.label", {"terminal": "t3", "labels": {
             "agent.space_id": "sp1", "agent.space_name": "One / Two", "agent.tab_id": "tb2",
             "agent.tab_name": "Notes / Draft", "agent.kind": "codex", "agent.session": CODEX_ID,
@@ -100,52 +100,128 @@ class HistoryRecorderTest(unittest.TestCase):
             self.assertEqual(rpc.call_count, 1)
 
 
-class EventStreamTest(unittest.TestCase):
-    def fake_core(self, *lines, then=""):
-        """`hc events` that prints these events, then runs `then` (or ends)."""
+class PassTest(unittest.TestCase):
+    """What a pass records when its shortcuts (snapshot, one shared ps) fail."""
+
+    LAYOUT = {"spaces": [{"id": "sp1", "name": "One", "tabs": [
+        {"id": "tb1", "name": "Notes", "root": {"content": {"terminal": "t3"}}}]}]}
+
+    def fake_core(self, script):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        (Path(scratch.name) / "lines").write_text("".join(json.dumps(line) + "\n" for line in lines))
         core = Path(scratch.name) / "hc"
-        core.write_text(f"#!/bin/sh\ncat '{scratch.name}/lines'\n{then}\n")
+        core.write_text("#!/bin/sh\n" + script)
         core.chmod(0o755)
-        patcher = patch.object(history, "hc_command", return_value=str(core))
-        patcher.start()
+        self.patch(history, "hc_command", return_value=str(core))
+
+    def patch(self, target, name, **kwargs):
+        patcher = patch.object(target, name, **kwargs)
         self.addCleanup(patcher.stop)
+        return patcher.start()
 
-    def test_snapshot_is_the_first_event_and_does_not_wait_for_the_stream_to_end(self):
+    def row(self, address="t3", **fields):
+        return {"address": address, "state": "live", "pid": 100, "status": {"app": "codex"}, "labels": {}, **fields}
+
+    def core_state(self, rows, listed=None):
+        """Serve these rows by snapshot (`rows` may be an error) and by terminal.list; returns the label writes."""
+        self.patch(history, "snapshot", side_effect=rows if isinstance(rows, Exception) else lambda *a: rows)
+        written = {}
+
+        def rpc(calls, timeout=20):
+            replies = []
+            for method, params in calls:
+                if method == "terminal.list":
+                    replies.append({"result": {"terminals": listed}})
+                elif method == "doc.get":
+                    replies.append({"result": {"value": self.LAYOUT}})
+                else:
+                    written.setdefault(params["terminal"], {}).update(params["labels"])
+                    replies.append({"result": {}})
+            return replies
+
+        self.patch(history, "rpc", side_effect=rpc)
+        self.patch(history, "provider_home", return_value=None)
+        return written
+
+    def test_snapshot_is_the_first_line_and_does_not_wait_for_the_stream_to_end(self):
         rows = [{"address": "t3"}, {"address": "peer/t3"}]
-        self.fake_core({"method": "events", "params": {"terminals": rows}}, then="exec sleep 60")
+        line = json.dumps({"params": {"terminals": rows}})
+        self.fake_core(f"echo '{line}'\necho '{{}}'\nexec sleep 60\n")
+        self.assertEqual(history.snapshot(timeout=30), rows)
+
+    def test_a_snapshot_that_stalls_part_way_ends_at_the_timeout(self):
+        self.fake_core("printf '{\"params\":'\nexec sleep 8\n")
         started = time.monotonic()
-        self.assertEqual(history.snapshot(), rows)
-        self.assertLess(time.monotonic() - started, 30)
-
-    def test_no_snapshot_is_an_error_not_an_empty_machine(self):
-        for lines in ([], [{"params": {"seq": 1}}]):
-            with self.subTest(lines=lines):
-                self.fake_core(*lines)
-                with self.assertRaises((history.HistoryError, ValueError)):
-                    history.snapshot()
-
-    def test_only_a_change_on_this_machine_counts(self):
-        status = {"type": "status", "data": {}}
-        for terminal, expected in (("t3", True), ("peer/t3", False), (None, False)):
-            with self.subTest(terminal=terminal):
-                self.fake_core({"params": {**status, "terminal": terminal}}, then="exec sleep 60")
-                changes = history.LocalChanges()
-                self.addCleanup(changes.close)
-                self.assertEqual(changes.wait(30), expected)
-
-    def test_a_quiet_stream_reports_nothing_and_a_closed_one_is_an_error(self):
-        self.fake_core(then="exec sleep 60")
-        quiet = history.LocalChanges()
-        self.addCleanup(quiet.close)
-        self.assertFalse(quiet.wait(0.1))
-        self.fake_core()
-        closed = history.LocalChanges()
-        self.addCleanup(closed.close)
         with self.assertRaises(history.HistoryError):
-            closed.wait(30)
+            history.snapshot()
+        self.assertLess(time.monotonic() - started, 7)
+
+    def test_a_stream_without_a_snapshot_is_an_error(self):
+        for script in ("exit 1\n", "echo '{\"params\": {\"seq\": 1}}'\n", "echo '{\"params\": null}'\n"):
+            with self.subTest(script=script):
+                self.fake_core(script)
+                with self.assertRaises(history.HistoryError):
+                    history.snapshot(timeout=30)
+
+    def test_sessions_are_recorded_from_terminal_list_when_the_stream_fails(self):
+        written = self.core_state(history.HistoryError("no stream"), listed=[self.row()])
+        with patch("herdr_telegram.process_table", return_value={}), patch(
+            "herdr_telegram.agent_process", return_value=101
+        ), patch("herdr_telegram.provider_session_id", return_value=CODEX_ID):
+            history.record_sessions()
+        self.assertEqual(written["t3"]["agent.session"], CODEX_ID)
+
+    def test_a_failed_snapshot_is_not_tried_again_on_the_next_pass(self):
+        self.core_state(history.HistoryError("no stream"), listed=[])
+        terminals = history.Terminals()
+        self.assertEqual((terminals.read(), terminals.read()), ([], []))
+        self.assertEqual(history.snapshot.call_count, 1)
+
+    def test_a_failed_ps_still_records_a_layout_change(self):
+        row = self.row(status={"app": "zsh"}, labels={"agent.session": CODEX_ID, "agent.tab_name": "Old"})
+        written = self.core_state([row])
+        with patch("herdr_telegram.subprocess.check_output",
+                   side_effect=subprocess.CalledProcessError(1, "ps")):
+            history.record_sessions()
+        self.assertEqual(written["t3"]["agent.tab_name"], "Notes")
+
+    def test_a_pid_reused_after_the_shared_ps_is_not_recorded(self):
+        written = self.core_state([self.row(pid=200)])
+        before = "200 1 sh\n201 200 codex\n"
+        after = "200 1 sh\n999 1 sh\n201 999 codex\n"
+        with patch("herdr_telegram.subprocess.check_output", side_effect=[before, after, after]), patch(
+            "herdr_telegram.provider_session_id", return_value=CODEX_ID
+        ):
+            history.record_sessions()
+        self.assertEqual(written, {})
+
+    def test_a_session_that_lives_three_seconds_is_recorded(self):
+        """The loop looks every 2 s: a session live from t=1 to t=4 is seen, whatever wakes the loop."""
+        clock = [0.0]
+        seen = []
+
+        def record(*_):
+            if 1 <= clock[0] < 4:
+                seen.append(clock[0])
+            clock[0] += 0.1
+            if clock[0] > 40:
+                raise KeyboardInterrupt
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        def ready(streams, _w, _x, timeout=None):  # the start event is on the stream at t=1
+            clock[0] = max(clock[0], 1.0)
+            return streams, [], []
+
+        self.fake_core("echo '{\"params\": {\"type\": \"status\", \"terminal\": \"t3\"}}'\nexec sleep 8\n")
+        with patch.object(history, "record_sessions", side_effect=record), patch.object(
+            history.time, "sleep", side_effect=sleep
+        ), patch.object(history.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
+            history.select, "select", side_effect=ready
+        ), self.assertRaises(KeyboardInterrupt):
+            history.watch()
+        self.assertTrue(seen, "never looked while the session was live")
 
 
 @unittest.skipUnless(HC, "Herdr Core is required for the isolated integration test")
@@ -211,7 +287,7 @@ class IsolatedHistoryTest(unittest.TestCase):
                 self.run_command(SCRIPTS / "herdr-show", original, "--space", "Project / Name",
                                  "--tab", f"{kind} / Notes")
                 with patch.dict(os.environ, self.env, clear=True), patch.object(
-                    history, "live_session_id", side_effect=lambda row, processes: (kind, session, config)
+                    history, "live_session_id", side_effect=lambda row, processes=None: (kind, session, config)
                     if row["address"] == original else None,
                 ):
                     history.record_sessions()
