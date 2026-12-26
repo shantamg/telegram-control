@@ -450,9 +450,9 @@ class ResumeTest(unittest.TestCase):
         identity = row["labels"]["agent.session"]
         with mock.patch.object(Path, "home", return_value=root):
             with mock.patch.object(history, "rpc", side_effect=[
-                [{"result": {"terminals": [row]}}, {"result": {"value": {}}}],
+                [{"result": {"value": {}}}],
                 [{"result": {}}],
-            ]) as rpc, mock.patch.object(history.sys, "platform", "linux"), mock.patch.object(
+            ]) as rpc, mock.patch.object(history, "snapshot", return_value=[row]), mock.patch.object(history.sys, "platform", "linux"), mock.patch.object(
                 Path, "read_bytes", return_value=f"CLAUDE_CONFIG_DIR={default}\0".encode()
             ), mock.patch("herdr_telegram.agent_process", return_value=456), mock.patch(
                 "herdr_telegram.provider_session_id", return_value=identity
