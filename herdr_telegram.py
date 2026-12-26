@@ -178,8 +178,8 @@ def hc(*args: str, timeout: int = 8) -> dict:
     return payload
 
 
-def agent_process(root: int, app: str, *, caller: int | None) -> int:
-    """Find the live agent process even when its foreground tool is a child."""
+def process_table() -> dict[int, tuple[int, str]]:
+    """Every process on this machine: pid to (parent pid, program name)."""
     commands = subprocess.check_output(
         ["/bin/ps", "-axo", "pid=,ppid=,comm="], text=True, timeout=5
     )
@@ -189,6 +189,16 @@ def agent_process(root: int, app: str, *, caller: int | None) -> int:
         if len(fields) == 3:
             pid, parent, command = fields
             processes[int(pid)] = (int(parent), Path(command).name)
+    return processes
+
+
+def agent_process(root: int, app: str, *, caller: int | None, processes: dict | None = None) -> int:
+    """Find the live agent process even when its foreground tool is a child.
+
+    A caller that looks up several terminals passes one process_table().
+    """
+    if processes is None:
+        processes = process_table()
 
     def parents(pid: int) -> list[int]:
         lineage = []
