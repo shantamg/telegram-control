@@ -3691,7 +3691,7 @@ Verified: `tests/test_herdr_spawn.py` now runs herdr-spawn with
 `PATH=/usr/bin:/bin` and `hc` only in a temporary `HOME/.local/bin`. A missing
 `hc` exits 127 and never calls `herdr-show`. `tests/test_herdr_host.py` covers
 `terminal_path` (missing, present, unreachable, empty), check's exit 4 against
-install's 0, `local_bin_first`, and a dispatched command that receives
+install's 0, `launch_path` (then `local_bin_first`), and a dispatched command that receives
 `~/.local/bin` first when it starts with `PATH=/usr/bin:/bin`. A real `check`
 on hq-bot reports `terminal_path.ok: true`.
 
@@ -4264,3 +4264,23 @@ temporary home. The new tests fail on
 main `5a53c37`. The macOS paths (Keychain, `mac_bot.py setup`) are exercised
 with fakes on Linux only.
 
+## Herdr terminals on a Mac get Homebrew on PATH (December 2026)
+
+An hc server that launchd starts has `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. Its
+terminals had no `node` or `gh`, so hooks that call bare `node` exited 127.
+`~/.zprofile` sets Homebrew's PATH, but an agent's shell does not read it.
+
+`launch_path` in `deploy/herdr-run.py` now adds `/opt/homebrew/bin` at the end
+of PATH, only when that directory exists and PATH does not name it already.
+Hosts without `/opt/homebrew` keep the PATH they had.
+
+It goes last on purpose. A command that already resolves keeps its version, so
+`python3` stays the system's 3.9 in these terminals. Homebrew first would have
+switched it: on the Mac where this was found, Homebrew's Python 3.14.4 cannot
+load `pyexpat`, which breaks `plistlib` and every XML reader. A script that
+needs a newer Python must name it.
+
+It takes effect in terminals started after a host self-updates. Running agents
+keep the PATH they started with, and the hc server is not restarted. A plain
+shell in a terminal does not go through the launcher and is not covered.
+Homebrew under `/usr/local` (Intel) is not added.
