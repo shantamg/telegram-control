@@ -718,10 +718,20 @@ RUN_SPEC.loader.exec_module(herdr_run)
 class HerdrRunPathTest(unittest.TestCase):
     def test_local_bin_goes_first_once(self):
         home = Path("/home/someone")
-        self.assertEqual(herdr_run.local_bin_first("/usr/bin:/bin", home),
-                         "/home/someone/.local/bin:/usr/bin:/bin")
-        self.assertEqual(herdr_run.local_bin_first("/usr/bin:/home/someone/.local/bin::/bin", home),
-                         "/home/someone/.local/bin:/usr/bin:/bin")
+        with patch.object(herdr_run, "HOMEBREW_BIN", Path("/nonexistent/homebrew/bin")):
+            self.assertEqual(herdr_run.launch_path("/usr/bin:/bin", home),
+                             "/home/someone/.local/bin:/usr/bin:/bin")
+            self.assertEqual(herdr_run.launch_path("/usr/bin:/home/someone/.local/bin::/bin", home),
+                             "/home/someone/.local/bin:/usr/bin:/bin")
+
+    def test_homebrew_goes_last_only_when_installed_and_missing(self):
+        home = Path("/home/someone")
+        with tempfile.TemporaryDirectory() as brew, patch.object(herdr_run, "HOMEBREW_BIN", Path(brew)):
+            self.assertEqual(herdr_run.launch_path("/usr/bin:/bin", home),
+                             f"/home/someone/.local/bin:/usr/bin:/bin:{brew}")
+            # A PATH that already names it keeps its own order.
+            self.assertEqual(herdr_run.launch_path(f"/venv/bin:{brew}:/usr/bin", home),
+                             f"/home/someone/.local/bin:/venv/bin:{brew}:/usr/bin")
 
     def test_failure_is_new_when_its_revision_or_its_error_changes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -786,9 +796,10 @@ class HerdrRunPathTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict("os.environ", {"HOME": directory, "PATH": "/usr/bin:/bin"}), \
+                patch.object(herdr_run, "HOMEBREW_BIN", Path(directory)), \
                 patch.object(herdr_run, "refresh"), \
                 patch.object(herdr_run.os, "execv", execv), \
                 patch.object(sys, "argv", ["herdr-run.py", "herdr-spawn", "--name", "x"]):
             herdr_run.main()
-            self.assertEqual(launched["path"], f"{directory}/.local/bin:/usr/bin:/bin")
+            self.assertEqual(launched["path"], f"{directory}/.local/bin:/usr/bin:/bin:{directory}")
             self.assertTrue(launched["program"].endswith("skills/herdr-session/scripts/herdr-spawn"))
